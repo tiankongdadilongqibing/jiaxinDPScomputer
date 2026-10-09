@@ -19,6 +19,15 @@ public sealed class ContributionFold
 	public string Label = "";
 	public string ByUnit;
 	public double Factor = 1.0;
+	// R89 (方案B): an atkadd fold the HOLDER does not declare -- the game wrote Owner = the holder for a
+	// team-wide "編成時、味方全員に付与" grant, so ByUnit above still names the HOLDER and must be replaced
+	// by the declarer. HolderKey scopes the search to the holder's TEAM (a mirror battle has the same
+	// unit on both sides) and DeclKeys are the runtime addend keys behind the fold, which are what the
+	// declarer's loadout can be matched against.
+	public bool Granted;
+	public int HolderKey;
+	public string HolderName = "";
+	public string DeclKeys = "";
 }
 
 /// <summary>One damage event handed to the contribution core (a projection of <see cref="BattleEvent"/>).</summary>
@@ -53,6 +62,11 @@ public sealed class ContributionActor
 	/// GRANT channel (GiveTalent...) -- the loadout-side evidence for "who could have handed this
 	/// modifier to the victim". Filled by ContributionSession from the same roster the export writes.</summary>
 	public List<string> Grants = new List<string>();
+	// R89 (方案B): the addend keys this actor's loadout DECLARES (<see cref="AtkAddDeclarePolicy.DeclKey"/>
+	// shape). Filled by ContributionSession from the same roster the export writes. This is what resolves
+	// a granted fold's giver: for a team-wide "編成時" grant the game names the HOLDER, so only the loadout
+	// can say who actually handed the addend out.
+	public List<string> AtkAddDecls = new List<string>();
 }
 
 /// <summary>Numbers the core computed; returned so the caller can log/assert them.</summary>

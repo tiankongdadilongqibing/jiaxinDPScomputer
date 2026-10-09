@@ -59,13 +59,17 @@ namespace DpsMeter
 	public enum eDamageCalcType { None = 0, Attack = 1, Heal = 2 }
 
 	/// <summary>R52: the grant-channel fields ContributionSession reads from a talent (Type/P0/Cond).
-	/// The production TalentRef also carries Index/P1/P2/Timing/Live/Last/Delta -- they are NOT declared
-	/// here because no compiled source touches them, and a convenience member would be drift onto a fake
-	/// game surface (see the file header).</summary>
+	/// R89 (方案B) added P1/P2: the addend declaration needs the whole (type, p0, p1, p2) triple, and the
+	/// reference code lives in P2 while the reference param lives in P1. The production TalentRef also
+	/// carries Index/Timing/Live/Last/Delta -- they are NOT declared here because no compiled source
+	/// touches them, and a convenience member would be drift onto a fake game surface (see the file
+	/// header).</summary>
 	public sealed class TalentRef
 	{
 		public int Type;
 		public int P0;
+		public int P1;
+		public int P2;
 		public string Cond = "";
 	}
 

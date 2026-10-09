@@ -22,6 +22,12 @@ public sealed class AtkAddItem
 	// stops them being thrown away. No new game read.
 	public string RefType;   // ParamData.ReferenceType.ToString(): CurrentLife / CurrentPower / ...
 	public int RefParam;     // ParamData.ReferenceParam -- the trailing number of the Ref string
+	// R89 (方案B): the LIVE stat the reference points at, read at the SAME instant as everything else on
+	// this item. -1 = not read (or no reference); 0 is a LEGAL stat value, so it must not double as the
+	// "unknown" marker. MEASURED on the 1.7.38 probe: a referenced addend is a COEFFICIENT times this
+	// value, not a flat number -- within one signature, attack power moved 1.00..1.02 per unit of
+	// (def + mdef + 0.04*life) across four independent units, and a flat reading would have moved it 0.
+	public int RefValue = -1;
 	public string Owner;     // ParamData.Owner  (MEASURED to be the GIVER, not the holder)
 	public string KeyOwner;  // BuffParam.m_owner (cross-check; their disagreement is counted)
 	// 1.7.8 (P1-A): the ACTOR KEY of each side, read from the SAME objects in the SAME instant.
@@ -46,6 +52,18 @@ public sealed class AtkAddRow
 	public double Base;
 	public double DeltaPower;
 	public string Items;
+	// R89 (方案B): this addend was GRANTED BY ANOTHER UNIT. The holder does not declare it, so the game's
+	// Owner field -- which names the HOLDER for a "編成時、味方全員に付与" grant -- cannot be used to find
+	// the giver. The row is emitted under the HOLDER's name so the export-time matcher can overwrite it
+	// against the COMPLETE roster (only known at battle end); a row the matcher cannot resolve is dropped
+	// back to baseCredit, i.e. the pre-R89 reading, never a guess.
+	public bool Granted;
+	public int HolderKey;    // the attacker's actor key, so the matcher knows which team to scope to
+	public string HolderName; // the attacker's name, i.e. what ByUnit starts as -- kept so the export-time
+	                          // matcher is IDEMPOTENT: a fold that once resolved to a declarer must be able
+	                          // to fall back to the holder again when a later, fuller roster shows the
+	                          // declaration is ambiguous after all.
+	public string DeclKeys;  // the runtime keys of the addends behind this fold key, comma separated
 }
 
 /// <summary>
@@ -94,6 +112,13 @@ public static class AtkAddFold
 	public static int SkippedOwnerNull;
 	public static int SkippedNegative;
 	public static int SkippedType;
+	// R89 (方案B): a REFERENCED addend whose live stat was NOT resolved (unreadable, or a reference the
+	// resolver deliberately does not model, e.g. ExistenceTime / CurrentPower) keeps its flat reading and
+	// is counted here -- so the flat reading is always a NUMBER, never a silent assumption. SelfNotDeclared
+	// counts the values the OWNER called the holder's that the HOLDER does not declare, i.e. the ones this
+	// change moves out of baseCredit and into a grant fold.
+	public static int RefValueUnread;
+	public static int SelfNotDeclared;
 
 	// R87 (方案A): the battle-scoped tally of every addend this class judged SELF, keyed by the runtime
 	// match key (which KEEPS the reference the fold's own key drops). It is the only surviving evidence of
@@ -112,6 +137,7 @@ public static class AtkAddFold
 		Hits = 0; Emitted = 0; SelfValues = 0; SkippedGuard = 0; SkippedCollision = 0;
 		SkippedUnowned = 0; SkippedOwnerNull = 0; SkippedNegative = 0; SkippedType = 0;
 		SelfByKey = 0; SelfByNameFallback = 0; NameCollision = 0; OwnerUnknown = 0;
+		RefValueUnread = 0; SelfNotDeclared = 0;
 		_self.Clear();
 		_selfOrder.Clear();
 	}
@@ -164,6 +190,24 @@ public static class AtkAddFold
 	/// </summary>
 	public static List<AtkAddRow> Compute(int attackPower, int selfKey, string selfName, List<AtkAddItem> items, List<AtkAddRow> into)
 	{
+		return Compute(attackPower, selfKey, selfName, items, into, null);
+	}
+
+	/// <summary>
+	/// R89 (方案B): the overload that can tell a real self-buff from a team-wide grant.
+	///
+	/// <paramref name="holderDecls"/> is the set of addend keys the ATTACKER's own loadout declares
+	/// (<see cref="AtkAddDeclarePolicy.DeclKey"/>). For a "編成時、味方全員に付与" grant the game writes
+	/// `ParamData.Owner` = the HOLDER, so `giverKey == selfKey` does NOT prove the addend is the holder's
+	/// own -- measured on 1.7.38: a 現在物理防御100% grant carried by five different teammates all read
+	/// Owner = the holder, while the loadout named ONE declarer ([闇惑]モネモネ). An addend the holder does
+	/// not declare is therefore emitted as a GRANT (Granted = true) under the holder's name; the export
+	/// matcher overwrites that name once the roster is complete. Null means "no declaration evidence":
+	/// every Owner==self value stays self, exactly the pre-R89 behaviour.
+	/// </summary>
+	public static List<AtkAddRow> Compute(int attackPower, int selfKey, string selfName, List<AtkAddItem> items,
+	                                      List<AtkAddRow> into, ISet<string> holderDecls)
+	{
 		if (into == null) into = new List<AtkAddRow>(4);
 		if (items == null || items.Count == 0 || attackPower <= 0) return into;
 		Hits++;
@@ -180,6 +224,16 @@ public static class AtkAddFold
 		var arePlus = new Dictionary<string, bool>();
 		var detail = new Dictionary<string, string>();
 		var refs = new Dictionary<string, string>();
+		// R89 (方案B): per fold key, whether the HOLDER declares it, and the runtime keys behind it. The
+		// fold key is (type,value) only -- it deliberately drops the reference -- so one key can carry
+		// several runtime keys (measured: a hit with both 物防100% and 魔防100% bumps ONE key). "Declared"
+		// is the OR over those: if ANY of them is the holder's own, the value is treated as self.
+		var holderDecl = new Dictionary<string, bool>();
+		var declKeys = new Dictionary<string, string>();
+		// R89 (方案B): the EFFECTIVE (reference-resolved) magnitude per fold key. The fold key carries the
+		// DECLARED value ("Actual|100"), which is exactly what must NOT be charged; this is what pass 2
+		// adds up instead. Accumulated, because one key can stand for several items of one hit.
+		var effOf = new Dictionary<string, int>();
 		for (int i = 0; i < items.Count; i++)
 		{
 			AtkAddItem it = items[i];
@@ -187,9 +241,38 @@ public static class AtkAddFold
 			string ty = it.Type ?? "";
 			if (ty != "Rate" && ty != "Actual") { SkippedType++; continue; }
 			if (it.Value == 0) { SkippedNegative++; continue; }
-			int signed = it.Plus ? it.Value : -it.Value;
+			// R89 (方案B): a REFERENCED addend is a COEFFICIENT times a LIVE stat, not a flat number.
+			// MEASURED (1.7.38 probe): within one signature, attack power moved 1.00..1.02 per unit of the
+			// referenced stat across four independent units, while a flat reading would move it 0. An
+			// unreadable reference keeps the flat reading and is COUNTED -- never a silent fallback.
+			int eff = it.Value;
+			if (!string.IsNullOrEmpty(it.RefType))
+			{
+				if (it.RefValue >= 0) eff = (int)System.Math.Round(it.Value / 100.0 * it.RefValue);
+				else RefValueUnread++;
+			}
+			int signed = it.Plus ? eff : -eff;
 			if (ty == "Rate") r += signed; else a += signed;
 			string k = ty + "|" + it.Value;
+			int effSum;
+			if (effOf.TryGetValue(k, out effSum)) effOf[k] = effSum + eff; else effOf[k] = eff;
+			string rk = AtkAddDeclarePolicy.RuntimeKey(ty, it.Value, it.RefParam, it.RefType);
+			// Only an addend we can actually MATCH, and that the holder's loadout does NOT declare, is
+			// treated as a grant. No declaration evidence at all (null), or a key the table cannot express
+			// (""), leaves the value where it has always been -- in the holder's own credit. The alternative
+			// would turn every unmodelled entry into a fold that can never resolve, which is noise, not
+			// information.
+			bool hd = (holderDecls == null) || rk.Length == 0
+			          || !AtkAddDeclarePolicy.RefTypeModelled(it.RefType) || holderDecls.Contains(rk);
+			bool seenDecl;
+			if (holderDecl.TryGetValue(k, out seenDecl)) { if (hd && !seenDecl) holderDecl[k] = true; }
+			else holderDecl[k] = hd;
+			string prevRk;
+			if (declKeys.TryGetValue(k, out prevRk))
+			{
+				if (rk.Length > 0 && prevRk.IndexOf(rk, StringComparison.Ordinal) < 0) declKeys[k] = prevRk + "," + rk;
+			}
+			else declKeys[k] = rk;
 			if (!owner.ContainsKey(k) && !ambiguous.Contains(k))
 			{
 				order.Add(k);
@@ -226,6 +309,10 @@ public static class AtkAddFold
 		var actual = new Dictionary<string, int>();
 		var owners = new List<string>();
 		var itemsOf = new Dictionary<string, List<string>>();
+		// R89 (方案B): per emitted giver -- was this fold a GRANT the holder does not declare, and which
+		// runtime keys stand behind it (the export-time matcher needs them to find the declarer).
+		var grantedOf = new Dictionary<string, bool>();
+		var declOf = new Dictionary<string, string>();
 		// R87 (方案A): which fold keys this hit judged self. Collected here so pass 3 can re-walk the ITEMS
 		// and record the reference dimension, which the fold key deliberately does not carry.
 		var selfKeys = new HashSet<string>();
@@ -261,17 +348,39 @@ public static class AtkAddFold
 				isSelf = (selfName != null && string.Equals(own, selfName, StringComparison.Ordinal));
 				if (isSelf) SelfByNameFallback++;
 			}
-			if (isSelf) { SelfValues++; selfKeys.Add(k); continue; }
+			// R89 (方案B): an addend the HOLDER does not declare cannot be its own. For a team-wide
+			// "編成時、味方全員に付与" grant the game writes Owner = HOLDER, so `isSelf` alone is not proof;
+			// the loadout is. The R87 census keeps counting EVERY value Owner called the holder's
+			// (SelfValues is unchanged); the ones the holder does not declare are ALSO emitted below so the
+			// export-time matcher can name the declarer.
+			bool holderDeclares = true;
+			bool hdv;
+			if (holderDecl.TryGetValue(k, out hdv)) holderDeclares = hdv;
+			if (isSelf && holderDeclares) { SelfValues++; selfKeys.Add(k); continue; }
+			if (isSelf) { SelfValues++; selfKeys.Add(k); SelfNotDeclared++; }
+			// else: Owner named someone else -- the pre-R89 path, unchanged.
 			if (!rate.ContainsKey(own))
 			{
 				owners.Add(own);
 				rate[own] = 0.0;
 				actual[own] = 0;
 				itemsOf[own] = new List<string>(2);
+				grantedOf[own] = false;
+				declOf[own] = "";
+			}
+			if (isSelf) grantedOf[own] = true;
+			string dkOf;
+			if (declKeys.TryGetValue(k, out dkOf) && dkOf.Length > 0)
+			{
+				string cur = declOf[own];
+				if (cur.Length == 0) declOf[own] = dkOf;
+				else if (("," + cur + ",").IndexOf("," + dkOf + ",", StringComparison.Ordinal) < 0)
+					declOf[own] = cur + "," + dkOf;
 			}
 			string[] parts = k.Split('|');
 			int v = 0;
-			int.TryParse(parts[1], out v);
+			// R89 (方案B): charge the REFERENCE-RESOLVED magnitude, not the declared one (see effOf).
+			effOf.TryGetValue(k, out v);
 			if (parts[0] == "Rate") rate[own] = rate[own] + v; else actual[own] = actual[own] + v;
 			itemsOf[own].Add(detail[k]);
 		}
@@ -313,6 +422,15 @@ public static class AtkAddFold
 			row.Base = b;
 			row.DeltaPower = dp;
 			row.Factor = attackPower / (attackPower - dp);
+			// R89 (方案B): a grant the holder does not declare rides out under the HOLDER's name so the
+			// export-time matcher (which alone sees the complete roster) can replace it with the declarer.
+			bool granted;
+			if (!grantedOf.TryGetValue(own, out granted)) granted = false;
+			row.Granted = granted;
+			row.HolderKey = selfKey;
+			row.HolderName = own;
+			string dks;
+			row.DeclKeys = declOf.TryGetValue(own, out dks) ? dks : "";
 			into.Add(row);
 			Emitted++;
 		}

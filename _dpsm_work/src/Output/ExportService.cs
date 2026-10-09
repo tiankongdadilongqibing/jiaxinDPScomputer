@@ -423,6 +423,9 @@ public static class ExportService
 		sb.Append(']');
 
 		// events
+		// R89 (方案B): settle granted-addend givers on the EVENT DATA first. The file and the contribution
+		// section are two views of the same fold, so resolving only the section would let them disagree.
+		ContributionSession.ResolveGrantedAtkAdd(s);
 		sb.Append(",\"events\":[");
 		first = true;
 		if (s.Events != null)

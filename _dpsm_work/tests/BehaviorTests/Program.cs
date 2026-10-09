@@ -59,8 +59,13 @@ internal static class Program
 	/// (a row budget AND a per-signature budget, so a sample can never become all one unit), the -1 vs 0
 	/// distinction for unreadable stats, the reset, and the writer's bytes -- which R80 taught us to parse
 	/// back rather than trust).
+	/// R89: 1600 -> 1629 (+29 in atkadd/grant + atkadd/grant-match: the charge a REFERENCED addend really
+	/// carries (a coefficient times a live stat, not a flat number -- the probe measured 1.00..1.02 per unit
+	/// of the referenced stat within one signature), the verdict that separates a team-wide grant from a
+	/// real self-buff (the holder's own loadout), and the team-scoped matcher that names the declarer, which
+	/// is the only thing that makes a mirror battle decidable).
 	/// </summary>
-	public const int ExpectedCases = 1600;
+	public const int ExpectedCases = 1629;
 
 	private static int Main(string[] args)
 	{
@@ -167,6 +172,7 @@ internal static class Program
 		Cases.DetailPerspectiveCases(r);
 		Cases.AtkAddDeclareCases(r);
 		Cases.AtkAddProbeCases(r);
+		Cases.AtkAddGrantCases(r);
 
 		int fail = r.Failed;
 		if (r.Cases != ExpectedCases)

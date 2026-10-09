@@ -55,6 +55,10 @@
          exactly what a reader has to be able to check, and the reading side is three lines in Chain.cs. -->
     <Compile Include="$(SrcRoot)\Model\AtkAddProbe.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddDeclarePolicy.cs" />
+    <!-- R89 (方案B): the grant matcher. The whole verdict (team scope, unique-or-nothing, and the
+         fallback that keeps a mapping error visible as a fallback rather than as a wrong attribution)
+         is pure, so the corpus can hold it. -->
+    <Compile Include="$(SrcRoot)\Policy\AtkAddGrantPolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddCensusPolicy.cs" />
     <Compile Include="$(SrcRoot)\Output\Contribution.cs" />
     <Compile Include="$(SrcRoot)\Output\CalcReconcile.cs" />

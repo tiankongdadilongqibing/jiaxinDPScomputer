@@ -524,12 +524,17 @@ public static partial class CompositionProbe
 			catch { }
 			var atkAddItems = new System.Collections.Generic.List<AtkAddItem>(8);
 			string buffs = BuildBuffText(atk, 40, false, atkAddItems);
+			// R89 (方案B): resolve each REFERENCED addend's live stat. The 1.7.38 probe proved these reads
+			// are safe AND that the attack-start snapshot and the hit-time value agreed on every one of the
+			// 399 sampled rows, so one read per stat per hit is enough. -1 = not read, never 0 (0 is a
+			// legal stat and must stay distinguishable from "we could not read it").
+			FillRefValues(atkAddItems, atk);
 			// 1.7.4 (阶段 G): the per-hit attribution inputs, computed HERE because this is the only place that
 			// has the attacker object, its name in the same key space the owners come from, and AttackPower.
 			brk.AtkAdd = new System.Collections.Generic.List<AtkAddRow>(4);
 			// 1.7.8 (P1-A): the self verdict is made on the ACTOR KEY first; the name is only the
 			// counted fallback, because a teammate can share the attacker's DisplayName.
-			try { AtkAddFold.Compute(brk.AttackPower, ActorKeyOf(atk), Aggregator.NameOf(atk), atkAddItems, brk.AtkAdd); } catch { }
+			try { AtkAddFold.Compute(brk.AttackPower, ActorKeyOf(atk), Aggregator.NameOf(atk), atkAddItems, brk.AtkAdd, HolderDeclaredKeys(atk)); } catch { }
 			// R88 probe: the attack-power evidence, taken at BOTH moments that can disagree. The published
 			// 攻击力 above comes from the attack-START snapshot while the addends were read at HIT time, and
 			// a team-wide grant of the shape "現在耐久の4% + 現在物理/魔法防御の100% を攻撃力に加算" is a
@@ -994,6 +999,75 @@ public static partial class CompositionProbe
 			_powAttacks.Clear();
 		}
 		catch { }
+	}
+
+	/// <summary>R89 (方案B): resolve the live stat each REFERENCED addend points at -- one read per stat
+	/// per hit, and only when some entry actually references it. The three references below are the ones
+	/// the corpus shows; every other reference keeps RefValue = -1, is charged at its declared value
+	/// (exactly the pre-R89 reading) and is counted by AtkAddFold.RefValueUnread. -1 from the getters means
+	/// "unreadable" and flows through unchanged, so a failed read is never mistaken for a stat of 0.</summary>
+	private static void FillRefValues(System.Collections.Generic.List<AtkAddItem> items, BattleObject atk)
+	{
+		if (items == null || items.Count == 0) return;
+		bool needLife = false, needDef = false, needMdef = false;
+		for (int i = 0; i < items.Count; i++)
+		{
+			string rt = items[i] == null ? null : items[i].RefType;
+			if (rt == "CurrentLife") needLife = true;
+			else if (rt == "CurrentDefense") needDef = true;
+			else if (rt == "CurrentMagicDefense") needMdef = true;
+		}
+		if (!needLife && !needDef && !needMdef) return;
+		int life = -1, def = -1, mdef = -1;
+		if (needLife) life = LifeOf(atk);
+		if (needDef) def = DefOf(atk);
+		if (needMdef) mdef = MdefOf(atk);
+		for (int i = 0; i < items.Count; i++)
+		{
+			AtkAddItem it = items[i];
+			if (it == null) continue;
+			string rt = it.RefType;
+			if (rt == "CurrentLife") it.RefValue = life;
+			else if (rt == "CurrentDefense") it.RefValue = def;
+			else if (rt == "CurrentMagicDefense") it.RefValue = mdef;
+		}
+	}
+
+	/// <summary>R89 (方案B): the addend keys the ATTACKER's own loadout declares, in the vocabulary
+	/// <see cref="AtkAddDeclarePolicy.DeclKey"/> builds. Read from the same roster the export writes, so
+	/// there is no new game read. Returns null when the attacker has no actor row yet -- AtkAddFold then
+	/// keeps the pre-R89 behaviour (every Owner==self value stays self) instead of guessing.
+	///
+	/// Not cached on purpose: the roster GROWS as the battle reveals abilities, and a cache filled on the
+	/// first hit would freeze a partial loadout for the whole battle. The walk is a handful of entries.</summary>
+	private static System.Collections.Generic.HashSet<string> HolderDeclaredKeys(BattleObject bo)
+	{
+		int key = ActorKeyOf(bo);
+		if (key <= 0) return null;
+		var set = new System.Collections.Generic.HashSet<string>();
+		try
+		{
+			BattleSession s = Aggregator.Session;
+			ActorStats a = s == null ? null : s.GetActor(bo, false);
+			// An EMPTY roster is not evidence that the holder declares nothing -- it is evidence that we
+			// have not seen its loadout yet. Return null so AtkAddFold keeps the pre-R89 reading instead of
+			// calling every matchable addend a grant on the strength of a loadout nobody has read.
+			if (a == null || a.Roster == null || a.Roster.Count == 0) return null;
+			for (int i = 0; i < a.Roster.Count; i++)
+			{
+				RosterAbility r = a.Roster[i];
+				if (r == null || r.Talents == null) continue;
+				for (int j = 0; j < r.Talents.Count; j++)
+				{
+					TalentRef t = r.Talents[j];
+					if (t == null) continue;
+					string dk = AtkAddDeclarePolicy.DeclKey(t.Type, t.P0, t.P1, t.P2);
+					if (dk.Length > 0) set.Add(dk);
+				}
+			}
+		}
+		catch { }
+		return set;
 	}
 
 	/// <summary>

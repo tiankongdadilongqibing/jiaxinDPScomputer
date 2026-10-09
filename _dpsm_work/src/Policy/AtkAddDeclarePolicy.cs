@@ -104,6 +104,19 @@ internal static class AtkAddDeclarePolicy
 		return tn + "|" + I(value) + "|" + I(refParam) + "|" + (refType ?? "");
 	}
 
+	/// <summary>
+	/// Is this RUNTIME reference name one the declaration table can express? A name outside the table can
+	/// never match a declaration, so "the holder does not declare it" carries NO information for such an
+	/// entry and must not be read as "somebody else granted it". Measured live: `ExistenceTime` appears on
+	/// real entries and is deliberately not modelled.
+	/// </summary>
+	public static bool RefTypeModelled(string refType)
+	{
+		if (string.IsNullOrEmpty(refType)) return true;
+		return refType == "CurrentLife" || refType == "CurrentPower"
+		    || refType == "CurrentDefense" || refType == "CurrentMagicDefense";
+	}
+
 	/// <summary>The label the export prints for one runtime addend, in the same shape the battle log and
 	/// the 增益 text use ("Actual+4(/refCurrentLife0)"), so a census row can be found in the log.</summary>
 	public static string ItemLabel(string type, int value, string refType, int refParam)

@@ -95,6 +95,12 @@ public static class ContributionSession
 							Label = ar.Label ?? "",
 							ByUnit = ar.ByUnit,
 							Factor = ar.Factor,
+							// R89 (方案B): carried so the roster pass below can replace a grant's holder
+							// name with the unit that actually declares the addend.
+							Granted = ar.Granted,
+							HolderKey = ar.HolderKey,
+							HolderName = ar.HolderName ?? "",
+							DeclKeys = ar.DeclKeys ?? "",
 						});
 					}
 				}
@@ -137,6 +143,17 @@ public static class ContributionSession
 								+ "/" + tr.P0.ToString(System.Globalization.CultureInfo.InvariantCulture);
 							if (!ca.Grants.Contains(g)) ca.Grants.Add(g);
 						}
+						// R89 (方案B): the DECLARED addends, in the vocabulary the runtime read uses. This
+						// is the loadout-side evidence that resolves a team-wide grant's giver (see
+						// ContributionFold.Granted): the game writes Owner = the HOLDER for such a grant,
+						// so the loadout is the only channel that names the declarer.
+						for (int k = 0; k < r.Talents.Count; k++)
+						{
+							TalentRef tr = r.Talents[k];
+							if (tr == null) continue;
+							string dk = AtkAddDeclarePolicy.DeclKey(tr.Type, tr.P0, tr.P1, tr.P2);
+							if (dk.Length > 0 && !ca.AtkAddDecls.Contains(dk)) ca.AtkAddDecls.Add(dk);
+						}
 					}
 				if (a.TalentTable != null)
 					for (int j = 0; j < a.TalentTable.Count; j++)
@@ -151,9 +168,85 @@ public static class ContributionSession
 		}
 	}
 
+	/// <summary>R89 (方案B): rewrite every GRANTED atkadd fold's giver from the HOLDER to the unit whose
+	/// loadout DECLARES the addend.
+	///
+	/// WHY ON THE SESSION, NOT ON A COPY. The serialised `calc.atkAdd` and the `contribution` section are
+	/// two views of ONE fact; resolving only the section would make the file and the section name different
+	/// givers for the same fold. So the rewrite happens on the event data itself, before either is written.
+	///
+	/// WHY AT EXPORT TIME. Only the complete roster can answer this. A per-hit verdict has to answer before
+	/// the roster exists, and a unit that joins later looks like "nobody declares it" on every earlier hit
+	/// -- the trap the R87 census documents. The match is scoped to the HOLDER'S TEAM, which is what makes
+	/// it decidable in a mirror battle where both sides field the same unit.
+	///
+	/// IDEMPOTENT: a fold that does not resolve falls back to its holder name, so calling this again with a
+	/// fuller roster can only move a fold forward, never leave a stale declarer behind.</summary>
+	public static void ResolveGrantedAtkAdd(BattleSession s)
+	{
+		if (s == null || s.Events == null || s.Events.Count == 0) return;
+		bool any = false;
+		for (int i = 0; i < s.Events.Count && !any; i++)
+		{
+			BattleEvent e = s.Events[i];
+			if (e == null || e.Calc.AtkAdd == null) continue;
+			for (int j = 0; j < e.Calc.AtkAdd.Count; j++)
+				if (e.Calc.AtkAdd[j] != null && e.Calc.AtkAdd[j].Granted) { any = true; break; }
+		}
+		if (!any) return;
+
+		var teamOf = new Dictionary<int, int>();
+		var declOf = new Dictionary<string, List<AtkAddDeclarer>>();
+		if (s.OrderedActors != null)
+		{
+			for (int i = 0; i < s.OrderedActors.Count; i++)
+			{
+				ActorStats a = s.OrderedActors[i];
+				if (a == null) continue;
+				teamOf[a.Key] = (int)a.Team;
+				if (a.Roster == null) continue;
+				for (int j = 0; j < a.Roster.Count; j++)
+				{
+					RosterAbility r = a.Roster[j];
+					if (r == null || r.Talents == null) continue;
+					for (int k = 0; k < r.Talents.Count; k++)
+					{
+						TalentRef t = r.Talents[k];
+						if (t == null) continue;
+						string dk = AtkAddDeclarePolicy.DeclKey(t.Type, t.P0, t.P1, t.P2);
+						if (dk.Length == 0) continue;
+						List<AtkAddDeclarer> l;
+						if (!declOf.TryGetValue(dk, out l)) { l = new List<AtkAddDeclarer>(2); declOf[dk] = l; }
+						bool dup = false;
+						for (int q = 0; q < l.Count; q++) if (l[q].Key == a.Key) { dup = true; break; }
+						if (!dup)
+							l.Add(new AtkAddDeclarer { Key = a.Key, Name = a.Name ?? "", Team = (int)a.Team });
+					}
+				}
+			}
+		}
+
+		for (int i = 0; i < s.Events.Count; i++)
+		{
+			BattleEvent e = s.Events[i];
+			if (e == null || e.Calc.AtkAdd == null) continue;
+			for (int j = 0; j < e.Calc.AtkAdd.Count; j++)
+			{
+				AtkAddRow ar = e.Calc.AtkAdd[j];
+				if (ar == null || !ar.Granted) continue;
+				string who = AtkAddGrantPolicy.Match(ar.DeclKeys, ar.HolderKey, teamOf, declOf);
+				ar.ByUnit = (who != null) ? who : ar.HolderName;
+			}
+		}
+	}
+
 	/// <summary>One-shot compute (no cache). The export path uses this.</summary>
 	public static ContributionResult Compute(BattleSession s, bool useFolds)
 	{
+		// R89 (方案B): settle who granted what BEFORE either the events or the section are read, so the two
+		// can never name different givers for the same fold. Idempotent, and a no-op once nothing is left
+		// unresolved.
+		ResolveGrantedAtkAdd(s);
 		List<ContributionHit> hits;
 		List<ContributionActor> roster;
 		BuildInputs(s, useFolds, out hits, out roster);
