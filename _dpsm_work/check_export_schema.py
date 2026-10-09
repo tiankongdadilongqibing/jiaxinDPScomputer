@@ -97,6 +97,15 @@ ATKADD_SELFDECLARED_KEYS_1737 = [
     ('givers', list), ('ambiguousItems', list), ('undeclaredItems', list),
 ]
 
+# R88: the attack-power PROBE -- the attacker's 耐久/物防/魔防 read at BOTH the attack-START snapshot and
+# the hit, next to the published 攻击力 and the addend list. Required only for plugin >= 1.7.38. Two
+# identities, both flat: hits == kept + dropped (so "the sample is empty" and "the sample is full" can
+# never look alike) and kept == len(rows) (so the budget counter cannot drift from the rows it describes).
+ATKADD_PROBE_KEYS_1738 = [
+    ('hits', int), ('kept', int), ('dropped', int), ('snapMiss', int), ('liveMiss', int),
+    ('maxPerSig', int), ('rows', list),
+]
+
 # reconcile keys, with the version that introduced them
 RECON_REQUIRED = [
     ('dmgEvents', int, '1.3.0'), ('withCalc', int, '1.3.0'), ('exact', int, '1.3.0'),
@@ -914,6 +923,26 @@ def check_export(d, name='<mem>'):
                         and sd['values'] != d['atkAdd']['selfValues']:
                     problems.append('atkAdd.selfDeclared.values(%d) != atkAdd.selfValues(%d)'
                                     % (sd['values'], d['atkAdd']['selfValues']))
+    # R88: the attack-power probe. Validated whenever present AND required from 1.7.38; the two identities
+    # are what make the bounded sample honest -- without them an empty sample and a full one look alike.
+    if 'atkAddProbe' in d and isinstance(d['atkAddProbe'], dict):
+        p = d['atkAddProbe']
+        for k, ty in ATKADD_PROBE_KEYS_1738:
+            if k not in p:
+                missing.append('atkAddProbe.%s' % k)
+            elif not isinstance(p[k], ty):
+                problems.append('atkAddProbe.%s type=%s want=%s'
+                                % (k, type(p[k]).__name__, _tname(ty)))
+        nums = [p.get(x) for x in ('hits', 'kept', 'dropped')]
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in nums):
+            hits, kept, dropped = nums
+            if hits != kept + dropped:
+                problems.append('atkAddProbe identity broken: hits(%d) != kept(%d) + dropped(%d)'
+                                % (hits, kept, dropped))
+            if isinstance(p.get('rows'), list) and kept != len(p['rows']):
+                problems.append('atkAddProbe.kept(%d) != len(rows)(%d)' % (kept, len(p['rows'])))
+    elif ver >= (1, 7, 38):
+        missing.append('atkAddProbe (since 1.7.38)')
     if 'paramOwners' in d and isinstance(d['paramOwners'], dict):
         # 2-tuple spec on purpose: the section is validated whenever present, so an export that
         # carries it is checked even when its version stamp predates the requirement.

@@ -89,6 +89,9 @@ public static partial class Aggregator
 		GiveApplierProbe.Reset();
 		ParamOwnerProbe.Reset();
 		AtkAddFold.Reset();
+		// R88: the probe's sample is per battle (it holds rows keyed by actor key, which the next battle
+		// re-numbers). Same place and same reason as every other probe reset above.
+		AtkAddProbe.Reset();
 		FactStore.Reset();
 		// R64: the auto-skill probe's per-slot charge state and activation history are per battle.
 		AutoSkillProbe.Reset();

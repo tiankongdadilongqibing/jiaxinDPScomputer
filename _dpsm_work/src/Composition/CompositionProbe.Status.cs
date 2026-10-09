@@ -35,6 +35,12 @@ public static partial class CompositionProbe
 		/// that landed while the token was mid-rebuild). Snapshotting the attack makes the pair consistent.</summary>
 		public int AtkPower;
 		public int OwnerPower;
+		/// <summary>R88 probe: the attacker's 耐久 / 物防 / 魔防 at ATTACK START, taken in the SAME instant
+		/// as <see cref="AtkPower"/>. A team-wide grant of the shape "現在耐久の4% + 現在物理/魔法防御の
+		/// 100% を攻撃力に加算" is a coefficient times a LIVE stat, so whether the published 攻击力 contains
+		/// such an addend can only be settled against a stat read at the SAME moment -- which is what these
+		/// three are for. -1 = unreadable (0 is a real 防御 value and must not be confusable with a failure).</summary>
+		public int AtkLife, AtkDef, AtkMdef;
 	}
 
 	private static readonly System.Collections.Generic.Dictionary<long, StatusSnap> _statusSnaps = new System.Collections.Generic.Dictionary<long, StatusSnap>();
@@ -67,6 +73,10 @@ public static partial class CompositionProbe
 			s.AtkStatuses = StatusSetOf(a);
 			s.VicStatuses = StatusSetOf(b);
 			s.AtkPower = LivePowerOf(a);
+			// R88 probe: the same instant as AtkPower, so the two can be compared offline (see StatusSnap).
+			s.AtkLife = LifeOf(a);
+			s.AtkDef = DefOf(a);
+			s.AtkMdef = MdefOf(a);
 			try
 			{
 				BattleObject own = calc.m_owner;
@@ -139,6 +149,46 @@ public static partial class CompositionProbe
 	{
 		try { return _curSnapValid ? _curSnap.OwnerPower : 0; }
 		catch { return 0; }
+	}
+
+	// ---- R88 probe: the attacker's plain int stats -------------------------------------------------
+	// Read-only, individually guarded, -1 = unreadable. These are ordinary managed property reads on a
+	// BattleObject the caller already holds (the same kind CompositionProbe.Chain already does for the
+	// VICTIM's 物防/魔防), so they add no hook and touch none of the plugin's hard constraints. They feed
+	// the probe only: nothing in the contribution model consumes them.
+
+	internal static int LifeOf(BattleObject bo)
+	{
+		try { return GameRef.IsNull(bo) ? -1 : bo.Life; } catch { return -1; }
+	}
+
+	internal static int DefOf(BattleObject bo)
+	{
+		try { return GameRef.IsNull(bo) ? -1 : bo.Defense; } catch { return -1; }
+	}
+
+	internal static int MdefOf(BattleObject bo)
+	{
+		try { return GameRef.IsNull(bo) ? -1 : bo.MagicDefense; } catch { return -1; }
+	}
+
+	/// <summary>R88 probe: the attacker's 耐久/物防/魔防 as snapshotted at ATTACK START. Same pointer check
+	/// as <see cref="SnapshotPowerFor"/>, so the three always describe the same unit as the published
+	/// 攻击力 -- reading them live instead would silently compare two different moments, which is exactly
+	/// the question this probe exists to answer.</summary>
+	internal static void SnapshotStatsFor(BattleObject bo, out int life, out int def, out int mdef)
+	{
+		life = -1; def = -1; mdef = -1;
+		try
+		{
+			if (!_curSnapValid || GameRef.IsNull(bo)) return;
+			long p = bo.Pointer.ToInt64();
+			if (p == 0 || p != _curSnap.Atk) return;
+			life = _curSnap.AtkLife;
+			def = _curSnap.AtkDef;
+			mdef = _curSnap.AtkMdef;
+		}
+		catch { }
 	}
 
 	internal static System.Collections.Generic.HashSet<string> StatusSetOf(BattleObject bo)

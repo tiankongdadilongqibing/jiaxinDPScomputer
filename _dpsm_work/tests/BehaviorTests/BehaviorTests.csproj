@@ -50,6 +50,10 @@
          parts this makes executable. The JSON writer rides along because R80 shipped a section whose
          writer produced unquoted strings and no compiled test could see the bytes. -->
     <Compile Include="$(SrcRoot)\Model\AtkAddCensus.cs" />
+    <!-- R88: the attack-power probe's bounded store and its JSON writer. Pure: the SAMPLING rule (a row
+         budget plus a per-signature budget, so a sample can never be all one unit) and the bytes are
+         exactly what a reader has to be able to check, and the reading side is three lines in Chain.cs. -->
+    <Compile Include="$(SrcRoot)\Model\AtkAddProbe.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddDeclarePolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddCensusPolicy.cs" />
     <Compile Include="$(SrcRoot)\Output\Contribution.cs" />

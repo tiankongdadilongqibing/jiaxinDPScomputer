@@ -530,6 +530,22 @@ public static partial class CompositionProbe
 			// 1.7.8 (P1-A): the self verdict is made on the ACTOR KEY first; the name is only the
 			// counted fallback, because a teammate can share the attacker's DisplayName.
 			try { AtkAddFold.Compute(brk.AttackPower, ActorKeyOf(atk), Aggregator.NameOf(atk), atkAddItems, brk.AtkAdd); } catch { }
+			// R88 probe: the attack-power evidence, taken at BOTH moments that can disagree. The published
+			// 攻击力 above comes from the attack-START snapshot while the addends were read at HIT time, and
+			// a team-wide grant of the shape "現在耐久の4% + 現在物理/魔法防御の100% を攻撃力に加算" is a
+			// COEFFICIENT times a LIVE stat -- so which moment the game used decides what the addend was, and
+			// only a real battle can say. Read-only, individually guarded, every failure counted; nothing in
+			// the contribution model consumes it, so it moves no published number.
+			try
+			{
+				int sl, sd, sm, ll, ld, lm;
+				SnapshotStatsFor(atk, out sl, out sd, out sm);
+				ll = LifeOf(atk); ld = DefOf(atk); lm = MdefOf(atk);
+				BattleSession ps = Aggregator.Session;
+				AtkAddProbe.Note(ps == null ? 0.0 : ps.ActiveSeconds, ActorKeyOf(atk), Aggregator.NameOf(atk),
+				                 brk.AttackPower, sl, sd, sm, ll, ld, lm, atkAddItems);
+			}
+			catch { }
 			if (!string.IsNullOrEmpty(buffs)) sb2.Append(" · 增益:").Append(buffs);
 			if (!string.IsNullOrEmpty(atkModText)) sb2.Append(" · 与伤害补正:").Append(atkModText);
 			line2 = sb2.ToString();

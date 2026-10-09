@@ -761,6 +761,13 @@ public static class ExportService
 		sb.Append(",\"selfDeclared\":");
 		AtkAddCensusWriter.AppendJson(sb, s);
 		sb.Append('}');
+		// R88 探针: the attack-power evidence read at BOTH moments that can disagree (the published 攻击力
+		// comes from the attack-START snapshot; the addend list is read at HIT time). A team-wide grant of
+		// the shape "現在耐久の4% + 現在物理/魔法防御の100%" is a coefficient times a LIVE stat, so this is
+		// what decides whether such an addend is already inside the published figure and which moment it was
+		// computed from. Read-only, bounded sample, every refusal counted; it moves no published number.
+		sb.Append(",\"atkAddProbe\":");
+		AtkAddProbe.AppendJson(sb);
 		sb.Append(",\"statsRows\":");
 		AbilityRoster.AppendStatsJson(sb);
 		// 1.6.0 (阶段 E): the contribution section. Derived here, from the event list, exactly like

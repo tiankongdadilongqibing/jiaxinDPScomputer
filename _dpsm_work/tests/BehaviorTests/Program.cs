@@ -55,8 +55,12 @@ internal static class Program
 	/// against abilities whose printed name states the same fact -- and the team scope is the whole reason the
 	/// match is decidable in a mirror battle. Both are executed here, together with the two identities the
 	/// guard asserts and the writer's bytes, which R80 taught us to parse back rather than trust).
+	/// R88: 1576 -> 1600 (+24 in atkadd/probe: the attack-power probe's bounded store. The sampling rule
+	/// (a row budget AND a per-signature budget, so a sample can never become all one unit), the -1 vs 0
+	/// distinction for unreadable stats, the reset, and the writer's bytes -- which R80 taught us to parse
+	/// back rather than trust).
 	/// </summary>
-	public const int ExpectedCases = 1576;
+	public const int ExpectedCases = 1600;
 
 	private static int Main(string[] args)
 	{
@@ -162,6 +166,7 @@ internal static class Program
 		// publish them are pure and live in Ui/DetailPerspective.cs, where the suite can hold them.
 		Cases.DetailPerspectiveCases(r);
 		Cases.AtkAddDeclareCases(r);
+		Cases.AtkAddProbeCases(r);
 
 		int fail = r.Failed;
 		if (r.Cases != ExpectedCases)

@@ -1296,6 +1296,22 @@ MUTATIONS = [
          find='\t\t\tsb.Append(",\\"name\\":\\"").Append(JsonText.Str(g.Name)).Append(\'"\');',
          repl='\t\t\tsb.Append(",\\"name\\":").Append(JsonText.Str(g.Name));',
          expect="atkadd/self-declared/the-census-json-is-parseable-and-quotes-its-strings"),
+    # R88: the attack-power probe's bounded store. Two budgets and the bytes; each mutation breaks exactly
+    # one of them, and the case it reddens is the one that holds it. A probe whose sample silently became
+    # all one unit, or whose rows drifted from the counter describing them, would answer the wrong question
+    # convincingly -- which is worse than answering none.
+    dict(name="atkadd-probe-ignores-the-per-signature-budget", file="Model/AtkAddProbe.cs",
+         find="\t\tif (_rows.Count >= MaxRows || seen >= MaxPerSig) { Dropped++; return; }",
+         repl="\t\tif (_rows.Count >= MaxRows) { Dropped++; return; }",
+         expect="atkadd/probe/one-signature-cannot-fill-the-sample"),
+    dict(name="atkadd-probe-ignores-the-row-budget", file="Model/AtkAddProbe.cs",
+         find="\t\tif (_rows.Count >= MaxRows || seen >= MaxPerSig) { Dropped++; return; }",
+         repl="\t\tif (seen >= MaxPerSig) { Dropped++; return; }",
+         expect="atkadd/probe/the-row-budget-caps-the-sample"),
+    dict(name="atkadd-probe-json-drops-the-quotes-on-a-name", file="Model/AtkAddProbe.cs",
+         find='\t\t\tsb.Append(",\\"atk\\":\\"").Append(JsonText.Str(r.Atk)).Append(\'"\');',
+         repl='\t\t\tsb.Append(",\\"atk\\":").Append(JsonText.Str(r.Atk));',
+         expect="atkadd/probe/the-probe-json-is-parseable"),
     dict(name="comment-only-control", file="Model/BattleSession.cs",
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",
