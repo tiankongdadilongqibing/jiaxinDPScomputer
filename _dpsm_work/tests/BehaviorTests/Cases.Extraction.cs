@@ -485,6 +485,51 @@ internal static partial class Cases
 		r.EqD("and-the-credited-total-is-the-enemy-hit", srow.Total, 100.0);
 		r.EqD("so-in-domain-attribution-is-still-complete", sres.Stats.CreditedShare, 1.0);
 
+		// ---------------------------------------------------------------------------------------------
+		// R90: 回復反転 (heal reversal) reports NO attacker. Aggregator.Stats.cs drops the owner==victim
+		// self-reference instead of naming the victim as its own attacker, so such a hit arrives here with
+		// AttackerKey == 0 AND Friendly == true. Three things must hold, and the first is the user's report:
+		//   * nobody is credited with a 自伤 they never performed (the per-actor column stays 0);
+		//   * the hit is STILL same-team, i.e. it stays in selfTeam* and OUT of unknownAttacker --
+		//     classifying it by "nobody was named" would move it into the unidentified-ENEMY pool and
+		//     break `totalsDealt == analyzable + outsideTeam + selfTeam`;
+		//   * a NAMED same-team attacker keeps publishing its friendly amount (the R60/R61 behaviour).
+		r.Group("extract/self-ref");
+		var srTeam = new List<ContributionActor> { CensusActor(3, "TANK", 1), CensusActor(1, "BOSS", 2) };
+		var srHits = new List<ContributionHit>
+		{
+			CensusHit(100.0, 3, "BOSS", 1),   // a normal enemy hit, so both sides of the identity are present
+			CensusHit(40.0, 0, "TANK", 3),    // 回復反転: the game named nobody
+		};
+		srHits[1].Friendly = true;
+		// totalsDealt is passed explicitly so the ledger identity below has both sides of the equation.
+		ContributionResult srres = Contribution.Compute(srHits, srTeam, 1, 140.0);
+		ContributionActorRow srrow = null;
+		for (int si = 0; si < srres.Actors.Count; si++) if (srres.Actors[si].Key == 3) srrow = srres.Actors[si];
+		r.True("the-victims-row-still-exists", srrow != null);
+		r.EqD("a-reversal-with-no-attacker-credits-the-victim-with-no-self-damage", srrow.Friendly, 0.0);
+		r.Eq("and-with-no-friendly-hit", srrow.FriendlyHits, 0);
+		r.EqD("it-is-still-counted-as-same-team-damage", srres.Stats.SelfTeamDamage, 40.0);
+		r.Eq("with-its-hit-count", srres.Stats.SelfTeamHits, 1);
+		r.Eq("and-it-is-NOT-filed-as-an-unknown-ENEMY-attacker", srres.Stats.UnknownAttackerHits, 0);
+		r.EqD("nor-as-outside-team", srres.Stats.OutsideTeamDamage, 0.0);
+		r.EqD("the-identity-holds: dealt == analyzable + outsideTeam + selfTeam",
+			srres.Stats.TotalsDealt,
+			srres.Stats.Analyzable + srres.Stats.OutsideTeamDamage + srres.Stats.SelfTeamDamage);
+		// and the NAMED case must keep the old behaviour exactly. It needs a normal hit as well: an actor
+		// with no direct damage and no credit is not emitted as a row at all (see Contribution.Compute).
+		var srNamed = new List<ContributionHit>
+		{
+			CensusHit(100.0, 3, "BOSS", 1),
+			CensusHit(40.0, 3, "TANK", 3),
+		};
+		srNamed[1].Friendly = true;
+		ContributionResult srres2 = Contribution.Compute(srNamed, srTeam, 1, 140.0);
+		ContributionActorRow srrow2 = null;
+		for (int si = 0; si < srres2.Actors.Count; si++) if (srres2.Actors[si].Key == 3) srrow2 = srres2.Actors[si];
+		r.EqD("a-named-same-team-attacker-still-publishes-its-friendly-amount", srrow2.Friendly, 40.0);
+		r.Eq("and-its-hit-count", srrow2.FriendlyHits, 1);
+
 		// back to the family the caption cases below belong to: the group label is part of a case NAME, so
 		// leaving them in extract/friendly-split would rename four cases (and a negative control keys on one).
 		r.Group("extract/pending");

@@ -1328,6 +1328,26 @@ MUTATIONS = [
          find='\t\t\t\telse if (foundKey != l[j].Key) return null;   // ambiguous within the team',
          repl='\t\t\t\telse if (false) return null;',
          expect="atkadd/grant-match/two-declarers-on-one-team-resolve-to-nobody"),
+    # ---- R90: 回復反転 reports NO attacker, so its hit reaches the contribution core with AttackerKey == 0
+    # and Friendly == true. The two mutations break the two halves of the fix: classifying same-team damage by
+    # "was anyone named" (which moves it into the unidentified-ENEMY pool and breaks the ledger identity
+    # `totalsDealt == analyzable + outsideTeam + selfTeam`), and falling back to the victim's own key when
+    # nobody was named (which reproduces exactly the 自伤 the user reported).
+    dict(name="selfref-same-team-classified-by-named-attacker", file="Output/Contribution.cs",
+         find="\t\t\tif (hit.Friendly)\n\t\t\t{",
+         repl="\t\t\tif (hit.Friendly && named)\n\t\t\t{",
+         expect="extract/self-ref/and-it-is-NOT-filed-as-an-unknown-ENEMY-attacker"),
+    dict(name="selfref-unnamed-falls-back-to-the-victim", file="Output/Contribution.cs",
+         find="\t\t\tbool named = hit.AttackerKey != 0 && ix.Team.TryGetValue(hit.AttackerKey, out attacker);",
+         repl="\t\t\tbool named = ix.Team.TryGetValue(hit.AttackerKey != 0 ? hit.AttackerKey : hit.VictimKey, out attacker);",
+         expect="extract/self-ref/a-reversal-with-no-attacker-credits-the-victim-with-no-self-damage"),
+    # ---- R91: R90's first attempt only dropped the owner==VICTIM self-reference; the teammate half is the
+    # same defect (回復反転 names the HEALER as the owner). The mutation makes a same-team owner count as an
+    # attacker again -- i.e. reproduces exactly the 自伤 the user re-reported.
+    dict(name="owner-fallback-same-team-counts-as-an-attacker", file="Policy/AttributionPolicy.cs",
+         find="\t\treturn ownerTeam == victimTeam;",
+         repl="\t\treturn ownerTeam != victimTeam;",
+         expect="policy/owner-fallback/an-owner-on-the-victims-team-is-not-an-attacker"),
     dict(name="comment-only-control", file="Model/BattleSession.cs",
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",

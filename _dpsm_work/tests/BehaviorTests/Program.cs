@@ -64,8 +64,18 @@ internal static class Program
 	/// of the referenced stat within one signature), the verdict that separates a team-wide grant from a
 	/// real self-buff (the holder's own loadout), and the team-scoped matcher that names the declarer, which
 	/// is the only thing that makes a mirror battle decidable).
+	/// R90: 1629 -> 1639 (+10 in extract/self-ref: 回復反転 reports no attacker, so the hit reaches the
+	/// contribution core with AttackerKey == 0 and Friendly == true. The cases pin that the victim is NOT
+	/// credited with a 自伤 it never performed, that the hit stays in selfTeam* (and out of unknownAttacker,
+	/// which is what keeps `totalsDealt == analyzable + outsideTeam + selfTeam` exact), and that a NAMED
+	/// same-team attacker keeps publishing its amount).
+	/// R91: 1639 -> 1645 (+6 in policy/owner-fallback: R90 only dropped the owner==VICTIM self-reference,
+	/// and the user's re-test showed the teammate half is the same defect -- 回復反転 names the HEALER as
+	/// the owner, so a same-team owner is never an attacker either. The verdict that decides this is now a
+	/// pure policy the suite executes, with the two cases that must NOT change (an owner on the other team
+	/// is the summon case the fallback exists for; a missing owner is the calc-source route)).
 	/// </summary>
-	public const int ExpectedCases = 1629;
+	public const int ExpectedCases = 1645;
 
 	private static int Main(string[] args)
 	{

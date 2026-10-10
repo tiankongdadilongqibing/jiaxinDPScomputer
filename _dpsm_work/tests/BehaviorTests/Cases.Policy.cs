@@ -246,5 +246,23 @@ internal static partial class Cases
 		r.Str("tag-attacker", AttributionPolicy.CalcSourceTag(CalcSourceKind.Attacker), "calcA");
 		r.Str("tag-owner", AttributionPolicy.CalcSourceTag(CalcSourceKind.Owner), "calcO");
 		r.Str("tag-unknown", AttributionPolicy.CalcSourceTag(CalcSourceKind.None), "calc?");
+
+		r.Group("policy/owner-fallback");
+		// R90/R91: 回復反転 calls BattleObject.Damage with attacker = null and owner = the unit whose
+		// HEAL was reversed. Treating that owner as the attacker is what published a 自伤 no unit
+		// performed, so the verdict is executed here instead of only described in a comment.
+		r.True("an-owner-on-the-victims-team-is-not-an-attacker",
+		       AttributionPolicy.OwnerFallbackNamesNoAttacker(true, true, 1, 1));
+		r.True("nor-is-the-victim-itself (the R90 half)",
+		       AttributionPolicy.OwnerFallbackNamesNoAttacker(true, true, 2, 2));
+		r.True("an-owner-on-the-OTHER-team-IS-an-attacker (the summon case the fallback exists for)",
+		       !AttributionPolicy.OwnerFallbackNamesNoAttacker(true, true, 2, 1));
+		r.True("a-real-attacker-is-never-affected",
+		       !AttributionPolicy.OwnerFallbackNamesNoAttacker(false, true, 1, 1));
+		r.True("a-missing-owner-is-not-no-attacker (that is the calc-source route)",
+		       !AttributionPolicy.OwnerFallbackNamesNoAttacker(true, false, 0, 1));
+		r.True("an-unknown-team-proves-nothing",
+		       !AttributionPolicy.OwnerFallbackNamesNoAttacker(true, true, 0, 1)
+		       && !AttributionPolicy.OwnerFallbackNamesNoAttacker(true, true, 1, 0));
 	}
 }

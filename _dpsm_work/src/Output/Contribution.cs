@@ -553,8 +553,33 @@ public static class Contribution
 			ContributionHit hit = hits[hi];
 			st.Events++;
 			st.EventSumAll += hit.Damage;
-			ContributionActor attacker;
-			if (hit.AttackerKey == 0 || !ix.Team.TryGetValue(hit.AttackerKey, out attacker))
+			ContributionActor attacker = null;
+			bool named = hit.AttackerKey != 0 && ix.Team.TryGetValue(hit.AttackerKey, out attacker);
+			if (hit.Friendly)
+			{
+				// 1.7.13 (R61, user decision): same-team damage is the ENEMY's effect (回復反転 turns the team's
+				// healing into damage on itself) and it is not contribution, so it is OUT of the analysed pool:
+				// it is neither in analyzableDealt nor credited. It is not dropped either -- the session ledger
+				// counts it in selfTeam*, which is what keeps `totalsDealt == analyzable + outsideTeam + selfTeam`
+				// exact.
+				//
+				// R90: this test comes BEFORE the "no attacker" one on purpose. 回復反転 reports NO attacker at
+				// all (Aggregator.Stats.cs drops the owner==victim self-reference), so classifying these hits by
+				// "nobody was named" would move them out of selfTeam and into unknownAttacker -- breaking the
+				// identity above and re-labelling same-team damage as an unidentified ENEMY hit. Same-team is
+				// decided by the flag; the per-actor credit additionally needs someone to have been named,
+				// because crediting the victim with its own 自伤 is the very thing R90 removes.
+				st.SelfTeamHits++;
+				st.SelfTeamDamage += hit.Damage;
+				if (named)
+				{
+					Credit fc = credits[attacker.Key];
+					fc.Friendly += hit.Damage;
+					fc.FriendlyHits++;
+				}
+				continue;
+			}
+			if (!named)
 			{
 				// P0-B (1.7.8): a hit we cannot analyse is COUNTED, never silently skipped -- the old
 				// `continue` made contribution.hits disagree with reconcile.dmgEvents with nothing in
@@ -563,19 +588,6 @@ public static class Contribution
 				{ st.OutsideTeamHits++; st.OutsideTeamDamage += hit.Damage; }
 				else
 				{ st.UnknownAttackerHits++; st.UnknownAttackerDamage += hit.Damage; }
-				continue;
-			}
-			if (hit.Friendly)
-			{
-				// 1.7.13 (R61, user decision): same-team damage is the ENEMY's effect (回復反転 turns the team's
-				// healing into damage on itself) and it is not contribution, so it is OUT of the analysed pool:
-				// it is neither in analyzableDealt nor credited. It is not dropped either -- the session ledger
-				// counts it (selfTeam*) and the attacker's own row publishes it (friendly/friendlyHits).
-				st.SelfTeamHits++;
-				st.SelfTeamDamage += hit.Damage;
-				Credit fc = credits[attacker.Key];
-				fc.Friendly += hit.Damage;
-				fc.FriendlyHits++;
 				continue;
 			}
 			hitIndex++;

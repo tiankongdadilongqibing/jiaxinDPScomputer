@@ -136,12 +136,35 @@ public static partial class Aggregator
 			attrMode = (!GameRef.IsNull(owner) && !GameRef.Same(owner, attacker)) ? "A+O" : "A";
 		else if (!GameRef.IsNull(owner)) attrMode = "O";
 
-		// Damage dealt to the attacker's OWN team is not output: 回復反転 (heal reversal, wiki:
-		// damage = 20% of the heal value) and self-damage skills both land here. Team is read from
-		// the objects themselves, so identical names on both sides cannot fool this check --
-		// unlike the old name-based heuristics, which is why reversal damage used to be counted
-		// as the healer's DPS.
-		bool friendly = IsSameTeam(source, victim);
+		// R90/R91: an owner fallback names an OWNER, not an attacker.
+		//
+		// 回復反転 (heal reversal) calls BattleObject.Damage with attacker = null and owner = the unit
+		// whose HEAL was reversed. R90 dropped the case where that owner IS the victim; the user's
+		// re-test showed the other half is the same defect: when the healer is a TEAMMATE, the owner
+		// fallback names that teammate as the attacker and books the damage as ITS 自伤 -- for a unit
+		// that only cast a heal. MEASURED 2026-10-10 (battle_9999_20261010_200352): every cross-unit
+		// friendly hit pairs 1:1 in time and target with a heal the named unit had just cast, at exactly
+		// 1.20x its amount (18,245 -> 21,894 / 23,366 -> 28,039 / 15,119 -> 18,142), and the live calc
+		// reports m_damageSource = 15 for all of them.
+		//
+		// So the test is not "owner == victim" but "the owner is on the victim's own team": an owner
+		// fallback onto the victim's side is never an attack. The rule this file already follows -- an
+		// unreadable attacker is COUNTED, never invented -- applies to the whole family.
+		//
+		// The hit is STILL same-team damage, so `friendly` stays true: it must keep landing in the
+		// ledger's selfTeam* family (Contribution.Compute classifies on this flag, not on whether anyone
+		// was named) and keep being excluded from the analysed pool. What goes away is the per-actor
+		// credit. attrMode carries the evidence and keeps the two shapes apart: "O:self" (the owner IS
+		// the victim) and "O:team" (the owner is a teammate) are both countable offline. The owner's name
+		// is NOT lost -- the event's own `owner` field still carries it.
+		bool ownerIsNoAttacker = AttributionPolicy.OwnerFallbackNamesNoAttacker(
+			GameRef.IsNull(attacker), !GameRef.IsNull(owner), TeamOf(owner), TeamOf(victim));
+		if (ownerIsNoAttacker)
+		{
+			attrMode = GameRef.Same(source, victim) ? "O:self" : "O:team";
+			source = null;
+		}
+		bool friendly = ownerIsNoAttacker || IsSameTeam(source, victim);
 
 		ActorStats actorStats = null;
 		if (!GameRef.IsNull(source))
@@ -149,7 +172,7 @@ public static partial class Aggregator
 			actorStats = Session.GetActor(source, create: true);
 			if (actorStats != null) Accumulate(actorStats, damage, attrMode, friendly);
 		}
-		else
+		else if (!ownerIsNoAttacker)
 		{
 			// Try to resolve the attacker from the recent damage-calculation activity
 			// (many enemy/area attacks carry no attacker/owner on BattleObject.Damage itself).

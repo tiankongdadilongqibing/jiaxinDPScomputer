@@ -144,4 +144,35 @@ internal static class AttributionPolicy
 			default: return "calc?";
 		}
 	}
+
+	/// <summary>
+	/// R90/R91: is an owner-fallback hit one that names NO attacker?
+	///
+	/// 回復反転 (heal reversal) calls BattleObject.Damage with attacker = null and owner = the unit whose
+	/// HEAL was reversed, so treating that owner as the attacker books the damage as the healer's own
+	/// 自伤 -- for a unit that only cast a heal. MEASURED 2026-10-10 (battle_9999_20261010_200352): every
+	/// cross-unit friendly hit pairs 1:1 in time and target with a heal the named unit had just cast, at
+	/// exactly 1.20x its amount (18,245 -> 21,894 / 23,366 -> 28,039 / 15,119 -> 18,142).
+	///
+	/// The test is NOT "owner == victim" (R90's first, too-narrow attempt) but "the owner is on the
+	/// victim's own team": an owner fallback onto the victim's side is never an attack. An owner on the
+	/// OTHER team is untouched -- that is the summon case the fallback exists for.
+	///
+	/// Two false-returning guards matter and are the reason this is not a one-line expression:
+	///   * a MISSING owner is NOT "no attacker" -- it is the calc-source route (many enemy/area attacks
+	///     carry neither attacker nor owner, and that path is what resolves them);
+	///   * an UNKNOWN team (0) proves nothing, so it keeps the old behaviour rather than guessing, which
+	///     is also how the object-based IsSameTeam fails.
+	///
+	/// Pure on purpose: team identity is an int comparison, so the suite executes the verdict that decides
+	/// whether a hit is credited to anyone, instead of only reading it in a comment.
+	/// </summary>
+	public static bool OwnerFallbackNamesNoAttacker(bool attackerMissing, bool ownerPresent,
+	                                                int ownerTeam, int victimTeam)
+	{
+		if (!attackerMissing) return false;                      // a real attacker was reported
+		if (!ownerPresent) return false;                         // nothing named: the calc-source route
+		if (ownerTeam == 0 || victimTeam == 0) return false;     // an unknown team proves nothing
+		return ownerTeam == victimTeam;                          // owner on the victim's side = a healer
+	}
 }
