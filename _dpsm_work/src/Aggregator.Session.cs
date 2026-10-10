@@ -98,6 +98,11 @@ public static partial class Aggregator
 		// R75: the absorb probe's per-victim before-state (keyed by BattleObject) and its buckets are per
 		// battle; the keys must not outlive the objects they point at.
 		AbsorbProbe.Reset();
+		// R93: the barrier sampler's per-unit last-seen state is keyed by actor key, which the next battle
+		// re-numbers -- same place and same reason as every other probe reset above.
+		BarrierProbe.Reset();
+		// R94: the shield timeline is per battle and keyed by actor key, which the next battle re-numbers.
+		ShieldTraceRegistry.Reset();
 		// R66: the 技能时间表's activation list is per battle too (the page shows THIS battle).
 		SkillTimelineProbe.Reset();
 		// Ability rosters and talent activation counters are per-battle state cached on ActorStats.

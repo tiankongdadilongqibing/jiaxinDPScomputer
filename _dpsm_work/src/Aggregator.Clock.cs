@@ -172,6 +172,16 @@ public static partial class Aggregator
 			// sit on the frame path; it also stamps the activation instant when the command postfix is
 			// absent. See Diagnostics/AutoSkillProbe.cs.
 			AutoSkillProbe.Observe(val, Session);
+			// R93: the shield sampler. Timer-driven on purpose (see Diagnostics/BarrierProbe.cs): the
+			// per-hit before/after pair in AbsorbProbe samples an instant in which the barrier value never
+			// moves, so it cannot answer "how much is left". Cheap -- one TryCast + two property reads per
+			// party unit per 200 ms, and the party side is a handful of units.
+			BarrierProbe.Sample();
+			// R94: the shield TIMELINE the F6 承伤明细 page reads. A separate sampler from the probe above on
+			// purpose (see Runtime/ShieldTraceRegistry.cs): the probe is a Debug-gated log channel, this is
+			// the feature, and switching the probe off must not blank the panel. Same 200 ms cadence, ally
+			// side only, no Harmony patch.
+			ShieldTraceRegistry.Observe(Session);
 			// diagnostic: real clock vs game counter vs engine deltas. One run is enough to check that
 			// active tracks wall 1:1 and to spot the engine's fixed-step behaviour (see the Clock field).
 			try

@@ -29,7 +29,17 @@ public static partial class OverlayUGUI
 	public static ViewMode View = ViewMode.Roster;
 
 	private static int _detailIdx;
-	private static ViewMode _viewBeforeDetail = ViewMode.Roster;
+
+	// R96: ONE RETURN SLOT PER PAGE. These four pages all remember where they were opened from, and until
+	// R96 they shared a single field -- so opening F3/F5/F4 FROM the detail page overwrote the detail page's
+	// OWN return target with `Detail`, and the bar's `F6返回` entry then ran `View = _viewBeforeDetail`,
+	// setting the view to the page it was leaving (a dead button; user report 2026-10-11). The store and the
+	// verdict behind `Recall` live in `Ui/PageReturn.cs`, which the behaviour suite compiles.
+	private const string PageDetail = "detail";
+	private const string PageTaken = "taken";
+	private const string PageContribution = "contribution";
+	private const string PageTimeline = "timeline";
+	private static readonly PageReturnSlots<ViewMode> _returnSlots = new PageReturnSlots<ViewMode>();
 
 	/// <summary>R85: which side of the F6 detail view is on screen -- false = 输出明细 (the damage this unit
 	/// DEALT, the original page), true = 承伤明细 (the damage this unit TOOK). F2 flips it and the detail
@@ -578,13 +588,13 @@ public static partial class OverlayUGUI
 		if (View == ViewMode.Taken)
 		{
 			if (shift) _takenVanguardOnly = !_takenVanguardOnly;
-			else View = _viewBeforeDetail;
+			else View = _returnSlots.Recall(PageTaken, ViewMode.Taken, ViewMode.Roster);
 		}
 		// R84: entering the page always starts on its first entry (the biggest victim). Flipping the 前衛
 		// filter does NOT clear the selection: the chosen character is remembered by key, so it stays on
 		// screen whenever the filter still contains it, and the page falls back to the first entry when it
 		// does not.
-		else { _takenActorKey = 0; _viewBeforeDetail = View; View = ViewMode.Taken; }
+		else { _takenActorKey = 0; _returnSlots.Remember(PageTaken, View); View = ViewMode.Taken; }
 		_scrollOffset = 0f;
 		_lastRefresh = 0f;
 	}
@@ -609,8 +619,11 @@ public static partial class OverlayUGUI
 
 	internal static void ActF5()
 	{
-		if (View == ViewMode.Contribution) View = ViewMode.Roster;
-		else { _viewBeforeDetail = View; View = ViewMode.Contribution; }
+		// R96: the leave branch used to be a hard-coded `ViewMode.Roster` while the other three pages
+		// restored a remembered view. It now uses its OWN slot like the rest, so F5 returns to whatever it
+		// was opened from (e.g. the chart page) instead of always dumping the reader on the roster.
+		if (View == ViewMode.Contribution) View = _returnSlots.Recall(PageContribution, ViewMode.Contribution, ViewMode.Roster);
+		else { _returnSlots.Remember(PageContribution, View); View = ViewMode.Contribution; }
 		_scrollOffset = 0f;
 		_lastRefresh = 0f;
 	}
@@ -618,8 +631,8 @@ public static partial class OverlayUGUI
 	internal static void ActF6()
 	{
 		// F6 toggles the damage-detail view independently from F10 (roster/chart).
-		if (View == ViewMode.Detail) View = _viewBeforeDetail;
-		else { _viewBeforeDetail = View; View = ViewMode.Detail; }
+		if (View == ViewMode.Detail) View = _returnSlots.Recall(PageDetail, ViewMode.Detail, ViewMode.Roster);
+		else { _returnSlots.Remember(PageDetail, View); View = ViewMode.Detail; }
 		_detailIdx = 0;
 		_detailWhoKey = "";
 		_detailPage = 0;
@@ -703,8 +716,8 @@ public static partial class OverlayUGUI
 	/// <summary>The 技能时间表 page (F4 while the panel is visible): toggles it like the other pages.</summary>
 	internal static void ActTimeline()
 	{
-		if (View == ViewMode.Timeline) View = _viewBeforeDetail;
-		else { _viewBeforeDetail = View; View = ViewMode.Timeline; }
+		if (View == ViewMode.Timeline) View = _returnSlots.Recall(PageTimeline, ViewMode.Timeline, ViewMode.Roster);
+		else { _returnSlots.Remember(PageTimeline, View); View = ViewMode.Timeline; }
 		_scrollOffset = 0f;
 		_lastRefresh = 0f;
 	}

@@ -755,7 +755,13 @@ public static class ExportService
 		  .Append(",\"selfByKey\":").Append(AtkAddFold.SelfByKey)
 		  .Append(",\"selfByNameFallback\":").Append(AtkAddFold.SelfByNameFallback)
 		  .Append(",\"nameCollision\":").Append(AtkAddFold.NameCollision)
-		  .Append(",\"ownerUnknown\":").Append(AtkAddFold.OwnerUnknown);
+		  .Append(",\"ownerUnknown\":").Append(AtkAddFold.OwnerUnknown)
+		  // R92: the counters of the granted-row split -- how many GRANTED rows resolved to nobody (and so
+		  // stayed with the holder) and how many ITEMS an unmodelled reference held in the holder's credit.
+		  // Additive fields; required only from plugin 1.7.42 (check_export_schema.py), so every older
+		  // export keeps validating unchanged.
+		  .Append(",\"grantFellBackToHolder\":").Append(AtkAddFold.GrantFellBackToHolder)
+		  .Append(",\"selfBecauseRefUnmodelled\":").Append(AtkAddFold.SelfBecauseRefUnmodelled);
 		// R87 (方案A): WHERE the self-classified addends came from. A team-wide "編成時、味方全員に付与"
 		// grant has its ParamData.Owner written as the HOLDER, so the fold calls it self and the granter
 		// gets no credit -- this sub-object answers "who could have declared it" from the loadout, as a
@@ -791,7 +797,7 @@ public static class ExportService
 				// section is the data, and the data is already in the file. Degrade to a section that
 				// says it failed -- deliberately WITHOUT the mandatory fields, so the schema guard and
 				// the offline tools fail loudly instead of reading zeros as measurements.
-				sb.Append("{\"schemaVersion\":\"1.0\",\"method\":\"log-share/1\",\"damageBasis\":\"dealt\",\"error\":\"")
+				sb.Append("{\"schemaVersion\":\"1.0\",\"method\":\"log-share/2\",\"damageBasis\":\"dealt\",\"error\":\"")
 				  .Append(Escape(ex.GetType().Name + ": " + ex.Message))
 				  .Append("\"}");
 			}

@@ -113,6 +113,24 @@ public static partial class Aggregator
 			RuntimeLog.Write("[ABSPROBE] 自检行输出失败(不影响导出): " + ex.Message);
 		}
 
+		// R93: the barrier sampler's headline. One line, so the reader can tell a battle where no party unit
+		// ever carried a barrier (`units=6 on=0 off=0 move=0`) from one where the probe could not read it
+		// (`unread`/`notChar`/`err`) -- the two must never look the same, which is the same rule the
+		// `[ABSPROBE]` line follows.
+		try
+		{
+			string bar = BarrierProbe.Summary();
+			if (!string.IsNullOrEmpty(bar))
+			{
+				Plugin.LogSource.LogInfo(bar);
+				RuntimeLog.Write(bar);
+			}
+		}
+		catch (Exception ex)
+		{
+			RuntimeLog.Write("[BARPROBE] 自检行输出失败(不影响导出): " + ex.Message);
+		}
+
 		// Clock self-check. For the "real" source the battle clock and the wall clock measure the same
 		// thing, so active/wall must be ~1.00; anything far from it means the clock is fed the wrong time
 		// base (0.67 was measured while it consumed Time.unscaledDeltaTime = the 1/45 s logic step). For

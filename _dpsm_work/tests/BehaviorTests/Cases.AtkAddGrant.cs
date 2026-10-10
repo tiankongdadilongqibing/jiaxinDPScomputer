@@ -148,6 +148,178 @@ internal static partial class Cases
 			r.Str("two-declarers-on-one-team-resolve-to-nobody",
 				AtkAddGrantPolicy.Match("Rate|9|0|", 1, teamOf, declOf), null);
 		}
+
+		// ---- R92: ONE row per runtime key -------------------------------------------------------------
+		// RC-1 measured on the live corpus: a granted addend and the holder's own addend -- which the same
+		// hit also carries, and which the holder simply does not declare -- used to collapse into ONE fold
+		// row whose DeclKeys held BOTH keys. A match on either key then rewrote the whole row, so the giver
+		// was credited the holder's own addend too (up to 4.5% of that unit's fold mass). A row may now
+		// answer for exactly one key; grouping stays the pre-R89 one for items the game labelled with a
+		// TEAMMATE, because that label is the game telling us the true giver (no grant to split off).
+		r.Group("atkadd/grant-split");
+		{
+			var rows = AtkAddFold.Compute(2000, 1, "自分", new List<AtkAddItem>
+			{
+				Item("Actual", 100, "CurrentDefense", 400, "自分", 1),
+				Item("Rate", 10, null, -1, "自分", 1),
+			}, null, new HashSet<string>());
+			r.Eq("a-grant-and-the-holders-own-addend-become-two-rows", rows.Count, 2);
+			r.Str("and-each-row-answers-for-exactly-one-runtime-key", KeysOf(rows),
+				"Actual|100|0|CurrentDefense;Rate|10|0|");
+			r.True("and-the-granted-row-is-marked-as-the-grant", rows.Count == 2 && rows[0].Granted);
+			r.Str("and-it-still-names-the-holder-it-must-fall-back-to", rows.Count == 2 ? rows[0].ByUnit : "-", "自分");
+			r.EqD("and-it-charges-only-its-own-magnitude", rows.Count == 2 ? rows[0].DeltaPower : -1, 400.0);
+			r.True("and-the-second-granted-addend-gets-a-row-of-its-own-too", rows.Count == 2 && rows[1].Granted);
+			// R92: two granted rows of one holder share the owner AND -- on equal item details -- the
+			// label, so the origin must name the runtime key each row answers for. Without it a rule list
+			// keyed by origin merges two attributions into one line, which is the defect one level up.
+			r.Str("and-a-granted-row-names-its-key-in-the-origin",
+				rows.Count == 2 ? rows[0].Origin : "-", "atkadd#自分|Actual|100|0|CurrentDefense");
+			r.Str("and-so-does-the-other-granted-row-of-the-same-holder",
+				rows.Count == 2 ? rows[1].Origin : "-", "atkadd#自分|Rate|10|0|");
+		}
+		// The good path must not regress: an addend the holder DOES declare stays in base credit, so the
+		// grant is still the only row -- and that row carries the declared key, which resolves to nobody.
+		{
+			var decl = new HashSet<string> { "Rate|10|0|" };
+			var rows = AtkAddFold.Compute(2000, 1, "自分", new List<AtkAddItem>
+			{
+				Item("Actual", 100, "CurrentDefense", 400, "自分", 1),
+				Item("Rate", 10, null, -1, "自分", 1),
+			}, null, decl);
+			r.Eq("a-declared-holder-addend-leaves-the-grant-as-the-only-row", rows.Count, 1);
+			r.Str("and-that-row-still-carries-only-the-undeclared-key", KeysOf(rows), "Actual|100|0|CurrentDefense");
+			r.Str("and-the-surviving-grant-still-carries-its-key-in-the-origin",
+				rows.Count == 1 ? rows[0].Origin : "-", "atkadd#自分|Actual|100|0|CurrentDefense");
+		}
+		// Two addends the game labelled with a TEAMMATE keep merging: they are that owner's own pair, and
+		// splitting them would invent givers the game already named.
+		{
+			var rows = AtkAddFold.Compute(2000, 1, "自分", new List<AtkAddItem>
+			{
+				Item("Rate", 10, null, -1, "仲間", 9),
+				Item("Actual", 300, null, -1, "仲間", 9),
+			}, null, new HashSet<string>());
+			r.Eq("a-teammates-two-addends-still-form-one-row", rows.Count, 1);
+			r.Str("and-they-still-share-their-owners-union-of-keys", KeysOf(rows), "Rate|10|0|,Actual|300|0|");
+			r.True("and-that-row-is-not-a-grant", rows.Count == 1 && !rows[0].Granted);
+			// The suffix is for granted rows only: a row the game labelled with the owner itself is the
+			// pre-R92 shape and must keep the pre-R92 origin, so old rule lines stay byte-identical.
+			r.Str("and-a-row-the-game-labelled-with-a-teammate-keeps-the-pre-r92-origin",
+				rows.Count == 1 ? rows[0].Origin : "-", "atkadd#仲間");
+		}
+		// Two adds of the SAME key are one addend of twice the size, not two rows (the split is by key).
+		{
+			var rows = AtkAddFold.Compute(2000, 1, "自分", new List<AtkAddItem>
+			{
+				Item("Actual", 100, "CurrentDefense", 400, "自分", 1),
+				Item("Actual", 100, "CurrentDefense", 400, "自分", 1),
+			}, null, new HashSet<string>());
+			r.Eq("two-adds-of-one-key-stay-one-row", rows.Count, 1);
+			r.EqD("and-they-sum-into-it", rows.Count == 1 ? rows[0].ActualSum : -1, 800.0);
+		}
+		// End to end with the matcher: after the split, only the key an actual declarer owns can carry the
+		// row off the holder. Here the Rate key is declared by モネモネ and the defence key by nobody, so
+		// exactly one of the two rows is handed over -- the defect credited both.
+		{
+			var teamOf = new Dictionary<int, int> { { 1, 1 }, { 2, 1 } };
+			var declOf = new Dictionary<string, List<AtkAddDeclarer>>();
+			declOf["Rate|10|0|"] = new List<AtkAddDeclarer> { new AtkAddDeclarer { Key = 2, Name = "モネモネ", Team = 1 } };
+			var rows = AtkAddFold.Compute(2000, 1, "自分", new List<AtkAddItem>
+			{
+				Item("Actual", 100, "CurrentDefense", 400, "自分", 1),
+				Item("Rate", 10, null, -1, "自分", 1),
+			}, null, new HashSet<string>());
+			r.Str("a-split-row-resolves-only-through-the-key-it-answers-for",
+				rows.Count == 2 && rows[0].Granted
+					? AtkAddGrantPolicy.Match(rows[0].DeclKeys, 1, teamOf, declOf) : "count", null);
+			r.Str("and-the-row-whose-key-is-declared-is-the-one-handed-over",
+				rows.Count == 2 && rows[1].Granted
+					? AtkAddGrantPolicy.Match(rows[1].DeclKeys, 1, teamOf, declOf) : "count", "モネモネ");
+		}
+
+		// ---- R92: why an addend stayed in the HOLDER's credit without a declaration -------------------
+		// RC-3: a reference whose type the declaration table cannot express can never match a declaration,
+		// so such an addend is kept in the holder's own credit whatever owner the game wrote. That rule does
+		// not move -- but until now nothing said how much of a holder's self credit came from it, which is
+		// the difference between "the loadout says so" and "nothing could tell".
+		r.Group("atkadd/ref-unmodelled");
+		{
+			int before = AtkAddFold.SelfBecauseRefUnmodelled;
+			var rows = AtkAddFold.Compute(2000, 1, "自分",
+				new List<AtkAddItem> { Item("Actual", 300, "ExistenceTime", -1, "自分", 1) }, null,
+				new HashSet<string>());
+			r.Eq("an-unmodelled-reference-keeps-the-addend-in-the-holders-credit", rows.Count, 0);
+			r.Eq("and-that-is-counted-because-no-declaration-could-ever-match-it",
+				AtkAddFold.SelfBecauseRefUnmodelled - before, 1);
+		}
+		{
+			int before = AtkAddFold.SelfBecauseRefUnmodelled;
+			var rows = AtkAddFold.Compute(2000, 1, "自分",
+				new List<AtkAddItem> { Item("Actual", 100, "CurrentDefense", 400, "自分", 1) }, null,
+				new HashSet<string>());
+			r.Eq("a-modelled-reference-is-not-counted-as-unmodelled",
+				AtkAddFold.SelfBecauseRefUnmodelled - before, 0);
+			r.Eq("and-that-addend-leaves-the-holders-credit-on-its-own-key", rows.Count, 1);
+		}
+
+		// ---- R92: how many grants the matcher could not place ----------------------------------------
+		// GrantFellBackToHolder counts the GRANTED rows whose declarer search came back empty. For a holder's
+		// own addend that nobody declares, this IS the right verdict -- so it must be a number the export
+		// carries, not a silent fallback. It must also not double when the same session is settled twice
+		// (the live view and the export both call the resolver), and a session with no grant at all must
+		// read 0 instead of repeating the previous session's count.
+		r.Group("atkadd/grant-fallback");
+		{
+			BattleSession s = FallbackSession();
+			ContributionSession.ResolveGrantedAtkAdd(s);
+			r.Eq("a-grant-nobody-declares-is-counted-as-a-fallback", AtkAddFold.GrantFellBackToHolder, 1);
+			r.Str("and-the-row-it-could-not-place-still-answers-for-the-holder",
+				s.Events[0].Calc.AtkAdd[0].ByUnit, "自分");
+			ContributionSession.ResolveGrantedAtkAdd(s);
+			r.Eq("and-settling-the-same-session-twice-does-not-double-it", AtkAddFold.GrantFellBackToHolder, 1);
+		}
+		{
+			BattleSession s = FallbackSession();
+			s.Events[0].Calc.AtkAdd[0].Granted = false;
+			ContributionSession.ResolveGrantedAtkAdd(s);
+			r.Eq("a-session-with-no-grant-reads-zero-not-the-last-count",
+				AtkAddFold.GrantFellBackToHolder, 0);
+		}
+	}
+
+	/// <summary>R92: the smallest session that reaches ResolveGrantedAtkAdd -- one actor, one hit, one
+	/// GRANTED fold row whose key nobody declares (the caller can flip `Granted` off to exercise the
+	/// no-grant path).</summary>
+	private static BattleSession FallbackSession()
+	{
+		var s = new BattleSession();
+		s.OrderedActors.Add(new ActorStats { Key = 1, Name = "自分", Team = TeamType.Ally });
+		var e = new BattleEvent { Type = "dmg", Amount = 1, AttackerKey = 1, AttackerTeam = 1 };
+		e.Calc.AtkAdd = new List<AtkAddRow>
+		{
+			new AtkAddRow
+			{
+				Kind = "atkadd",
+				Granted = true,
+				DeclKeys = "Actual|100|0|CurrentDefense",
+				HolderKey = 1,
+				HolderName = "自分",
+			},
+		};
+		s.Events.Add(e);
+		return s;
+	}
+
+	private static string KeysOf(List<AtkAddRow> rows)
+	{
+		var sb = new System.Text.StringBuilder();
+		for (int i = 0; i < rows.Count; i++)
+		{
+			if (i > 0) sb.Append(';');
+			sb.Append(rows[i].DeclKeys);
+		}
+		return sb.ToString();
 	}
 
 	private static AtkAddItem Item(string type, int value, string refType, int refValue, string owner, int ownerKey)

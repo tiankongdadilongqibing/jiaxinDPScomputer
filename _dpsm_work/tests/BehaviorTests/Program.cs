@@ -74,8 +74,33 @@ internal static class Program
 	/// the owner, so a same-team owner is never an attacker either. The verdict that decides this is now a
 	/// pure policy the suite executes, with the two cases that must NOT change (an owner on the other team
 	/// is the summon case the fallback exists for; a missing owner is the calc-source route)).
+	/// R92: 1645 -> 1672 (+19 in the new atkadd/grant-split group, +4 in atkadd/ref-unmodelled, +4 in
+	/// atkadd/grant-fallback: two GRANTED addends the same hit carries used to
+	/// collapse into ONE fold row whose DeclKeys held every key, and the matcher -- which deliberately
+	/// takes the single key that resolves -- then handed that whole row (every key, every magnitude) to
+	/// the one giver it named. A fold row now answers for exactly one runtime key, so a match can only
+	/// move the addend it actually resolved; the grouping of items the game labelled with a TEAMMATE is
+	/// untouched, and two adds of the SAME key stay one row. The two counters the fix adds are pinned
+	/// too: selfBecauseRefUnmodelled counts a self addend whose RefType the model does not read, and
+	/// grantFellBackToHolder counts the grants the roster could not name -- and reads 0, never stale,
+	/// on a settle that has no grant at all).
+	///
+	/// R94: 1672 -> 1689 (+17 in ui/shield-trace: the F6 承伤明细 page's 护盾 column is fed by a TIMER
+	/// sample of `Character.Barrier.mLife` rather than by an event field, because a shield that nullifies a
+	/// hit stops it before `BattleObject.Damage` runs -- MEASURED 2026-10-10 (quest 411001) the shielded
+	/// units recorded 0/1/2 hits while their shields drained 14967 -> 0. The cases pin the three verdicts
+	/// the renderer leans on: "no shield" is not "a shield worth 0", a spent-but-ACTIVE shield prints its
+	/// zero, and an expired shield stops being reported at its own off-sample -- plus the cap, the
+	/// unreadable reading, and the words).
+	///
+	/// R95: 1689 -> 1702 (+13, same group: a fully-absorbed attack leaves NO event -- the shield stops it
+	/// before `BattleObject.Damage` runs on the character -- so the DROP in the sampled value is the only
+	/// record of the hit that exists. The cases pin that a drop is a hit while a RISE (a re-grant) is not,
+	/// that an UNREADABLE reading is never booked as an absorption of the whole shield, that a drop which
+	/// turns the shield off is flagged as ambiguous rather than asserted, and that the block's words state
+	/// where the number came from).
 	/// </summary>
-	public const int ExpectedCases = 1645;
+	public const int ExpectedCases = 1713;
 
 	private static int Main(string[] args)
 	{
@@ -180,6 +205,16 @@ internal static class Program
 		// already carry -- only WHICH END of an event is read changes -- so the verdicts and the words that
 		// publish them are pure and live in Ui/DetailPerspective.cs, where the suite can hold them.
 		Cases.DetailPerspectiveCases(r);
+		// R94: the 承伤明细 page's 护盾 column. The remaining バリア value is a TIMER sample, not a field of
+		// any event (a shield that nullifies a hit stops it before BattleObject.Damage runs, so the shielded
+		// units have almost no 受击 records to hang it on), and the two things that must not drift are the
+		// lookup ("the newest ACTIVE sample at or before this instant") and the words that publish it.
+		Cases.ShieldTraceCases(r);
+		// R96: the per-page 返回 slots. F6/F3/F5/F4 shared ONE field, so opening any of them FROM the detail
+		// page made the detail page's own return target point at itself -- the `F6返回` entry then ran
+		// `View = Detail`, i.e. the page it was leaving. The slots are now independent and a slot that holds
+		// the page's own view is refused, so a 返回 can never be a no-op.
+		Cases.PageReturnCases(r);
 		Cases.AtkAddDeclareCases(r);
 		Cases.AtkAddProbeCases(r);
 		Cases.AtkAddGrantCases(r);

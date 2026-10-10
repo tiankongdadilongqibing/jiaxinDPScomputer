@@ -51,6 +51,8 @@ PASS REJECTS an atkAdd fold without a giver               caught=1  [calc.atkAdd
 PASS accepts the 1.7.8 self-attribution counters          caught=0
 PASS REJECTS a 1.7.8 export without selfByKey             caught=1  [atkAdd.selfByKey (since 1.7.8)]
 PASS REJECTS a broken selfValues == selfByKey + selfByNameFallback caught=1  [atkAdd self identity broken: selfValues(9) != selfByKey(5) + selfByNameFallback(2)]
+PASS REJECTS an atkAdd fallback counter above the rows it counts caught=2  [atkAdd.grantFellBackToHolder(5392) exceeds atkAdd.emitted(5391); atkAdd.selfBecauseRefUnmodelled(8) exceeds atkAdd.selfValues(7)]
+PASS accepts the R92 counters inside their bounds         caught=0
 PASS accepts a well-formed atkAdd fold                    caught=0
 PASS accepts a row whose owner is unreadable (a reportable result) caught=0
 PASS accepts the 1.7.8 schema 1.1 acceptance sample (P0-B) caught=0

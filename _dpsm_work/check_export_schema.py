@@ -87,6 +87,18 @@ ATKADD_KEYS_178 = [
     ('selfByKey', int), ('selfByNameFallback', int), ('nameCollision', int), ('ownerUnknown', int),
 ]
 
+# R92: the two counters of the granted-row split. The plugin now keys a GRANTED fold by owner + runtime
+# key, so a granted row can no longer answer for several addends at once; these two say how often the
+# matcher still had to fall back to the holder and how many items an unmodelled reference held in the
+# holder's own credit. Required only for plugin >= 1.7.42 -- every export up to 1.7.41 (the whole frozen
+# corpus) carries neither key and must validate unchanged -- but validated WHENEVER PRESENT, like
+# paramOwners, so an export that carries them is checked even when its version stamp is older. The two
+# bounds below are what make them evidence rather than decoration: a fallback is one EMITTED row, and a
+# self value is exactly what selfValues counts.
+ATKADD_KEYS_1742 = [
+    ('grantFellBackToHolder', int), ('selfBecauseRefUnmodelled', int),
+]
+
 # R87 (方案A): the self-addend census -- WHERE the attack-power addends the fold classified as the holder's
 # own came from, answered from the loadout as a CANDIDATE list. Required only for plugin >= 1.7.37, so every
 # older export still validates unchanged. The three list fields are declared here for presence/type and the
@@ -887,6 +899,22 @@ def check_export(d, name='<mem>'):
                     and sv != sk + sn:
                 problems.append('atkAdd self identity broken: selfValues(%d) != selfByKey(%d) + '
                                 'selfByNameFallback(%d)' % (sv, sk, sn))
+        # R92: the granted-row split's counters (see ATKADD_KEYS_1742).
+        for k, ty in ATKADD_KEYS_1742:
+            if k not in d['atkAdd']:
+                if ver >= (1, 7, 42):
+                    missing.append('atkAdd.%s (since 1.7.42)' % k)
+            elif not isinstance(d['atkAdd'][k], ty):
+                problems.append('atkAdd.%s type=%s want=%s'
+                                % (k, type(d['atkAdd'][k]).__name__, _tname(ty)))
+        fb, ru = d['atkAdd'].get('grantFellBackToHolder'), d['atkAdd'].get('selfBecauseRefUnmodelled')
+        em, sv = d['atkAdd'].get('emitted'), d['atkAdd'].get('selfValues')
+        if isinstance(fb, int) and not isinstance(fb, bool) and isinstance(em, int) \
+                and not isinstance(em, bool) and fb > em:
+            problems.append('atkAdd.grantFellBackToHolder(%d) exceeds atkAdd.emitted(%d)' % (fb, em))
+        if isinstance(ru, int) and not isinstance(ru, bool) and isinstance(sv, int) \
+                and not isinstance(sv, bool) and ru > sv:
+            problems.append('atkAdd.selfBecauseRefUnmodelled(%d) exceeds atkAdd.selfValues(%d)' % (ru, sv))
         # R87 (方案A): the self-addend census. Two identities, both flat, and both the reason the section
         # can be reconciled rather than merely read:
         #   entries == values + dupKeyEntries     (the reference dimension can only SPLIT a fold key)
@@ -1629,6 +1657,23 @@ def selftest():
     s_identity['atkAdd'] = _atkadd_fixture()
     s_identity['atkAdd']['selfValues'] = 9   # 5 + 2 != 9
     cases.append(('REJECTS a broken selfValues == selfByKey + selfByNameFallback', s_identity, 1))
+
+    # R92: the granted-row split's counters are validated whenever present, so the bound can be shown to
+    # REJECT on an export that is otherwise complete for its version -- a checker that has never said no
+    # is not a checker.
+    a_1742 = _fixture('1.7.8')
+    a_1742['paramOwners'] = _paramowners_fixture()
+    a_1742['atkAdd'] = _atkadd_fixture()
+    a_1742['atkAdd']['grantFellBackToHolder'] = a_1742['atkAdd']['emitted'] + 1
+    a_1742['atkAdd']['selfBecauseRefUnmodelled'] = a_1742['atkAdd']['selfValues'] + 1
+    cases.append(('REJECTS an atkAdd fallback counter above the rows it counts', a_1742, 1))
+
+    a_1742_ok = _fixture('1.7.8')
+    a_1742_ok['paramOwners'] = _paramowners_fixture()
+    a_1742_ok['atkAdd'] = _atkadd_fixture()
+    a_1742_ok['atkAdd']['grantFellBackToHolder'] = 3
+    a_1742_ok['atkAdd']['selfBecauseRefUnmodelled'] = 2
+    cases.append(('accepts the R92 counters inside their bounds', a_1742_ok, 0))
 
     a_fold = _fixture_174()
     a_fold['atkAdd'] = _atkadd_fixture()

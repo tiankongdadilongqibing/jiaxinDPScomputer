@@ -593,12 +593,12 @@ MUTATIONS = [
          repl="\t\t\t\tst.SelfTeamDamage += 0.0;",
          expect="extract/friendly-split/the-session-ledger-counts-the-same-team-amount"),
     dict(name="friendly-hits-counted-twice", file="Output/Contribution.cs",
-         find="fc.Friendly += hit.Damage;\n\t\t\t\tfc.FriendlyHits++;",
-         repl="fc.Friendly += hit.Damage;\n\t\t\t\tfc.FriendlyHits += 2;",
+         find="fc.Friendly += hit.Damage;\n\t\t\t\t\tfc.FriendlyHits++;",
+         repl="fc.Friendly += hit.Damage;\n\t\t\t\t\tfc.FriendlyHits += 2;",
          expect="extract/friendly-split/and-it-is-one-hit"),
     dict(name="same-team-reenters-the-pool", file="Output/Contribution.cs",
-         find="\t\t\t\tcontinue;\n\t\t\t}\n\t\t\thitIndex++;",
-         repl="\t\t\t}\n\t\t\thitIndex++;",
+         find="\t\t\t\t\tfc.FriendlyHits++;\n\t\t\t\t}\n\t\t\t\tcontinue;\n\t\t\t}",
+         repl="\t\t\t\t\tfc.FriendlyHits++;\n\t\t\t\t}\n\t\t\t}",
          expect="extract/friendly-split/direct-is-the-enemy-hit-only"),
     dict(name="friendly-column-width-off-by-one", file="Ui/ContributionColumns.cs",
          find="\tpublic const int T1Friendly = 9;",
@@ -1348,6 +1348,99 @@ MUTATIONS = [
          find="\t\treturn ownerTeam == victimTeam;",
          repl="\t\treturn ownerTeam != victimTeam;",
          expect="policy/owner-fallback/an-owner-on-the-victims-team-is-not-an-attacker"),
+    # ---- R92: two GRANTED addends of one hit used to share ONE fold row, and the matcher deliberately
+    # takes the single key that RESOLVES -- so whichever giver the row was handed to also collected the
+    # other addend's magnitude (measured on the live corpus: 1,795/1,801/1,807 rows, up to 4.5% of a unit's
+    # fold mass). The three mutations re-merge the two groups, split a teammate's pair (inventing givers the
+    # game already named), and read a declared addend as if it were a grant.
+    dict(name="atkadd-grant-split-merges-back-into-one-row", file="Model/AtkAddFold.cs",
+         find='\t\t\tstring gk = own;\n\t\t\tif (isSelf)\n\t\t\t{\n\t\t\t\tstring rkOf;',
+         repl='\t\t\tstring gk = own;\n\t\t\tif (false)\n\t\t\t{\n\t\t\t\tstring rkOf;',
+         expect="atkadd/grant-split/a-grant-and-the-holders-own-addend-become-two-rows"),
+    dict(name="atkadd-grant-split-also-cuts-a-teammates-pair", file="Model/AtkAddFold.cs",
+         find='\t\t\tstring gk = own;\n\t\t\tif (isSelf)\n\t\t\t{\n\t\t\t\tstring rkOf;',
+         repl='\t\t\tstring gk = own;\n\t\t\tif (true)\n\t\t\t{\n\t\t\t\tstring rkOf;',
+         expect="atkadd/grant-split/a-teammates-two-addends-still-form-one-row"),
+    dict(name="atkadd-grant-split-reads-a-declared-addend-as-a-grant", file="Model/AtkAddFold.cs",
+         find='\t\t\tif (holderDecl.TryGetValue(k, out hdv)) holderDeclares = hdv;',
+         repl='\t\t\tholderDeclares = true;',
+         expect="atkadd/grant-split/a-declared-holder-addend-leaves-the-grant-as-the-only-row"),
+    # The split's own load-bearing details: without the key in the origin two granted rows of one holder
+    # collapse into one exported rule line again (the defect one level up); a counter that fires on every
+    # item stops meaning "nothing could tell"; and the fallback count must be a fresh assignment each
+    # settle (accumulating it doubles on the second call, and losing the no-grant reset makes a grant-free
+    # session report the previous one's number).
+    dict(name="atkadd-grant-split-drops-the-key-from-the-origin", file="Model/AtkAddFold.cs",
+         find='\t\t\trow.Origin = Kind + "#" + own\n\t\t\t\t+ ((granted && row.DeclKeys.Length > 0) ? "|" + row.DeclKeys : "");',
+         repl='\t\t\trow.Origin = Kind + "#" + own\n\t\t\t\t+ "";',
+         expect="atkadd/grant-split/and-a-granted-row-names-its-key-in-the-origin"),
+    dict(name="atkadd-ref-unmodelled-counts-every-item", file="Model/AtkAddFold.cs",
+         find='\t\t\tif (refUnmodelled && holderDecls != null && rk.Length > 0 && !holderDecls.Contains(rk))\n\t\t\t\tSelfBecauseRefUnmodelled++;',
+         repl='\t\t\tif (true)\n\t\t\t\tSelfBecauseRefUnmodelled++;',
+         expect="atkadd/ref-unmodelled/a-modelled-reference-is-not-counted-as-unmodelled"),
+    dict(name="atkadd-grant-fallback-not-counted", file="Output/ContributionSession.cs",
+         find='\t\t\t\tif (who == null) fellBack++;',
+         repl='\t\t\t\tif (who == null) { }',
+         expect="atkadd/grant-fallback/a-grant-nobody-declares-is-counted-as-a-fallback"),
+    dict(name="atkadd-grant-fallback-accumulates-over-settles", file="Output/ContributionSession.cs",
+         find='\t\tAtkAddFold.GrantFellBackToHolder = fellBack;',
+         repl='\t\tAtkAddFold.GrantFellBackToHolder = fellBack + 1;',
+         expect="atkadd/grant-fallback/and-settling-the-same-session-twice-does-not-double-it"),
+    dict(name="atkadd-grant-fallback-keeps-stale-count-with-no-grant", file="Output/ContributionSession.cs",
+         find='\t\tif (!any) { AtkAddFold.GrantFellBackToHolder = 0; return; }',
+         repl='\t\tif (!any) return;',
+         expect="atkadd/grant-fallback/a-session-with-no-grant-reads-zero-not-the-last-count"),
+    # ---- R94: the 承伤明细 page's 护盾 column ----------------------------------------------------------
+    # The remaining バリア value is a TIMER sample, so the renderer leans on three verdicts that a comment
+    # cannot hold: "no shield" must not read as "a shield worth 0", a spent-but-ACTIVE shield must print its
+    # zero, and a unit that never carried one must get no digest at all.
+    dict(name="shield-lookup-reports-a-spent-shield-as-still-up", file="Model/ShieldTrace.cs",
+         find='\t\tif (!s.Active) return null;\n\t\treturn s.Life;',
+         repl='\t\treturn s.Life;',
+         expect="ui/shield-trace/an-initial-off-reading-is-not-a-shield"),
+    dict(name="shield-suffix-hides-a-spent-but-active-shield", file="Ui/DetailPerspective.cs",
+         find='\t\tif (!life.HasValue) return "";\n\t\treturn "   护盾 余 " + life.Value.ToString("N0", CultureInfo.InvariantCulture);',
+         repl='\t\tif (!life.HasValue || life.Value == 0) return "";\n\t\treturn "   护盾 余 " + life.Value.ToString("N0", CultureInfo.InvariantCulture);',
+         expect="ui/shield-trace/a-spent-but-active-shield-prints-its-zero"),
+    dict(name="shield-digest-claims-a-shield-for-a-unit-that-never-had-one", file="Ui/DetailPerspective.cs",
+         find='\t\tif (!everActive) return "";\n',
+         repl='',
+         expect="ui/shield-trace/a-unit-that-never-carried-a-shield-gets-no-digest"),
+    # ---- R95: the 护盾吸收 records --------------------------------------------------------------------
+    # The drop in the sampled shield value is the ONLY record a fully-absorbed attack leaves, so the three
+    # verdicts it rests on are exactly the ones a wrong implementation would get wrong: a re-grant (a RISE)
+    # is not a hit, an UNREADABLE reading must not be booked as the whole shield being eaten, and a drop
+    # that turns the shield off cannot be asserted to be an absorption (it may be an expiry).
+    dict(name="shield-rise-recorded-as-a-hit", file="Model/ShieldTrace.cs",
+         find='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife > life)',
+         repl='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife != life)',
+         expect="ui/shield-trace/a-refresh-while-the-shield-is-up-is-not-a-hit"),
+    dict(name="shield-unreadable-reading-becomes-an-absorption", file="Model/ShieldTrace.cs",
+         find='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife > life)',
+         repl='\t\tif (_have && _prevReadable && _prevActive && _prevLife > life)',
+         expect="ui/shield-trace/an-unreadable-reading-is-never-an-absorption"),
+    dict(name="shield-ended-drop-asserted-as-absorbed", file="Model/ShieldTrace.cs",
+         find='\t\t\ta.Kind = active ? AbsorbKind.Absorbed : AbsorbKind.Ended;',
+         repl='\t\t\ta.Kind = AbsorbKind.Absorbed;',
+         expect="ui/shield-trace/a-drop-that-turns-the-shield-off-is-flagged-not-asserted"),
+    # R95a: the block was paged with the per-hit list above it, which showed a PART of the absorbs (12 hit
+    # -> 3 rows on page 1) and, for a unit whose drops all fell on a later page, nothing at all.
+    dict(name="shield-absorb-block-shows-only-one-row", file="Ui/DetailPerspective.cs",
+         find='\t\treturn total < AbsorbMaxRows ? total : AbsorbMaxRows;',
+         repl='\t\treturn total > 0 ? 1 : 0;',
+         expect="ui/shield-trace/every-observed-absorb-is-shown-up-to-the-cap"),
+    # ---- R96: the per-page 返回 slots -----------------------------------------------------------------
+    # Four pages shared one "where did I come from" field, so opening any of them from the detail page made
+    # the detail page's own 返回 target point at itself -- the button ran `View = Detail`, the page it was
+    # leaving. The store is per page, and a slot holding the page's own view is refused rather than honoured.
+    dict(name="page-return-slots-are-shared", file="Ui/PageReturn.cs",
+         find='\t\t_slots[page] = current;',
+         repl='\t\t_slots["shared"] = current;',
+         expect="ui/page-return/a-remembered-page-returns-to-where-it-was-opened-from"),
+    dict(name="page-return-ignores-the-own-view-guard", file="Ui/PageReturn.cs",
+         find='\t\tif (EqualityComparer<T>.Default.Equals(value, own)) return fallback;',
+         repl='\t\tif (false) return fallback;',
+         expect="ui/page-return/a-slot-holding-the-pages-own-view-is-refused"),
     dict(name="comment-only-control", file="Model/BattleSession.cs",
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",

@@ -119,6 +119,13 @@ public static class AtkAddFold
 	// change moves out of baseCredit and into a grant fold.
 	public static int RefValueUnread;
 	public static int SelfNotDeclared;
+	// R92 (方案 §RC-2/§RC-3): the two visibility counters of the granted-row split. GrantFellBackToHolder
+	// is the number of GRANTED rows whose export-time matcher found NO declarer -- the correct outcome for
+	// a holder's own addend its loadout does not declare, and the only outcome an unmodelled reference can
+	// reach. SelfBecauseRefUnmodelled counts the ITEMS that reference alone held in the holder's credit
+	// (counted at pass 1, where the verdict is taken). Both are additive: no number above them moves.
+	public static int GrantFellBackToHolder;
+	public static int SelfBecauseRefUnmodelled;
 
 	// R87 (方案A): the battle-scoped tally of every addend this class judged SELF, keyed by the runtime
 	// match key (which KEEPS the reference the fold's own key drops). It is the only surviving evidence of
@@ -137,7 +144,7 @@ public static class AtkAddFold
 		Hits = 0; Emitted = 0; SelfValues = 0; SkippedGuard = 0; SkippedCollision = 0;
 		SkippedUnowned = 0; SkippedOwnerNull = 0; SkippedNegative = 0; SkippedType = 0;
 		SelfByKey = 0; SelfByNameFallback = 0; NameCollision = 0; OwnerUnknown = 0;
-		RefValueUnread = 0; SelfNotDeclared = 0;
+		RefValueUnread = 0; SelfNotDeclared = 0; GrantFellBackToHolder = 0; SelfBecauseRefUnmodelled = 0;
 		_self.Clear();
 		_selfOrder.Clear();
 	}
@@ -262,8 +269,16 @@ public static class AtkAddFold
 			// (""), leaves the value where it has always been -- in the holder's own credit. The alternative
 			// would turn every unmodelled entry into a fold that can never resolve, which is noise, not
 			// information.
+			// R92 (方案 §RC-3): a reference type the declaration table cannot express can never match a
+			// declaration, so the clause below keeps such an item in the holder's credit whatever the game
+			// wrote as its owner. That behaviour does not move -- but when this clause is the one that
+			// decided the verdict, the item is COUNTED, so "nothing could tell" is a number, not a silence.
+			bool refUnmodelled = !string.IsNullOrEmpty(it.RefType)
+			                     && !AtkAddDeclarePolicy.RefTypeModelled(it.RefType);
+			if (refUnmodelled && holderDecls != null && rk.Length > 0 && !holderDecls.Contains(rk))
+				SelfBecauseRefUnmodelled++;
 			bool hd = (holderDecls == null) || rk.Length == 0
-			          || !AtkAddDeclarePolicy.RefTypeModelled(it.RefType) || holderDecls.Contains(rk);
+			          || refUnmodelled || holderDecls.Contains(rk);
 			bool seenDecl;
 			if (holderDecl.TryGetValue(k, out seenDecl)) { if (hd && !seenDecl) holderDecl[k] = true; }
 			else holderDecl[k] = hd;
@@ -313,6 +328,9 @@ public static class AtkAddFold
 		// runtime keys stand behind it (the export-time matcher needs them to find the declarer).
 		var grantedOf = new Dictionary<string, bool>();
 		var declOf = new Dictionary<string, string>();
+		// R92: a GRANTED fold group is keyed by owner + runtime key, so the dictionary key is no longer
+		// the display name; this maps a group key back to the name the row must carry (see the split).
+		var nameOf = new Dictionary<string, string>();
 		// R87 (方案A): which fold keys this hit judged self. Collected here so pass 3 can re-walk the ITEMS
 		// and record the reference dimension, which the fold key deliberately does not carry.
 		var selfKeys = new HashSet<string>();
@@ -359,30 +377,42 @@ public static class AtkAddFold
 			if (isSelf && holderDeclares) { SelfValues++; selfKeys.Add(k); continue; }
 			if (isSelf) { SelfValues++; selfKeys.Add(k); SelfNotDeclared++; }
 			// else: Owner named someone else -- the pre-R89 path, unchanged.
-			if (!rate.ContainsKey(own))
+			// R92: a granted addend gets a fold group of its OWN, keyed by its runtime key, so the
+			// holder's own addends can no longer be swept into the giver's row: one row is no longer
+			// allowed to answer for several keys (AtkAddGrantPolicy.Match takes the single key). Items
+			// the game labelled with a TEAMMATE keep the pre-R89 grouping -- owner alone.
+			string gk = own;
+			if (isSelf)
 			{
-				owners.Add(own);
-				rate[own] = 0.0;
-				actual[own] = 0;
-				itemsOf[own] = new List<string>(2);
-				grantedOf[own] = false;
-				declOf[own] = "";
+				string rkOf;
+				declKeys.TryGetValue(k, out rkOf);
+				gk = own + "\u0001G" + (rkOf ?? "");
 			}
-			if (isSelf) grantedOf[own] = true;
+			if (!rate.ContainsKey(gk))
+			{
+				owners.Add(gk);
+				nameOf[gk] = own;
+				rate[gk] = 0.0;
+				actual[gk] = 0;
+				itemsOf[gk] = new List<string>(2);
+				grantedOf[gk] = isSelf;
+				declOf[gk] = "";
+			}
+			if (isSelf) grantedOf[gk] = true;
 			string dkOf;
 			if (declKeys.TryGetValue(k, out dkOf) && dkOf.Length > 0)
 			{
-				string cur = declOf[own];
-				if (cur.Length == 0) declOf[own] = dkOf;
+				string cur = declOf[gk];
+				if (cur.Length == 0) declOf[gk] = dkOf;
 				else if (("," + cur + ",").IndexOf("," + dkOf + ",", StringComparison.Ordinal) < 0)
-					declOf[own] = cur + "," + dkOf;
+					declOf[gk] = cur + "," + dkOf;
 			}
 			string[] parts = k.Split('|');
 			int v = 0;
 			// R89 (方案B): charge the REFERENCE-RESOLVED magnitude, not the declared one (see effOf).
 			effOf.TryGetValue(k, out v);
-			if (parts[0] == "Rate") rate[own] = rate[own] + v; else actual[own] = actual[own] + v;
-			itemsOf[own].Add(detail[k]);
+			if (parts[0] == "Rate") rate[gk] = rate[gk] + v; else actual[gk] = actual[gk] + v;
+			itemsOf[gk].Add(detail[k]);
 		}
 
 		// pass 3 (R87 方案A): record every ITEM instance whose fold key was judged self. This changes no
@@ -406,31 +436,38 @@ public static class AtkAddFold
 
 		for (int i = 0; i < owners.Count; i++)
 		{
-			string own = owners[i];
-			double dp = b * rate[own] / 100.0 + actual[own];
+			string gk = owners[i];
+			string own;
+			if (!nameOf.TryGetValue(gk, out own)) own = gk;
+			double dp = b * rate[gk] / 100.0 + actual[gk];
 			if (dp <= 0.0) { SkippedGuard++; continue; }
 			if (dp >= attackPower) { SkippedGuard++; continue; }
-			List<string> ds = itemsOf[own];
+			List<string> ds = itemsOf[gk];
 			ds.Sort(StringComparer.Ordinal);
 			var row = new AtkAddRow();
-			row.Origin = Kind + "#" + own;
 			row.ByUnit = own;
 			row.Label = "攻击力加算 " + string.Join("+", ds.ToArray());
 			row.Items = string.Join(",", ds.ToArray());
-			row.RateSum = rate[own];
-			row.ActualSum = actual[own];
+			row.RateSum = rate[gk];
+			row.ActualSum = actual[gk];
 			row.Base = b;
 			row.DeltaPower = dp;
 			row.Factor = attackPower / (attackPower - dp);
 			// R89 (方案B): a grant the holder does not declare rides out under the HOLDER's name so the
 			// export-time matcher (which alone sees the complete roster) can replace it with the declarer.
 			bool granted;
-			if (!grantedOf.TryGetValue(own, out granted)) granted = false;
+			if (!grantedOf.TryGetValue(gk, out granted)) granted = false;
 			row.Granted = granted;
 			row.HolderKey = selfKey;
 			row.HolderName = own;
 			string dks;
-			row.DeclKeys = declOf.TryGetValue(own, out dks) ? dks : "";
+			row.DeclKeys = declOf.TryGetValue(gk, out dks) ? dks : "";
+			// R92: a GRANTED row answers for exactly ONE runtime key now, so its origin must name that key
+			// -- without it two granted rows of one holder share the origin and, when their item details are
+			// equal too, the label, and the exported rule list would merge two attributions into one line.
+			// Rows the game labelled with a TEAMMATE, and the holder's own rows, keep the pre-R92 origin.
+			row.Origin = Kind + "#" + own
+				+ ((granted && row.DeclKeys.Length > 0) ? "|" + row.DeclKeys : "");
 			into.Add(row);
 			Emitted++;
 		}

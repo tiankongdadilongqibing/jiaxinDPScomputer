@@ -193,7 +193,7 @@ public static class ContributionSession
 			for (int j = 0; j < e.Calc.AtkAdd.Count; j++)
 				if (e.Calc.AtkAdd[j] != null && e.Calc.AtkAdd[j].Granted) { any = true; break; }
 		}
-		if (!any) return;
+		if (!any) { AtkAddFold.GrantFellBackToHolder = 0; return; }
 
 		var teamOf = new Dictionary<int, int>();
 		var declOf = new Dictionary<string, List<AtkAddDeclarer>>();
@@ -226,6 +226,12 @@ public static class ContributionSession
 			}
 		}
 
+		// R92 (方案 §RC-2): a GRANTED row whose matcher finds NO declarer falls back to its holder -- the
+		// correct verdict for the holder's OWN addend that its loadout does not declare, and the only
+		// reachable outcome for an unmodelled reference. Counted, because "how many grants are guesses" is
+		// otherwise invisible. ASSIGNED, not accumulated: this method is idempotent and may run twice per
+		// session (the live view and the export both settle the same rows).
+		int fellBack = 0;
 		for (int i = 0; i < s.Events.Count; i++)
 		{
 			BattleEvent e = s.Events[i];
@@ -235,9 +241,11 @@ public static class ContributionSession
 				AtkAddRow ar = e.Calc.AtkAdd[j];
 				if (ar == null || !ar.Granted) continue;
 				string who = AtkAddGrantPolicy.Match(ar.DeclKeys, ar.HolderKey, teamOf, declOf);
+				if (who == null) fellBack++;
 				ar.ByUnit = (who != null) ? who : ar.HolderName;
 			}
 		}
+		AtkAddFold.GrantFellBackToHolder = fellBack;
 	}
 
 	/// <summary>One-shot compute (no cache). The export path uses this.</summary>

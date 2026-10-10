@@ -54,6 +54,11 @@
          budget plus a per-signature budget, so a sample can never be all one unit) and the bytes are
          exactly what a reader has to be able to check, and the reading side is three lines in Chain.cs. -->
     <Compile Include="$(SrcRoot)\Model\AtkAddProbe.cs" />
+    <!-- R94: the per-unit バリア (shield) timeline behind the F6 承伤明细 column. Pure: the sampling rule
+         (only CHANGES are stored, the cap counts what it refused) and the lookup ("the newest ACTIVE sample
+         at or before this instant", null when there is none) are the two things a reader has to be able to
+         check, and the reading side is the sampler in Runtime/ShieldTraceRegistry.cs. -->
+    <Compile Include="$(SrcRoot)\Model\ShieldTrace.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddDeclarePolicy.cs" />
     <!-- R89 (方案B): the grant matcher. The whole verdict (team scope, unique-or-nothing, and the
          fallback that keeps a mapping error visible as a fallback rather than as a wrong attribution)
@@ -164,6 +169,11 @@
          F7 matcher is an invariant that a comment cannot hold. A list offering an entry the matcher never
          accepts is the bug class this extraction exists to make impossible. -->
     <Compile Include="$(SrcRoot)\Ui\DetailPerspective.cs" />
+    <!-- R96: the per-page return slots behind every 返回 entry. Pure: the two verdicts that matter (the
+         slots are INDEPENDENT, and a slot may never point at the page it belongs to, which is the state that
+         made `F6返回` a dead button) are exactly what a reader has to be able to check, and
+         `Ui/OverlayUGUI.cs`, where they used to be a single shared field, is not compiled here. -->
+    <Compile Include="$(SrcRoot)\Ui\PageReturn.cs" />
     <Compile Include="$(SrcRoot)\Diagnostics\ParamOwnerProbe.cs" />
     <!-- impure, but the game surface it touches is small and stubbed:
          HitRecord -> BattleObject/DamageSource/eDamageCalcType

@@ -946,6 +946,17 @@ public static partial class OverlayUGUI
 			string whoName = keyName[whoKey];   // raw name -- events must be matched with THIS, not the label
 			int whoTeam = keyTeam[whoKey];
 
+			// R94: the selected unit's shield timeline, or null when it never carried one (or the column is
+			// switched off). Looked up by the actor KEY, not the name, because this content fields two
+			// same-named units with INDEPENDENT barriers (measured 2026-10-10: two ポポロット draining 12879
+			// and ~35k separately). Only 承伤明细 shows it: a shield is something the unit TOOK.
+			ShieldTrace shield = null;
+			if (taken && (Plugin.CfgShowShield == null || Plugin.CfgShowShield.Value))
+			{
+				ActorStats whoActor = FindActor(ds, whoName, whoTeam);
+				if (whoActor != null) ShieldTraceRegistry.TryGet(whoActor.Key, out shield);
+			}
+
 			// ---- 0) counterparty filter (F7 / Shift+F7) ----
 			// Every selectable entry is derived from THIS unit's own events, ordered by damage, so the list
 			// can never advertise a counterparty the current unit has no record against. In 输出明细 the
@@ -1155,7 +1166,8 @@ public static partial class OverlayUGUI
 			_pinLine = $"{pageTitle} {_detailIdx + 1}/{names.Count} {who} · {"总" + DetailPerspective.AmountWord(taken)} {totals[whoKey]:N0} / {counts[whoKey]} 条"
 				+ (ds.Ref == null ? " · 无编号(legacy)" : " · " + ds.Ref.ShortTag)
 				+ (filtered ? $" · 筛选→{filtName} {vTotals[_victimFilter]:N0}/{vCounts[_victimFilter]} 条" : "")
-				+ $" · 第 {_detailPage + 1}/{pages} 页({pageLo:F0}~{pageHi:F0} 秒)本页 {pageN} 条 / 列表 {listTotal} 条";
+				+ $" · 第 {_detailPage + 1}/{pages} 页({pageLo:F0}~{pageHi:F0} 秒)本页 {pageN} 条 / 列表 {listTotal} 条"
+				+ (shield != null ? DetailPerspective.ShieldSummary(shield.EverActive, shield.Peak, shield.LastActive, shield.LastLife, shield.AbsorbedTotal) : "");
 			if (pageN == 0)
 				rows.Add(new RowDef
 				{
@@ -1183,6 +1195,7 @@ public static partial class OverlayUGUI
 					// -- the row says 受异常 and names the applier the game credits.
 					Text = taken
 						? $"{shown}. {BattleTime.Hit(e.T)} ← {DetailPerspective.SourceName(e)}   {DetailPerspective.AmountWord(true)} {e.Amount:N0}"
+							+ (shield != null ? DetailPerspective.ShieldSuffix(shield.LifeAt(e.T)) : "")
 							+ (e.Friendly ? "   [自伤/反噬]" : "")
 							+ (string.IsNullOrEmpty(e.Triggers) ? "" : "   素质发动:" + e.Triggers)
 							+ (stTag.Length == 0 ? ""
@@ -1211,8 +1224,54 @@ public static partial class OverlayUGUI
 						Color = DimColor, Height = 14f
 					});
 			}
+			// R95: the 护盾吸收 block. A fully-absorbed attack leaves NO event at all -- the shield stops it
+			// before `BattleObject.Damage` runs on the character -- so the units that were actually being
+			// protected are exactly the ones whose per-hit list above is empty. These rows are DERIVED from
+			// the sampled shield timeline and the header says so: the amount is a measured drop, the time is
+			// the sample's, the attacker is unreadable, and none of it enters any total (the published 承伤
+			// numbers are untouched by R95). Shown on 承伤明细 only: a shield is something the unit TOOK.
+			//
+			// R95a: the block is NOT paged with the list above. It was, and that made a unit whose shield was
+			// hit 12 times print "本页 3/共 12 条", while メアリー -- whose 5 absorbs all sit at t=77..94 s --
+			// printed no block at all on the first page. The absorbs are not events of that list and F7 does
+			// not filter them, so they are shown whole (bounded by AbsorbMaxRows, which says so when it bites).
+			if (taken && shield != null && shield.Absorbs.Count > 0)
+			{
+				int absorbTotal = shield.Absorbs.Count;
+				rows.Add(new RowDef
+				{
+					Text = DetailPerspective.AbsorbBlockTitle(absorbTotal, shield.AbsorbedTotal),
+					Color = HeaderColor, Height = 16f
+				});
+				int absorbShown = 0;
+				int absorbLimit = DetailPerspective.AbsorbRowsToShow(absorbTotal);
+				for (int i = 0; i < absorbTotal; i++)
+				{
+					if (absorbShown >= absorbLimit)
+					{
+						rows.Add(new RowDef { Text = DetailPerspective.AbsorbTailRow(absorbShown, absorbTotal), Color = DimColor, Height = 16f });
+						break;
+					}
+					ShieldAbsorb ab = shield.Absorbs[i];
+					bool abEnded = ab.Kind == AbsorbKind.Ended;
+					rows.Add(new RowDef
+					{
+						Text = DetailPerspective.AbsorbLine(++absorbShown, BattleTime.Hit(ab.T), ab.Amount, abEnded,
+							abEnded ? (int?)null : shield.LifeAt(ab.T)),
+						Color = DimColor, Height = 16f
+					});
+				}
+			}
 			if (listTotal == 0)
-				rows.Add(new RowDef { Text = taken ? "(该角色本场没有受击事件)" : "(该角色本场没有伤害事件)", Color = WarnColor, Height = 16f });
+				rows.Add(new RowDef
+				{
+					// R95: "no hit landed" is not "nothing happened" -- a unit whose shield ate everything
+					// belongs in the second case, and the two must not print the same sentence.
+					Text = taken
+						? DetailPerspective.NoTakenLine(shield != null && shield.Absorbs.Count > 0, shield != null ? shield.Absorbs.Count : 0)
+						: "(该角色本场没有伤害事件)",
+					Color = WarnColor, Height = 16f
+				});
 			return rows;
 		}
 

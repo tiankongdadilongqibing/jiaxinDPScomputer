@@ -736,7 +736,7 @@ public static class Contribution
 		// held while unattributed was 0 -- true in all 13 exports that carry the section, so invisible).
 		sb.Append("\"schemaVersion\":\"1.2\"");
 		sb.Append(",\"producer\":\"plugin\"");
-		sb.Append(",\"method\":\"log-share/1\"");
+		sb.Append(",\"method\":\"log-share/2\"");
 		sb.Append(",\"damageBasis\":\"dealt\"");
 		sb.Append(",\"totalDamage\":"); NumOrNull(sb, st.Analyzable);
 		sb.Append(",\"attributedDamage\":"); Num(sb, st.Attributed);
