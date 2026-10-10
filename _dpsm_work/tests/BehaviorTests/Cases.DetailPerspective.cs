@@ -108,12 +108,27 @@ internal static partial class Cases
 		// dealt nothing is still a real answer); 承伤明细 must drop it, or the F11/F12 rotation walks
 		// through characters whose body can only print "(该角色本场没有受击事件)" -- the reported defect.
 		r.True("the-taken-list-drops-units-that-never-took-damage",
-			!DetailPerspective.Listable(true, 0)
-			&& DetailPerspective.Listable(true, 1)
-			&& DetailPerspective.Listable(true, 137));
+			!DetailPerspective.Listable(true, 0, 0)
+			&& DetailPerspective.Listable(true, 1, 0)
+			&& DetailPerspective.Listable(true, 137, 0));
 		r.True("the-dealt-list-keeps-every-registered-unit",
-			DetailPerspective.Listable(false, 0)
-			&& DetailPerspective.Listable(false, 1));
+			DetailPerspective.Listable(false, 0, 0)
+			&& DetailPerspective.Listable(false, 1, 0));
+
+		// ---- R97: the shield is the exception ----------------------------------------------------------
+		// A unit whose バリア ate every attack has NO 受击 event (the shield stops the hit before
+		// `BattleObject.Damage` runs on the character), so the R86 rule above would drop precisely the
+		// units the shield was protecting -- and the 护盾吸收 block R95 added would then have nowhere to
+		// print. MEASURED 2026-10-11 (quest 411001): three units recorded 0/1/2 hits while their shields
+		// drained 14967 -> 0, and `[ABSPROBE] sum ... active=0` confirms no hit ever landed on an active
+		// shield.
+		r.True("a-unit-whose-shield-ate-everything-is-still-listed",
+			DetailPerspective.Listable(true, 0, 1)
+			&& DetailPerspective.Listable(true, 0, 12));
+		r.True("the-shield-tally-only-rescues-the-taken-page",
+			!DetailPerspective.Listable(true, 0, 0)          // no hits AND no shield: still dropped
+			&& DetailPerspective.Listable(false, 0, 0)       // 输出明细 keeps every registered unit anyway
+			&& DetailPerspective.Listable(false, 0, 12));
 
 		// ---- degenerate input ---------------------------------------------------------------------------
 		r.Str("a-null-event-has-an-empty-key-and-a-named-source",

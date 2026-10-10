@@ -851,6 +851,11 @@ public static partial class OverlayUGUI
 			var keyTeam = new Dictionary<string, int>();
 			var totals = new Dictionary<string, long>();
 			var counts = new Dictionary<string, int>();
+			// R97: how many times this unit's バリア ate an attack. A shield-absorbed hit leaves NO event
+			// (the shield stops it before BattleObject.Damage runs on the character), so this is the only
+			// tally that can keep such a unit on the 承伤明细 list -- the list must not be decided by
+			// `counts` alone, or the units the shield protected would be the ones the page omits.
+			var keyShield = new Dictionary<string, int>();
 			// 1) every party CHARACTER **and our token units**. Tokens used to be skipped here, so
 			//    their damage only showed up in the roster totals and the chart, never as an entry
 			//    of its own in the per-unit detail.
@@ -865,6 +870,7 @@ public static partial class OverlayUGUI
 					names.Add(key);
 					totals[key] = 0L;
 					counts[key] = 0;
+					keyShield[key] = ShieldAbsorbCount(a.Key);
 					disp[key] = Aclabel(a);
 					keyName[key] = a.Name;
 					keyTeam[key] = (int)a.Team;
@@ -888,7 +894,7 @@ public static partial class OverlayUGUI
 				}
 				if (tm != 1) continue;
 				string key = nm + "#" + tm;
-				if (!totals.ContainsKey(key)) { names.Add(key); totals[key] = 0L; counts[key] = 0; disp[key] = nm; keyName[key] = nm; keyTeam[key] = tm; }
+				if (!totals.ContainsKey(key)) { names.Add(key); totals[key] = 0L; counts[key] = 0; keyShield[key] = 0; disp[key] = nm; keyName[key] = nm; keyTeam[key] = tm; }
 			}
 			// 3) accumulate, matching BOTH name and team
 			foreach (var e in ds.Events)
@@ -906,17 +912,21 @@ public static partial class OverlayUGUI
 			//    units -- and that is right for 输出明细: a unit that dealt nothing is still a real answer.
 			//    It is wrong for the mirror page. A unit this battle never touched has no 承伤 record at
 			//    all, so all it ever did was add a zero row to the F11/F12 rotation (and to the pinned
-			//    bar's "n/N") whose body could print nothing but "(该角色本场没有受击事件)". The tally
-			//    accumulated directly above is what decides, so the list and the table are driven by one
-			//    number and cannot disagree about who is in the list; the verdict itself is pure
+			//    bar's "n/N") whose body could print nothing but "(该角色本场没有受击事件)". The tallies
+			//    accumulated directly above are what decide, so the list and the table are driven by the
+			//    same numbers and cannot disagree about who is in the list; the verdict itself is pure
 			//    (Ui/DetailPerspective.cs) so the behaviour suite can hold it to that.
+			//    R97: the SHIELD is the exception. A unit whose バリア ate every attack has no event either
+			//    (see DetailPerspective.Listable), so `keyShield` keeps it on the list -- otherwise the
+			//    units the shield protected would be exactly the ones this page omits.
 			for (int i = names.Count - 1; i >= 0; i--)
 			{
 				string drop = names[i];
-				if (DetailPerspective.Listable(taken, counts[drop])) continue;
+				if (DetailPerspective.Listable(taken, counts[drop], keyShield[drop])) continue;
 				names.RemoveAt(i);
 				totals.Remove(drop);
 				counts.Remove(drop);
+				keyShield.Remove(drop);
 				disp.Remove(drop);
 				keyName.Remove(drop);
 				keyTeam.Remove(drop);
@@ -1456,6 +1466,22 @@ public static partial class OverlayUGUI
 		}
 		catch { }
 		return null;
+	}
+
+	/// <summary>R97: how many times this actor's バリア ate an attack, from the sampled shield timeline
+	/// (`Runtime/ShieldTraceRegistry`). Keyed by the ACTOR key, not the display name, because this content
+	/// fields two same-named units with independent shields. 0 when the unit never carried one -- the same
+	/// answer as a unit whose shield was never hit, which is exactly what "may this unit be listed" wants.
+	/// </summary>
+	private static int ShieldAbsorbCount(int actorKey)
+	{
+		try
+		{
+			ShieldTrace trace;
+			if (!ShieldTraceRegistry.TryGet(actorKey, out trace) || trace == null) return 0;
+			return trace.Absorbs.Count;
+		}
+		catch { return 0; }
 	}
 
 	/// <summary>

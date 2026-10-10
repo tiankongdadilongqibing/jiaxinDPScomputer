@@ -1441,6 +1441,12 @@ MUTATIONS = [
          find='\t\tif (EqualityComparer<T>.Default.Equals(value, own)) return fallback;',
          repl='\t\tif (false) return fallback;',
          expect="ui/page-return/a-slot-holding-the-pages-own-view-is-refused"),
+    # R97: a unit whose shield ate every attack has no 受击 event either, so the R86 rule alone would drop
+    # exactly the units the shield was protecting.
+    dict(name="detail-listable-ignores-the-shield-tally", file="Ui/DetailPerspective.cs",
+         find='\t\treturn !taken || eventCount > 0 || shieldAbsorbCount > 0;',
+         repl='\t\treturn !taken || eventCount > 0;',
+         expect="ui/detail-perspective/a-unit-whose-shield-ate-everything-is-still-listed"),
     dict(name="comment-only-control", file="Model/BattleSession.cs",
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",

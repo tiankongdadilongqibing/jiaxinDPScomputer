@@ -99,8 +99,12 @@ internal static class Program
 	/// that an UNREADABLE reading is never booked as an absorption of the whole shield, that a drop which
 	/// turns the shield off is flagged as ambiguous rather than asserted, and that the block's words state
 	/// where the number came from).
+	/// R97: 1713 -> 1715 (+2, ui/detail-perspective: a unit whose バリア ate every attack has NO 受击 event
+	/// either -- the shield stops the hit before `BattleObject.Damage` runs on the character -- so the R86
+	/// "no hits, not listed" rule would drop exactly the units the shield was protecting, and the 护盾吸收
+	/// block would have nowhere to print. The shield tally now keeps them, and only on 承伤明细).
 	/// </summary>
-	public const int ExpectedCases = 1713;
+	public const int ExpectedCases = 1715;
 
 	private static int Main(string[] args)
 	{

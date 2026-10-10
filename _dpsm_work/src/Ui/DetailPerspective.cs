@@ -43,7 +43,7 @@ internal static class DetailPerspective
 	}
 
 	/// <summary>
-	/// R86: may this unit be listed on the page at all?
+	/// R86/R97: may this unit be listed on the page at all?
 	///
 	/// 输出明细 lists EVERY party unit the session registered, and must keep doing so: a unit that dealt
 	/// nothing is still a real answer ("this character contributed 0"), and hiding it would make the page
@@ -54,14 +54,22 @@ internal static class DetailPerspective
 	/// so it used to enter the F11/F12 rotation (and the pinned bar's "n/N") as a row whose body could
 	/// only ever print "(该角色本场没有受击事件)". The user reported exactly that. Drop it.
 	///
-	/// <paramref name="eventCount"/> is the tally the page accumulates with, under the CURRENT
-	/// perspective, so the list and the table are decided by one number and cannot disagree about who is
-	/// in the list. Kept pure and here (rather than inline in the renderer) because
-	/// `Ui/OverlayUGUI.Rows.cs` cannot be compiled into the behaviour suite.
+	/// R97 EXCEPTION -- the shield. A unit whose バリア ate every attack has NO 受击 event either, because
+	/// the shield stops the hit before `BattleObject.Damage` runs on the character (measured 2026-10-11:
+	/// three units recorded 0/1/2 hits while their shields drained 14967 -> 0, and `[ABSPROBE] sum ...
+	/// active=0` says no hit ever landed on an active shield). That unit is precisely the one being
+	/// protected the most, so `shieldAbsorbCount > 0` keeps it on the list -- and the 护盾吸收 block R95
+	/// added is what its body then prints. Without this term the feature would show NOTHING for exactly
+	/// the units it exists for, which is the defect the user reported next.
+	///
+	/// Both tallies are the page's own, under the CURRENT perspective, so the list and the table are
+	/// decided by the same numbers and cannot disagree about who is in the list. Kept pure and here
+	/// (rather than inline in the renderer) because `Ui/OverlayUGUI.Rows.cs` cannot be compiled into the
+	/// behaviour suite.
 	/// </summary>
-	public static bool Listable(bool taken, int eventCount)
+	public static bool Listable(bool taken, int eventCount, int shieldAbsorbCount)
 	{
-		return !taken || eventCount > 0;
+		return !taken || eventCount > 0 || shieldAbsorbCount > 0;
 	}
 
 	/// <summary>The display name of the source of a hit: the attacker, or <see cref="UnknownSource"/> when
