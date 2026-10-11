@@ -523,7 +523,14 @@ public static partial class CompositionProbe
 			}
 			catch { }
 			var atkAddItems = new System.Collections.Generic.List<AtkAddItem>(8);
-			string buffs = BuildBuffText(atk, 40, false, atkAddItems);
+			// R98: the 增益 pieces are collected here but JOINED after the fold below, because each entry's
+			// own attack-power value needs the hit's base attack power B -- which is solved inside
+			// AtkAddFold.Compute, i.e. after this call. buffPieceItem[i] is the index in atkAddItems of piece
+			// i's structured twin (-1 for every non-Power entry), so the two lists are walked in lockstep and
+			// a value cannot land on a neighbouring entry.
+			var buffPieces = new System.Collections.Generic.List<string>(8);
+			var buffPieceItem = new System.Collections.Generic.List<int>(8);
+			BuildBuffText(atk, 40, false, atkAddItems, buffPieces, buffPieceItem);
 			// R89 (方案B): resolve each REFERENCED addend's live stat. The 1.7.38 probe proved these reads
 			// are safe AND that the attack-start snapshot and the hit-time value agreed on every one of the
 			// 399 sampled rows, so one read per stat per hit is enough. -1 = not read, never 0 (0 is a
@@ -532,9 +539,13 @@ public static partial class CompositionProbe
 			// 1.7.4 (阶段 G): the per-hit attribution inputs, computed HERE because this is the only place that
 			// has the attacker object, its name in the same key space the owners come from, and AttackPower.
 			brk.AtkAdd = new System.Collections.Generic.List<AtkAddRow>(4);
+			// R98: the per-entry values, in lockstep with atkAddItems (NoValue where the model charged
+			// nothing). Text only -- nothing in the contribution model consumes it, so it moves no number.
+			var atkItemValues = new System.Collections.Generic.List<int>(atkAddItems.Count);
 			// 1.7.8 (P1-A): the self verdict is made on the ACTOR KEY first; the name is only the
 			// counted fallback, because a teammate can share the attacker's DisplayName.
-			try { AtkAddFold.Compute(brk.AttackPower, ActorKeyOf(atk), Aggregator.NameOf(atk), atkAddItems, brk.AtkAdd, HolderDeclaredKeys(atk)); } catch { }
+			try { AtkAddFold.Compute(brk.AttackPower, ActorKeyOf(atk), Aggregator.NameOf(atk), atkAddItems, brk.AtkAdd, HolderDeclaredKeys(atk), atkItemValues); } catch { }
+			string buffs = AtkAddValuePolicy.Join(buffPieces, buffPieceItem, atkAddItems, atkItemValues);
 			// R88 probe: the attack-power evidence, taken at BOTH moments that can disagree. The published
 			// 攻击力 above comes from the attack-START snapshot while the addends were read at HIT time, and
 			// a team-wide grant of the shape "現在耐久の4% + 現在物理/魔法防御の100% を攻撃力に加算" is a
@@ -620,13 +631,19 @@ public static partial class CompositionProbe
 	}
 
 	private static string BuildBuffText(BattleObject atk, int max, bool declared,
-		System.Collections.Generic.List<AtkAddItem> atkItems = null)
+		System.Collections.Generic.List<AtkAddItem> atkItems = null,
+		System.Collections.Generic.List<string> pieces = null,
+		System.Collections.Generic.List<int> pieceItem = null)
 	{
 		try
 		{
 			if (GameRef.IsNull(atk)) return "";
 			var sb = new StringBuilder(140);
 			int n = 0;
+			// R98: the same walk also hands the caller the pieces SEPARATELY (and, for each, the index of its
+			// structured twin in atkItems) so a value can be appended once the hit's base attack power is
+			// known -- that solve happens after this method returns. The text built here is unchanged: this
+			// only stops the pieces from being thrown away.
 			// preferred source: parameter dictionary (entry values are the applied ones)
 			try
 			{
@@ -636,7 +653,7 @@ public static partial class CompositionProbe
 				{
 					foreach (var kv in dict)
 					{
-						if (n >= max) { sb.Append('…'); break; }
+						if (n >= max) { sb.Append('…'); if (pieces != null) { pieces.Add(AtkAddValuePolicy.Ellipsis); if (pieceItem != null) pieceItem.Add(-1); } break; }
 						string tgtKey = null;
 						try { tgtKey = kv.Key.BuffTarget.ToString(); } catch { }
 						// only entries that can change THIS hit's damage; 耐久/回复率/攻速/移速/抗性 etc.
@@ -646,15 +663,17 @@ public static partial class CompositionProbe
 						// produces the text -- so presence belongs to THIS hit and the owners are read at the same
 						// instant as AttackPower. The owner family is read here because no other per-hit channel
 						// carries it (the battle-scoped union records WHERE something was seen, not WHEN it applied).
+						int itemIdx = -1;
 						if (atkItems != null && tgtKey == "Power")
 						{
 							AtkAddItem ai = ReadAtkItem(kv.Key, kv.Value);
-							if (ai != null) atkItems.Add(ai);
+							if (ai != null) { itemIdx = atkItems.Count; atkItems.Add(ai); }
 						}
 						string piece = FormatEntry(kv.Key, kv.Value, declared);
 						if (string.IsNullOrEmpty(piece)) continue;
 						if (n > 0) sb.Append('、');
 						sb.Append(piece);
+						if (pieces != null) { pieces.Add(piece); if (pieceItem != null) pieceItem.Add(itemIdx); }
 						n++;
 					}
 				}
@@ -670,7 +689,7 @@ public static partial class CompositionProbe
 					{
 						foreach (var b in bl)
 						{
-							if (n >= max) { sb.Append('…'); break; }
+							if (n >= max) { sb.Append('…'); if (pieces != null) { pieces.Add(AtkAddValuePolicy.Ellipsis); if (pieceItem != null) pieceItem.Add(-1); } break; }
 							string nm = "";
 							bool plus = true;
 							try
@@ -682,6 +701,7 @@ public static partial class CompositionProbe
 							if (string.IsNullOrEmpty(nm)) nm = "状态";
 							if (n > 0) sb.Append('、');
 							sb.Append(nm).Append(plus ? "+" : "-").Append(b.BuffValue);
+							if (pieces != null) { pieces.Add(nm + (plus ? "+" : "-") + b.BuffValue); if (pieceItem != null) pieceItem.Add(-1); }
 							n++;
 						}
 					}

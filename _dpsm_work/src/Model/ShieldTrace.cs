@@ -31,6 +31,25 @@ internal struct ShieldAbsorb
 	public double GapSeconds;
 }
 
+/// <summary>R100: one observed shield RISE -- the unit gained a shield, or had it topped up.
+///
+/// WHY THE RISES ARE KEPT AT ALL. The block that prints this timeline used to print only the DROPS, so a
+/// shield that was granted early and first hit late looked exactly like a shield with no records: MEASURED
+/// 2026-10-11 (quest 411001, plugin 1.7.51) メアリー's ten samples were five rises (11,985 -> 18,975 ->
+/// 19,065 -> 19,455 -> 19,542) and five drops, her shield sat at 19,065 s from t=29.4 s to t=72.4 s, and the
+/// page showed five rows all after t=78.6 s. The rises make the timeline readable as a timeline.</summary>
+internal struct ShieldGrant
+{
+	/// <summary>Battle-clock time of the SAMPLE that showed the rise.</summary>
+	public double T;
+
+	/// <summary>The value AFTER the rise (a grant worth 0 is a reading: the shield is up but spent).</summary>
+	public int Life;
+
+	/// <summary>Time since the previous sample -- 0 on a unit's first observation, where there is none.</summary>
+	public double GapSeconds;
+}
+
 /// <summary>
 /// R94/R95: ONE unit's バリア (shield) timeline for ONE battle -- the samples `Runtime/ShieldTraceRegistry`
 /// takes while the fight runs, and the lookups the F6 承伤明细 page reads at render time.
@@ -49,7 +68,9 @@ internal struct ShieldAbsorb
 ///
 /// SAMPLES ARE STORED ONLY ON CHANGE (the registry compares), so a 120 s battle costs a handful of rows per
 /// unit instead of 600. <see cref="LifeAt"/> is therefore "the last value the shield was OBSERVED to have at
-/// or before this instant", which is exactly what a per-hit row wants to print.
+/// or before this instant", which is exactly what a per-hit row wants to print. R100: the RISES are kept as
+/// well (<see cref="Grants"/>), because "the shield was up for 76 s before anything hit it" is a fact the
+/// drop list alone cannot show.
 ///
 /// Pure on purpose (no Unity, no IL2CPP, no Plugin): the behaviour suite compiles and executes it, so the
 /// "no sample yet" / "shield was off" / "value changed" / "cap reached" / "drop vs rise" cases are checked
@@ -69,8 +90,31 @@ internal sealed class ShieldTrace
 	/// same rule the `[ABSPROBE]` / `[BARPROBE]` summary lines follow.</summary>
 	public const int MaxSamples = 512;
 
+	/// <summary>R99: the sampler's cadence while NO ally is carrying a shield. Nothing can change value, so
+	/// this only has to be fast enough to notice a GRANT -- which is a rise, never a hit.</summary>
+	public const int IdleIntervalMs = 200;
+
+	/// <summary>
+	/// R99: the sampler's cadence while at least one ally's shield IS up.
+	///
+	/// WHY THE OLD SINGLE 200 ms CADENCE UNDER-REPORTED. Only CHANGES are stored, so the cadence does not
+	/// change how many samples exist -- it changes how many hits fit inside one sample, and a drop that
+	/// lands in the same interval as the previous one is merged into a single row. MEASURED on the live
+	/// game (quest 401001, plugin 1.7.49): the boss's multi-hit attack lands on each of three units at
+	/// t=66.70 / 66.90 / 67.07 / 67.20 -- a ~0.17-0.20 s cadence, i.e. THE SAME ORDER as the 200 ms
+	/// sampler, so consecutive absorbed hits were routinely merged. Worse, a shield drained to 0 and
+	/// RE-GRANTED inside one interval nets out as a RISE, which is never a hit: that absorption was lost
+	/// outright, not merely merged.
+	///
+	/// 50 ms resolves anything the game can do to a shield one hit at a time (three samples per measured
+	/// gap) and costs a read per ally per 50 ms only while a shield is actually up. The sample COUNT does
+	/// not grow with the cadence: a shield changes when it is hit or granted, not when it is looked at.
+	/// </summary>
+	public const int ActiveIntervalMs = 50;
+
 	private readonly List<Sample> _samples = new List<Sample>();
 	private readonly List<ShieldAbsorb> _absorbs = new List<ShieldAbsorb>();
+	private readonly List<ShieldGrant> _grants = new List<ShieldGrant>();
 
 	// The previous reading, kept for the drop/rise comparison. `LastLife`/`LastActive` below are the LATEST
 	// reading and answer a different question, so both are kept rather than derived from one another.
@@ -78,12 +122,17 @@ internal sealed class ShieldTrace
 	private double _prevT;
 	private int _prevLife;
 	private bool _prevActive;
-	private bool _prevReadable;
 
 	public int Count { get { return _samples.Count; } }
 
 	/// <summary>Samples the cap refused. Non-zero means the trace is a LOWER bound, not the whole story.</summary>
 	public int Dropped { get; private set; }
+
+	/// <summary>R99: readings that came back UNREADABLE (the barrier could not be read at all). They are NOT
+	/// observations and are not stored (see <see cref="Add"/>), so they neither break the timeline nor move
+	/// the drop baseline -- but they are counted, because a gap the sampler could not see is a gap the
+	/// reader must be able to see.</summary>
+	public int Unreadable { get; private set; }
 
 	/// <summary>Did this unit ever carry an ACTIVE, READABLE barrier in this battle?</summary>
 	public bool EverActive { get; private set; }
@@ -91,8 +140,8 @@ internal sealed class ShieldTrace
 	/// <summary>Highest value ever observed while the shield was ACTIVE (0 when it never was).</summary>
 	public int Peak { get; private set; }
 
-	/// <summary>The most recent READABLE value, active or not. Unreadable samples never move it, because
-	/// "the barrier read back as nothing" and "the barrier could not be read" must not look the same.</summary>
+	/// <summary>The most recent value read. Only readable readings ever reach it (an unreadable one is not
+	/// stored at all, see <see cref="Add"/>), so it is always a measurement.</summary>
 	public int LastLife { get; private set; }
 
 	public bool LastActive { get; private set; }
@@ -107,17 +156,49 @@ internal sealed class ShieldTrace
 	/// <summary>Sum of every observed drop. Under-reports only when <see cref="Dropped"/> is non-zero.</summary>
 	public int AbsorbedTotal { get; private set; }
 
+	/// <summary>R100: every observed RISE, in time order -- "the shield was granted (or topped up) here".
+	/// The page prints these beside <see cref="Absorbs"/> so a shield that stood untouched for a minute does
+	/// not read as a unit with no shield records. Bounded by <see cref="MaxSamples"/> for the same reason the
+	/// absorbs are: a rise needs a stored sample to be seen.</summary>
+	public IReadOnlyList<ShieldGrant> Grants { get { return _grants; } }
+
 	/// <summary>Record one observation. Callers pass ONLY changed readings (see the registry), so the list
-	/// stays a timeline of changes rather than a frame dump.</summary>
+	/// stays a timeline of changes rather than a frame dump.
+	///
+	/// R99: an UNREADABLE reading is NOT an observation. It used to be appended as a placeholder
+	/// (active=false, life=0), which did two kinds of damage: <see cref="LifeAt"/> then answered "no shield"
+	/// for that instant and everything up to the next active sample, and -- worse -- the placeholder became
+	/// the baseline, so the NEXT genuine drop failed the `_prevActive` test and was dropped on the floor.
+	/// MEASURED shape of that loss: `10000 (active) -> read fails -> 7500 (active)` booked NOTHING, while
+	/// the shield really had absorbed 2,500. The reading is counted instead, and the baseline stays on the
+	/// last reading that was actually read.
+	/// </summary>
 	public void Add(double t, int life, bool active, bool readable)
 	{
+		if (!readable)
+		{
+			Unreadable++;
+			return;
+		}
 		if (_samples.Count >= MaxSamples) { Dropped++; return; }
 
+		// R100: a RISE (or the shield appearing at all) is a GRANT, recorded beside the drops. The block
+		// prints both, because the drop list alone made a shield that stood untouched for 76 s look like a
+		// unit with no shield records at all (see the ShieldGrant note for the measurement).
+		if (active && (!_have || !_prevActive || life > _prevLife))
+		{
+			ShieldGrant g;
+			g.T = t;
+			g.Life = life;
+			g.GapSeconds = _have ? t - _prevT : 0.0;
+			_grants.Add(g);
+		}
+
 		// R95: a DROP in an ACTIVE shield's value is the only trace a fully-absorbed attack leaves (see the
-		// class note), so the hit is recorded here. A RISE is a re-grant, never a hit. Both sides of the
-		// comparison must be READABLE: an unreadable reading arrives as a placeholder 0 and must not be
-		// turned into an absorption of the whole shield.
-		if (_have && _prevReadable && readable && _prevActive && _prevLife > life)
+		// class note), so the hit is recorded here. A RISE is a re-grant, never a hit. Every reading past the
+		// guard above IS readable, so both sides of this comparison are measured values -- that is exactly
+		// what R99 made true, by refusing to let a failed read stand in for a reading.
+		if (_have && _prevActive && _prevLife > life)
 		{
 			ShieldAbsorb a;
 			a.T = t;
@@ -138,11 +219,10 @@ internal sealed class ShieldTrace
 		_prevT = t;
 		_prevLife = life;
 		_prevActive = active;
-		_prevReadable = readable;
 
 		LastActive = active;
-		if (readable) LastLife = life;
-		if (active && readable)
+		LastLife = life;
+		if (active)
 		{
 			EverActive = true;
 			if (life > Peak) Peak = life;

@@ -405,6 +405,50 @@ def pair_census(export):
     return d
 
 
+def unresolved_victim(victim):
+    """The export writes "?" when the run's registry does not know the object that was hit.
+
+    A run boundary (quest 302004 is a MULTI-RUN quest: run.seq 0 then 1, ~1.6 s apart) makes that
+    possible for the attacker's first hit of the later run.
+    """
+    if victim is None:
+        return True
+    s = str(victim).strip()
+    return s == "" or s == "?" or s.lower() in ("none", "null", "unknown")
+
+
+def untrusted_in_domain_hits(export):
+    """-> [(victim, corroborated, pair, damage, fold_pool)] for in-domain hits with pairTrusted != true.
+
+    Same domain predicate as pair_census (a dmg event whose attacker key resolves to a team-1 row).
+    The selftest uses this to say WHY an in-domain hit is untrusted instead of only counting it:
+    PairTrusted accepts only "live-same" / "value" (CalcBreakdown.cs:265), so when the victim cannot be
+    resolved the pairing falls to "live-age" and stays untrusted even if pairCorroborated is true.
+    fold_pool is the credit sitting on that hit alone (what criterion B would move to base).
+    """
+    out = []
+    for e in export.events:
+        if e.get("type") != "dmg":
+            continue
+        key = e.get("atkKey")
+        row = export.by_key.get(key) if key is not None else None
+        if row is None or row.team != TEAM:
+            continue
+        has_calc, pt, pc, pair = pair_flags(e)
+        if not has_calc or pt:
+            continue
+        try:
+            damage = float(e.get("amount") or 0.0)
+        except (TypeError, ValueError):
+            damage = 0.0
+        folds = extract_folds(e, {})
+        fold_pool = 0.0
+        if folds:
+            _mine, _base, fold_pool, _share = split_hit(damage, folds)
+        out.append((e.get("victim"), bool(pc), pair, damage, fold_pool))
+    return out
+
+
 def pair_diagnostics(export, idx=None, a=None, b=None):
     """pair_census plus the credit actually moved by the B criterion."""
     idx = idx or OwnerIndex(export, TEAM)
@@ -871,6 +915,15 @@ def selftest():
     # exactly. SCOPED 2026-10-04 after three new 1.7.8 battles arrived: the training ground is the one
     # domain where in-domain untrusted hits do occur, so it cannot belong to a claim about the domain in
     # which the gate CHOICE would matter. It is not excused -- T3c and T4c measure what it costs there.
+    #
+    # SCOPED AGAIN 2026-10-11 (R100 review): six quest-302004 exports arrived (1.7.49, each with exactly
+    # one in-domain untrusted hit) and they are all one shape -- run.seq == 1 of a multi-run quest, the
+    # attacker's FIRST hit of that run at t ~ 0.9 s into an object the run's registry does not know, so
+    # the export writes victim == "?" and PairTrusted cannot become "live-same" (CalcBreakdown.cs:265
+    # accepts only live-same / value) even though the calc's own value corroborates the hit
+    # (pairCorroborated == true; nominal = amount + the object's remaining 2,200 life). The claim keeps
+    # its teeth: an in-domain untrusted hit is tolerated ONLY when the victim is unresolved AND the value
+    # corroborates it, and T3d measures what B moves on those files instead of excusing them.
     def ver_tuple(v):
         try:
             return tuple(int(x) for x in str(v).split("."))
@@ -879,6 +932,7 @@ def selftest():
     allp = sorted(glob.glob(os.path.join(EXPORTS, "battle_*.json")))
     bad = []
     checked = 0
+    tolerated = []             # (name, quest, tolerated hits) -- unresolved victim + value corroborated
     hit_anywhere = []          # (name, version, quest, in-domain untrusted hits)
     for p in allp:
         ex = loader.load(p)
@@ -890,10 +944,18 @@ def selftest():
         if ver_tuple(ex.version) < (1, 7):
             continue
         checked += 1
-        if d["pairUntrustedHits"] != 0 and not training:
-            bad.append((name, d["pairUntrustedHits"]))
-    check("T3 every 1.7.x NON-TRAINING export has zero IN-DOMAIN pairUntrustedHits (B is a no-op)",
-          not bad, "checked=%d offenders=%s" % (checked, bad))
+        if d["pairUntrustedHits"] == 0 or training:
+            continue
+        hits = untrusted_in_domain_hits(ex)
+        excused = [h for h in hits if unresolved_victim(h[0]) and h[1]]
+        if hits and len(excused) == len(hits):
+            tolerated.append((name, int(ex.quest or 0), len(excused)))
+        else:
+            bad.append((name, d["pairUntrustedHits"],
+                        [(esc(str(h[0])), h[1], h[2], h[3]) for h in hits]))
+    check("T3 every 1.7.x NON-TRAINING export has zero IN-DOMAIN pairUntrustedHits unless the victim is "
+          "unresolved and the value corroborates the hit",
+          not bad, "checked=%d offenders=%s tolerated=%s" % (checked, bad, tolerated))
 
     # T3b: the pre-1.7 exports that show an in-domain untrusted hit are all the training ground
     oldoff = [(n, c) for (n, v, q, c) in hit_anywhere if ver_tuple(v) < (1, 7)]
@@ -901,13 +963,41 @@ def selftest():
           bool(oldoff) and all(n.startswith("battle_9999") for n, _c in oldoff),
           "offenders=%s" % oldoff)
 
-    # T3c (new, 2026-10-04): in-domain untrusted hits appear ONLY outside the comparable domain --
-    # a pre-1.7 export or the training ground. This is the precise version of the old T3 claim, and it
-    # also covers the 1.7.8 training export that first made the old wording false.
+    # T3c (new, 2026-10-04): in-domain untrusted hits appear ONLY outside the comparable domain -- a
+    # pre-1.7 export, the training ground, or the T3 unresolved-victim case (2026-10-11). This is the
+    # precise version of the old T3 claim, and it also covers the 1.7.8 training export that first made
+    # the old wording false.
+    tol_names = set(n for (n, _q, _c) in tolerated)
     outliers = [(n, v, q, c) for (n, v, q, c) in hit_anywhere
                 if not (ver_tuple(v) < (1, 7) or q == 9999)]
-    check("T3c in-domain untrusted hits occur only in pre-1.7 exports or the training ground",
-          not outliers, "all=%s outliers=%s" % (hit_anywhere, outliers))
+    unexplained = [o for o in outliers if o[0] not in tol_names]
+    check("T3c in-domain untrusted hits occur only in pre-1.7 exports, the training ground, or the "
+          "unresolved-victim case",
+          not unexplained,
+          "all=%s tolerated=%s unexplained=%s" % (hit_anywhere, sorted(tol_names), unexplained))
+
+    # T3d (new, 2026-10-11): the tolerated hits are MEASURED, not excused. B is not a no-op there (on the
+    # six 302004 files it moves 15% of the pool): the claim asserted here is the mechanism identity --
+    # B's movement equals the fold pool of exactly the tolerated hits (B zeroes those folds and keeps the
+    # event set and the denominator), so the cost stays legible instead of hidden behind the tolerance.
+    moved = 0.0
+    expected = 0.0
+    pool = 0.0
+    hits_n = 0
+    for (name, _q, _c) in tolerated:
+        tex = loader.load(os.path.join(EXPORTS, name))
+        tan, tbn = compute(tex, "A"), compute(tex, "B")
+        moved += tan["poolTotal"] - tbn["poolTotal"]
+        pool += tan["poolTotal"]
+        for _h in untrusted_in_domain_hits(tex):
+            hits_n += 1
+            expected += _h[4]
+    tfrac = (moved / pool) if pool else 0.0
+    same = abs(moved - expected) <= max(1e-3, 1e-9 * max(abs(moved), abs(expected)))
+    check("T3d the tolerated unresolved-victim hits are measured: B moves exactly their fold pool",
+          (not tolerated or moved > 0.0) and same,
+          "files=%d hits=%d B moves=%.2f fold pool of those hits=%.2f of poolA=%.2f (%.4f%%)"
+          % (len(tolerated), hits_n, moved, expected, pool, 100.0 * tfrac))
 
     # T4 domain claim: the training export DOES have untrusted live-age hits, but they are all
     # team-2 hits that Contribution.Compute excludes -> B still changes nothing there

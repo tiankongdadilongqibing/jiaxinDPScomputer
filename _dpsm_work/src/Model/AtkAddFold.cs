@@ -213,9 +213,19 @@ public static class AtkAddFold
 	/// every Owner==self value stays self, exactly the pre-R89 behaviour.
 	/// </summary>
 	public static List<AtkAddRow> Compute(int attackPower, int selfKey, string selfName, List<AtkAddItem> items,
-	                                      List<AtkAddRow> into, ISet<string> holderDecls)
+	                                      List<AtkAddRow> into, ISet<string> holderDecls,
+	                                      List<int> itemValues = null)
 	{
 		if (into == null) into = new List<AtkAddRow>(4);
+		// R98: the per-ENTRY values, filled in lockstep with `items` -- index i of one is index i of the
+		// other. Sized up front, so a caller that reads it after ANY return path (including the guards
+		// below) sees a complete list of NoValue rather than a short one: "we could not value it" has to be
+		// as visible as a value. Only filled when the caller asks for it (null = no work, no allocation).
+		if (itemValues != null)
+		{
+			itemValues.Clear();
+			if (items != null) for (int i = 0; i < items.Count; i++) itemValues.Add(AtkAddValuePolicy.NoValue);
+		}
 		if (items == null || items.Count == 0 || attackPower <= 0) return into;
 		Hits++;
 
@@ -241,6 +251,11 @@ public static class AtkAddFold
 		// DECLARED value ("Actual|100"), which is exactly what must NOT be charged; this is what pass 2
 		// adds up instead. Accumulated, because one key can stand for several items of one hit.
 		var effOf = new Dictionary<string, int>();
+		// R98: the SIGNED effective magnitude of every item, kept per ITEM. The fold key below keeps only the
+		// accumulated sum, which is why a per-entry value cannot be recovered from it -- one key can stand
+		// for two entries (物防100% + 魔防100% -> one "Actual|100"). Allocated only when the caller asked.
+		int[] itemSigned = (itemValues != null) ? new int[items.Count] : null;
+		bool[] itemCharged = (itemValues != null) ? new bool[items.Count] : null;
 		for (int i = 0; i < items.Count; i++)
 		{
 			AtkAddItem it = items[i];
@@ -260,6 +275,10 @@ public static class AtkAddFold
 			}
 			int signed = it.Plus ? eff : -eff;
 			if (ty == "Rate") r += signed; else a += signed;
+			// R98: the same signed magnitude, kept for THIS item so the display can name its own share.
+			// Items the two clauses above rejected (a Fixed type, a zero value) never get here, so
+			// itemCharged stays false for them and they are reported as 未计入 instead of as a 0.
+			if (itemSigned != null) { itemSigned[i] = signed; itemCharged[i] = true; }
 			string k = ty + "|" + it.Value;
 			int effSum;
 			if (effOf.TryGetValue(k, out effSum)) effOf[k] = effSum + eff; else effOf[k] = eff;
@@ -318,6 +337,22 @@ public static class AtkAddFold
 		if (attackPower <= a) { SkippedGuard++; return into; }
 		double b = (attackPower - a) / denom;
 		if (b <= 0.0) { SkippedGuard++; return into; }
+
+		// R98: the per-ENTRY values, now that B is known. A Rate entry is scaled by B; an Actual entry is
+		// already in attack-power units. Each is rounded on its own, so their sum can differ from P - B by
+		// at most one unit per Rate entry -- which is why the 增益 text prints "≈" and not "=".
+		if (itemValues != null)
+		{
+			for (int i = 0; i < items.Count && i < itemValues.Count; i++)
+			{
+				if (!itemCharged[i]) continue;
+				AtkAddItem it = items[i];
+				string ty2 = (it == null) ? "" : (it.Type ?? "");
+				itemValues[i] = (ty2 == "Rate")
+					? (int)System.Math.Round(b * itemSigned[i] / 100.0)
+					: itemSigned[i];
+			}
+		}
 
 		// pass 2: aggregate the GRANTS per owner (self and refused values are deliberately excluded)
 		var rate = new Dictionary<string, double>();

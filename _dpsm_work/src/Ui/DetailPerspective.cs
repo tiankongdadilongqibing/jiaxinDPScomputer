@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Globalization;
 
 namespace DpsMeter;
@@ -139,12 +140,22 @@ internal static class DetailPerspective
 	// not a game-reported hit, the attacker is unreadable, and it does not enter any total. A record that
 	// looks like a measurement but is not is the one thing this repository's probes exist to prevent.
 
-	/// <summary>How many absorb rows the block prints before it caps. The list is short by construction (at
-	/// most one row per 200 ms sample), so this only ever bites on a pathologically long shield.</summary>
+	/// <summary>How many rows the shield block prints before it caps. The list is short by construction (at
+	/// most one row per sampled CHANGE, and only changes are stored), so this only ever bites on a
+	/// pathologically long shield. R100: it bounds the merged timeline (<see cref="ShieldRows"/>), i.e. grants
+	/// and drops together.</summary>
 	public const int AbsorbMaxRows = 60;
 
+	/// <summary>R100: does the block exist for this unit at all? A shield that was granted but NEVER hit used
+	/// to print no block whatsoever -- the same "feature looks broken" reading R95a fixed for late hits, from
+	/// the other side. A grant is a record too.</summary>
+	public static bool ShieldBlockVisible(int grantCount, int absorbCount)
+	{
+		return grantCount + absorbCount > 0;
+	}
+
 	/// <summary>
-	/// The block header. The provenance is part of the title on purpose, and so is the TOTAL.
+	/// The block header. The provenance is part of the title on purpose, and so are the COUNTS and the TOTAL.
 	///
 	/// R95's first cut paged this block with the per-hit list above it, which was wrong: a unit whose shield
 	/// was hit 12 times printed "本页 3/共 12 条" on page 1, and a unit whose hits all fell on a later page
@@ -152,10 +163,16 @@ internal static class DetailPerspective
 	/// t=77.5..94.4 s, so the first page showed no block, which reads as "the feature is broken" rather than
 	/// "scroll right". The absorbs are not events of the paged list and are not filtered by F7, so they are
 	/// shown whole.
+	///
+	/// R100: the block is the unit's shield TIMELINE (grants + drops), so the title names both counts. The
+	/// grants are what make the timeline readable: MEASURED 2026-10-11 (quest 411001, 1.7.51) the same unit's
+	/// shield stood from t=2.9 s and was first hit at t=78.6 s, and a header that only counted drops implied
+	/// the shield had only existed for the last 21 s.
 	/// </summary>
-	public static string AbsorbBlockTitle(int total, int absorbedTotal)
+	public static string ShieldBlockTitle(int grants, int absorbs, int absorbedTotal)
 	{
-		return "—— 护盾吸收(采样推得;共 " + total.ToString(CultureInfo.InvariantCulture)
+		return "—— 护盾时间线(采样推得;授予 " + grants.ToString(CultureInfo.InvariantCulture)
+			+ " 次 · 吸收 " + absorbs.ToString(CultureInfo.InvariantCulture)
 			+ " 条 · 合计 " + absorbedTotal.ToString("N0", CultureInfo.InvariantCulture) + ";来源不可读) ——";
 	}
 
@@ -189,12 +206,104 @@ internal static class DetailPerspective
 			+ tail + "   (来源不可读)";
 	}
 
+	/// <summary>R100: one row of the shield block -- a GRANT (a rise) or an ABSORB (a measured drop).</summary>
+	public struct ShieldRow
+	{
+		public bool IsGrant;
+
+		/// <summary>Battle-clock time of the sample that showed the change.</summary>
+		public double T;
+
+		/// <summary>Grant only: the value AFTER the rise.</summary>
+		public int Life;
+
+		/// <summary>Drop only: the measured fall.</summary>
+		public int Amount;
+
+		/// <summary>Drop only: it turned the shield off in the same step, so it may be an expiry rather than
+		/// an absorption (see <see cref="AbsorbKind.Ended"/>).</summary>
+		public bool Ended;
+
+		/// <summary>Grant only: seconds until the NEXT recorded change, or 0 on the last row and whenever the
+		/// battle had a failed reading (see <see cref="ShieldRows"/>).</summary>
+		public double IdleSeconds;
+	}
+
+	/// <summary>
+	/// R100: merge the two sampled lists into the block's row order. Both are appended in time order, so this
+	/// is a merge rather than a sort. A grant and a drop at the same instant put the grant first: the value has
+	/// to appear before the hit that spends it.
+	///
+	/// `readingsIntact` is the honesty gate on the idle annotation. Samples are stored only when a reading
+	/// CHANGES, so "nothing was recorded for 43 s" does mean "the value stood still for 43 s" -- unless a
+	/// reading FAILED in between, in which case the change could have happened earlier and gone unseen (R99
+	/// counts those failures in `ShieldTrace.Unreadable`, and an unreadable reading is not a sample). The
+	/// caller passes `Unreadable == 0`; the verdict lives here so the behaviour suite can hold it.
+	/// </summary>
+	public static List<ShieldRow> ShieldRows(IReadOnlyList<ShieldGrant> grants, IReadOnlyList<ShieldAbsorb> absorbs, bool readingsIntact)
+	{
+		int gn = grants == null ? 0 : grants.Count;
+		int an = absorbs == null ? 0 : absorbs.Count;
+		List<ShieldRow> rows = new List<ShieldRow>(gn + an);
+		int gi = 0, ai = 0;
+		while (gi < gn || ai < an)
+		{
+			ShieldRow row;
+			row.IdleSeconds = 0.0;
+			if (ai >= an || (gi < gn && grants[gi].T <= absorbs[ai].T))
+			{
+				ShieldGrant g = grants[gi++];
+				row.IsGrant = true;
+				row.T = g.T;
+				row.Life = g.Life;
+				row.Amount = 0;
+				row.Ended = false;
+			}
+			else
+			{
+				ShieldAbsorb a = absorbs[ai++];
+				row.IsGrant = false;
+				row.T = a.T;
+				row.Life = 0;
+				row.Amount = a.Amount;
+				row.Ended = a.Kind == AbsorbKind.Ended;
+			}
+			rows.Add(row);
+		}
+		if (readingsIntact)
+			for (int i = 0; i + 1 < rows.Count; i++)
+			{
+				if (!rows[i].IsGrant) continue;
+				ShieldRow row = rows[i];
+				row.IdleSeconds = rows[i + 1].T - row.T;
+				rows[i] = row;
+			}
+		return rows;
+	}
+
+	/// <summary>R100: one grant row. `idleSeconds` &gt; 0 appends the untouched stretch that follows it, which
+	/// is the reason these rows exist at all -- "授予 19,065" and then "吸收 7,000" 43 s later says the shield
+	/// stood there untouched, where the drop list alone said nothing happened until the shield appeared out of
+	/// nowhere. Callers pass 0 when the battle had a failed reading (see <see cref="ShieldRows"/>).</summary>
+	public static string ShieldGrantLine(int idx, string time, int life, double idleSeconds)
+	{
+		string idle = idleSeconds > 0.0
+			? "   此后 " + idleSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "s 无变化"
+			: "";
+		return idx + ". " + time + "   护盾 授予 " + life.ToString("N0", CultureInfo.InvariantCulture)
+			+ idle + "   (来源不可读)";
+	}
+
 	/// <summary>What 承伤明细 prints when no hit LANDED on the unit. R95: a unit whose shield ate everything
-	/// is not "a unit nothing happened to", so the wording has to say which of the two it is.</summary>
-	public static string NoTakenLine(bool hasAbsorbs, int absorbCount)
+	/// is not "a unit nothing happened to", so the wording has to say which of the two it is. R100: a unit
+	/// whose shield was only ever GRANTED is a third case -- saying "护盾吸收了 0 次" there would be wrong as
+	/// well as useless, so the grant count gets its own sentence.</summary>
+	public static string NoTakenLine(bool hasAbsorbs, int absorbCount, int grantCount)
 	{
 		if (hasAbsorbs)
 			return "(该角色本场没有落地的受击事件;护盾吸收了 " + absorbCount.ToString(CultureInfo.InvariantCulture) + " 次,见下)";
+		if (grantCount > 0)
+			return "(该角色本场没有落地的受击事件;护盾被授予 " + grantCount.ToString(CultureInfo.InvariantCulture) + " 次,一次都没被打到,见下)";
 		return "(该角色本场没有受击事件)";
 	}
 }

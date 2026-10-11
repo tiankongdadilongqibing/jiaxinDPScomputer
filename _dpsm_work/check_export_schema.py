@@ -67,6 +67,13 @@ ROOT_REQUIRED = [
     # stops writing it takes the whole analyse-incoming story with it, so it is REQUIRED from 1.7.29 on --
     # every export written before this round keeps validating (the section is optional when absent).
     ('takenBreakdown', dict, '1.7.29'),
+    # R99 (1.7.50): the sampled バリア (shield) timeline. It publishes NO damage -- but it is the only
+    # durable record of a value that otherwise exists solely in memory, and `RuntimeLog.Init()` deletes the
+    # runtime log at every launch, so without it a "the shield column missed some" report can never be
+    # checked against the battle it is about. REQUIRED from 1.7.50 on; every earlier export stays valid
+    # (optional when absent). The per-unit keys are checked below, because a section whose counters were
+    # renamed would otherwise agree with a sampler that had gone blind.
+    ('shieldTrace', dict, '1.7.50'),
 ]
 
 # 1.7.12: the config block. Version-gated by ROOT_REQUIRED, so every older export stays valid.
@@ -321,6 +328,47 @@ TAKEN_ACTOR_KEYS = [
     ('unknown', (int, float)), ('unknownHits', int),
     ('bySource', list), ('byHitType', list), ('byAttacker', list), ('byEffect', list), ('byStatus', list),
 ]
+
+# ---------------------------------------------------------------------------------------------
+# R99 (1.7.50) shieldTrace: the SAMPLED バリア timeline. Unlike every other section this one is not a
+# re-partition of the events -- a shield that nullifies an attack stops it before the character's damage
+# entry point runs, so the value exists ONLY as a timeline, and the timeline existed only in memory until
+# this section was added (the runtime log is deleted at every launch). It publishes no damage, so the thing
+# worth checking is not a total but the AUDIT: the two counters that make a gap visible, and the identity
+# that ties the unit's absorbed total to the list of drops it is made of. A section whose counters were
+# renamed, or whose `units` array quietly vanished, would agree with a sampler that had gone blind.
+# ---------------------------------------------------------------------------------------------
+SHIELD_REQUIRED = [
+    ('schemaVersion', str), ('method', str), ('activeIntervalMs', int), ('idleIntervalMs', int),
+    ('units', list),
+]
+
+# R99a (section schemaVersion 1.1, plugin 1.7.51): the party size and the units the sampler could NEVER
+# read. Gated on the SECTION's own version, exactly like takenBreakdown's 1.1 -- the 1.7.50 exports are
+# already on disk and must keep validating, and a reader must be able to tell from the file alone which
+# contract it was written under.
+SHIELD_REQUIRED_110 = [('sampledUnits', int), ('blindUnits', list)]
+
+SHIELD_SCHEMAS = ('1.0', '1.1')
+SHIELD_SCHEMA_110 = (1, 1)
+SHIELD_PLUGIN_110 = (1, 7, 51)
+
+# R99a: the allies the sampler could NEVER read. Named rather than counted, because the read goes through
+# `TryCast<Character>` and there is no second route (`BattleObject` has no `Barrier`), so the name is the
+# only thing that lets a reader check the claim against the party list in the same file.
+SHIELD_BLIND_KEYS = [('key', int), ('name', str), ('kind', str)]
+
+SHIELD_UNIT_KEYS = [
+    ('key', int), ('name', str), ('samples', int), ('unreadable', int), ('dropped', int),
+    ('everActive', bool), ('peak', int), ('lastActive', bool), ('lastLife', int),
+    ('absorbed', int), ('absorbs', list),
+]
+
+SHIELD_ABSORB_KEYS = [('t', (int, float)), ('amount', int), ('kind', str), ('gap', (int, float))]
+
+SHIELD_KINDS = ('absorbed', 'ended')
+
+SHIELD_METHOD = 'sampled-barrier/1'
 
 TAKEN_BUCKET_KEYS = [
     ('key', int), ('name', str), ('amount', (int, float)), ('hits', int), ('quality', str),
@@ -816,6 +864,141 @@ def _check_taken(d, problems, cov):
         cov['takenBreakdown.unknownHits'] = sec['unknownHits']
 
 
+def _check_shield(d, problems, cov):
+    """Optional-section validation for the R99 sampled バリア (shield) timeline."""
+    sec = d.get('shieldTrace')
+    if sec is None:
+        cov['shieldTrace'] = 'absent (pre-R99 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('shieldTrace is not an object')
+        return
+    if 'error' in sec:
+        problems.append('shieldTrace reported an internal error (the export itself is intact): %s'
+                        % str(sec.get('error'))[:200])
+    for name, typ in SHIELD_REQUIRED:
+        if name not in sec:
+            problems.append('shieldTrace.%s missing' % name)
+        elif not isinstance(sec[name], typ):
+            problems.append('shieldTrace.%s type=%s want=%s'
+                            % (name, type(sec[name]).__name__, _tname(typ)))
+    if sec.get('method') != SHIELD_METHOD:
+        problems.append('shieldTrace.method=%r (want %s)' % (sec.get('method'), SHIELD_METHOD))
+    cov['shieldTrace.schemaVersion'] = sec.get('schemaVersion')
+    _ssec = sec.get('schemaVersion')
+    if isinstance(_ssec, str) and _ssec not in SHIELD_SCHEMAS:
+        problems.append('shieldTrace.schemaVersion=%r is not one of %s' % (_ssec, list(SHIELD_SCHEMAS)))
+    else:
+        _s110 = (_ver_tuple(_ssec) >= SHIELD_SCHEMA_110) if _ssec else \
+            (_ver_tuple(d.get('version', '0')) >= SHIELD_PLUGIN_110)
+        if _s110:
+            for name, typ in SHIELD_REQUIRED_110:
+                if name not in sec:
+                    problems.append('shieldTrace.%s missing (a %s section must state the party size and '
+                                    'the units it could not read)' % (name, _ssec or 'current'))
+                elif not isinstance(sec[name], typ):
+                    problems.append('shieldTrace.%s type=%s want=%s'
+                                    % (name, type(sec[name]).__name__, _tname(typ)))
+        elif _ver_tuple(d.get('version', '0')) >= SHIELD_PLUGIN_110:
+            problems.append('shieldTrace.schemaVersion=%r but a %s export must declare 1.1: without '
+                            '`sampledUnits`/`blindUnits` a short unit list cannot be told apart from a '
+                            'sampler that could not read part of the party'
+                            % (_ssec, d.get('version')))
+    # The cadence travels with the data: a reader deciding whether two hits COULD have been told apart
+    # needs the interval that produced the file, not the interval the current build happens to use.
+    for k in ('activeIntervalMs', 'idleIntervalMs'):
+        v = sec.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v <= 0:
+            problems.append('shieldTrace.%s=%r must be positive' % (k, v))
+    ai, ii = sec.get('activeIntervalMs'), sec.get('idleIntervalMs')
+    if isinstance(ai, int) and isinstance(ii, int) and ai > ii:
+        problems.append('shieldTrace.activeIntervalMs(%d) > idleIntervalMs(%d): the sampler must run at '
+                        'least as fast while a shield is up as while none is' % (ai, ii))
+
+    units = sec.get('units')
+    if not isinstance(units, list):
+        units = []
+    cov['shieldTrace.units'] = len(units)
+    total_absorbs = 0
+    for i, u in enumerate(units):
+        if not isinstance(u, dict):
+            problems.append('shieldTrace.units[%d] is not an object' % i)
+            continue
+        for k, t in SHIELD_UNIT_KEYS:
+            if k not in u:
+                problems.append('shieldTrace.units[%d] missing %s' % (i, k))
+            elif not _typ_ok(u[k], t):
+                problems.append('shieldTrace.units[%d].%s type=%s want=%s'
+                                % (i, k, type(u[k]).__name__, _tname(t)))
+        for k in ('samples', 'unreadable', 'dropped', 'peak', 'lastLife', 'absorbed'):
+            v = u.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+                problems.append('shieldTrace.units[%d].%s=%d is negative' % (i, k, v))
+        ab = u.get('absorbs')
+        if not isinstance(ab, list):
+            ab = []
+        # The identity: `absorbed` is the running total of exactly these drops, so a truncated list (or a
+        # total rounded somewhere else) surfaces here instead of being believed.
+        s = 0
+        for j, a in enumerate(ab):
+            if not isinstance(a, dict):
+                problems.append('shieldTrace.units[%d].absorbs[%d] is not an object' % (i, j))
+                continue
+            for k, t in SHIELD_ABSORB_KEYS:
+                if k not in a:
+                    problems.append('shieldTrace.units[%d].absorbs[%d] missing %s' % (i, j, k))
+                elif not _typ_ok(a[k], t):
+                    problems.append('shieldTrace.units[%d].absorbs[%d].%s type=%s want=%s'
+                                    % (i, j, k, type(a[k]).__name__, _tname(t)))
+            if a.get('kind') not in SHIELD_KINDS:
+                problems.append('shieldTrace.units[%d].absorbs[%d].kind=%r is not one of %s'
+                                % (i, j, a.get('kind'), list(SHIELD_KINDS)))
+            amt = a.get('amount')
+            if _isnum(amt):
+                if amt <= 0:
+                    problems.append('shieldTrace.units[%d].absorbs[%d].amount=%.0f must be positive '
+                                    '(a rise is a re-grant, never a hit)' % (i, j, amt))
+                s += amt
+        if _isnum(u.get('absorbed')) and s and abs(u['absorbed'] - s) > 0.5:
+            problems.append('shieldTrace.units[%d] identity broken: absorbed(%s) != sum(absorbs.amount)(%s)'
+                            % (i, u['absorbed'], s))
+        if ab and isinstance(u.get('samples'), int) and u['samples'] < 1:
+            problems.append('shieldTrace.units[%d] lists %d absorbs with 0 samples: a drop needs a sample '
+                            'to be seen' % (i, len(ab)))
+        total_absorbs += len(ab)
+    cov['shieldTrace.absorbs'] = total_absorbs
+
+    # R99a: `sampledUnits` is the party the sampler looked at, so it must cover every unit that produced a
+    # reading -- a section whose unit list outgrew its own sampled count was assembled from two sources.
+    su = sec.get('sampledUnits')
+    if isinstance(su, int) and not isinstance(su, bool) and su < len(units):
+        problems.append('shieldTrace.sampledUnits=%d < units(%d): every traced unit was sampled'
+                        % (su, len(units)))
+    blind = sec.get('blindUnits')
+    if not isinstance(blind, list):
+        blind = []
+    cov['shieldTrace.blindUnits'] = len(blind)
+    seen_keys = set()
+    for i, b in enumerate(blind):
+        if not isinstance(b, dict):
+            problems.append('shieldTrace.blindUnits[%d] is not an object' % i)
+            continue
+        for k, t in SHIELD_BLIND_KEYS:
+            if k not in b:
+                problems.append('shieldTrace.blindUnits[%d] missing %s' % (i, k))
+            elif not _typ_ok(b[k], t):
+                problems.append('shieldTrace.blindUnits[%d].%s type=%s want=%s'
+                                % (i, k, type(b[k]).__name__, _tname(t)))
+        # A unit cannot be both traced and blind: a reading is what ends the blindness.
+        if b.get('key') in seen_keys:
+            problems.append('shieldTrace.blindUnits[%d] repeats key %r' % (i, b.get('key')))
+        seen_keys.add(b.get('key'))
+    for i, u in enumerate(units):
+        if isinstance(u, dict) and u.get('key') in seen_keys:
+            problems.append('shieldTrace.units[%d].key=%r is also listed as blind: a unit that produced a '
+                            'reading is not blind' % (i, u.get('key')))
+
+
 def _ver_tuple(v):
     try:
         parts = str(v).split('.')
@@ -830,6 +1013,18 @@ def _tname(t):
     if isinstance(t, tuple):
         return '|'.join(x.__name__ for x in t)
     return t.__name__
+
+
+def _typ_ok(v, t):
+    """isinstance, with the one correction Python forces on a JSON validator: `bool` IS an `int`, so a bare
+    isinstance lets `true` pass as a count and lets a count pass as a flag. A flag is only a flag where a
+    flag is expected. (The R99 shieldTrace checker needs both directions: `samples` must not accept `true`,
+    and `everActive` must not reject `true`.)"""
+    if not isinstance(v, t):
+        return False
+    if isinstance(v, bool):
+        return (t is bool) or (isinstance(t, tuple) and bool in t)
+    return True
 
 
 def _check_keys(where, obj, spec, ver, problems, missing_required):
@@ -1112,6 +1307,9 @@ def check_export(d, name='<mem>'):
 
     # R79: optional incoming-side section (validated whenever present, like contribution)
     _check_taken(d, problems, cov)
+
+    # R99: the sampled shield timeline (validated whenever present)
+    _check_shield(d, problems, cov)
 
 
     return problems, missing, cov

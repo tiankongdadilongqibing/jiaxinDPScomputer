@@ -103,8 +103,33 @@ internal static class Program
 	/// either -- the shield stops the hit before `BattleObject.Damage` runs on the character -- so the R86
 	/// "no hits, not listed" rule would drop exactly the units the shield was protecting, and the 护盾吸收
 	/// block would have nowhere to print. The shield tally now keeps them, and only on 承伤明细).
+	/// R98: 1715 -> 1739 (+24, atkadd/value: every 攻击力 entry of the 增益 text now carries the attack
+	/// power it actually contributed. The fold groups entries by (type,value) ALONE -- it drops the
+	/// reference on purpose -- so one fold row can stand for two entries and the value has to come from the
+	/// ITEM list, identified by its OWN index; attaching by position would put a 攻击力 number on 贯通率.
+	/// The cases pin that index lockstep, the arithmetic against the measured テトラ hit (4117 power,
+	/// 物防162/魔防210/耐久2225, whose entries must sum to P-B), and both refusals -- a hit the model
+	/// declined charges nothing and says 未计入, and an entry whose reference was not resolved prints its
+	/// value WITH the marker that says the value is the declared one).
+	/// R99: 1739 -> 1749 (+10, same ui/shield-trace group: the shield column kept being reported as
+	/// incomplete, and the reason it could never be checked is that the timeline existed only in memory --
+	/// the runtime log is deleted at every launch. Three fixes, three sets of cases: an UNREADABLE reading is
+	/// no longer stored as an observation (it used to become the drop baseline, so the next real drop failed
+	/// the `_prevActive` test and vanished -- 10000 -> read fails -> 7500 booked nothing while 2,500 had
+	/// really been absorbed), the sampler now runs at 50 ms while any ally's shield is up (the measured
+	/// attack cadence is 0.17-0.20 s, the same order as the old 200 ms, so consecutive hits merged and a
+	/// drain-plus-regrant inside one interval netted out as a rise and was lost), and the export carries a
+	/// `shieldTrace` section whose `absorbed` must equal the sum of its drops).
+	/// R100: 1751 -> 1769 (+18, new ui/shield-timeline group: the 护盾 block printed only the DROPS, so a
+	/// shield granted at t=2.9 s and first hit at t=78.6 s read as a shield that had existed for the last
+	/// 21 s -- MEASURED 2026-10-11 (quest 411001, 1.7.51), where メアリー's ten samples are five rises and
+	/// five falls. The rises are kept now (`ShieldTrace.Grants`) and the block prints the merged timeline
+	/// with the untouched stretch after each grant; the idle annotation is suppressed whenever a reading
+	/// failed in the battle, because then "nothing was recorded" no longer proves "the value stood still".
+	/// A grant-only unit also gets a block and a sentence of its own, and a same-instant grant/drop pair
+	/// puts the grant first (the value has to be on the page before the hit that spends it).
 	/// </summary>
-	public const int ExpectedCases = 1715;
+	public const int ExpectedCases = 1769;
 
 	private static int Main(string[] args)
 	{
@@ -222,6 +247,7 @@ internal static class Program
 		Cases.AtkAddDeclareCases(r);
 		Cases.AtkAddProbeCases(r);
 		Cases.AtkAddGrantCases(r);
+		Cases.AtkAddValueCases(r);
 
 		int fail = r.Failed;
 		if (r.Cases != ExpectedCases)

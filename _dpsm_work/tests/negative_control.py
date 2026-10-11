@@ -1267,9 +1267,11 @@ MUTATIONS = [
     # R86: 承伤明细 must list only the units that actually took damage. The page registers every ally
     # actor first and accumulates afterwards, so the defect is exactly "the list is not filtered by the
     # tally" -- making the predicate unconditional puts the zero-record characters back on the page.
+    # R97 widened the same line (a unit whose shield ate everything has no 受击 event either), so the find
+    # is the WIDENED text; the R97 entry below removes only the shield term.
     dict(name="detail-taken-list-keeps-units-with-no-record", file="Ui/DetailPerspective.cs",
-         find="\t\treturn !taken || eventCount > 0;",
-         repl="\t\treturn true;",
+         find='\t\treturn !taken || eventCount > 0 || shieldAbsorbCount > 0;',
+         repl='\t\treturn true;',
          expect="ui/detail-perspective/the-taken-list-drops-units-that-never-took-damage"),
     # R87 (方案A): the self-addend census. Each mutation breaks exactly ONE of the things that cannot be
     # read off the code, and the case it reddens is the one that holds it to the corpus: the talent-type
@@ -1412,12 +1414,12 @@ MUTATIONS = [
     # is not a hit, an UNREADABLE reading must not be booked as the whole shield being eaten, and a drop
     # that turns the shield off cannot be asserted to be an absorption (it may be an expiry).
     dict(name="shield-rise-recorded-as-a-hit", file="Model/ShieldTrace.cs",
-         find='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife > life)',
-         repl='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife != life)',
+         find='\t\tif (_have && _prevActive && _prevLife > life)',
+         repl='\t\tif (_have && _prevActive && _prevLife != life)',
          expect="ui/shield-trace/a-refresh-while-the-shield-is-up-is-not-a-hit"),
     dict(name="shield-unreadable-reading-becomes-an-absorption", file="Model/ShieldTrace.cs",
-         find='\t\tif (_have && _prevReadable && readable && _prevActive && _prevLife > life)',
-         repl='\t\tif (_have && _prevReadable && _prevActive && _prevLife > life)',
+         find='\t\tif (!readable)\n\t\t{\n\t\t\tUnreadable++;\n\t\t\treturn;\n\t\t}\n',
+         repl='',
          expect="ui/shield-trace/an-unreadable-reading-is-never-an-absorption"),
     dict(name="shield-ended-drop-asserted-as-absorbed", file="Model/ShieldTrace.cs",
          find='\t\t\ta.Kind = active ? AbsorbKind.Absorbed : AbsorbKind.Ended;',
@@ -1429,6 +1431,33 @@ MUTATIONS = [
          find='\t\treturn total < AbsorbMaxRows ? total : AbsorbMaxRows;',
          repl='\t\treturn total > 0 ? 1 : 0;',
          expect="ui/shield-trace/every-observed-absorb-is-shown-up-to-the-cap"),
+    # ---- R100: the block is the shield TIMELINE, not only the drops ------------------------------------
+    # The page printed the falls and nothing else, so a shield granted at t=2.9 s and first hit at t=78.6 s
+    # read as a shield that had existed for the last 21 s. Each of these is a way the fix can be wrong while
+    # still looking right: the rises are collected but the rows say "护盾" without saying 授予, the merged
+    # order puts the grant AFTER the hit that spends it, only the FIRST grant is kept, the "nothing changed
+    # for 43 s" annotation is printed even though a failed reading could have hidden a change, and a unit
+    # whose shield was granted but never hit still gets no block at all.
+    dict(name="shield-grant-rows-hidden", file="Ui/DetailPerspective.cs",
+         find='"   护盾 授予 "',
+         repl='"   护盾 "',
+         expect="ui/shield-timeline/a-grant-row-prints-the-value-and-the-stretch-that-follows"),
+    dict(name="shield-timeline-prints-grants-last", file="Ui/DetailPerspective.cs",
+         find='\t\t\tif (ai >= an || (gi < gn && grants[gi].T <= absorbs[ai].T))',
+         repl='\t\t\tif (ai >= an || (gi < gn && grants[gi].T >= absorbs[ai].T))',
+         expect="ui/shield-timeline/the-block-merges-both-lists-in-time-order"),
+    dict(name="shield-grant-not-recorded-on-a-rise", file="Model/ShieldTrace.cs",
+         find='\t\tif (active && (!_have || !_prevActive || life > _prevLife))',
+         repl='\t\tif (active && !_have)',
+         expect="ui/shield-timeline/a-top-up-while-the-shield-is-up-is-a-second-grant"),
+    dict(name="shield-idle-gap-printed-when-readings-failed", file="Ui/DetailPerspective.cs",
+         find='\t\tif (readingsIntact)',
+         repl='\t\tif (true)',
+         expect="ui/shield-timeline/a-failed-reading-anywhere-in-the-battle-suppresses-every-idle-annotation"),
+    dict(name="shield-block-hidden-for-a-grant-only-unit", file="Ui/DetailPerspective.cs",
+         find='\t\treturn grantCount + absorbCount > 0;',
+         repl='\t\treturn absorbCount > 0;',
+         expect="ui/shield-timeline/the-block-is-shown-for-a-shield-that-was-granted-and-never-hit"),
     # ---- R96: the per-page 返回 slots -----------------------------------------------------------------
     # Four pages shared one "where did I come from" field, so opening any of them from the detail page made
     # the detail page's own 返回 target point at itself -- the button ran `View = Detail`, the page it was
@@ -1447,6 +1476,53 @@ MUTATIONS = [
          find='\t\treturn !taken || eventCount > 0 || shieldAbsorbCount > 0;',
          repl='\t\treturn !taken || eventCount > 0;',
          expect="ui/detail-perspective/a-unit-whose-shield-ate-everything-is-still-listed"),
+    # R98: the per-entry VALUE of the 增益 text. Each of these is a way the annotation can be wrong while
+    # still looking right: a number on an entry that has none, a value on the NEIGHBOURING entry, a flat
+    # reading of an unresolved reference presented as a measurement, and 0 standing in for "no value".
+    dict(name="atkadd-value-attached-by-position", file="Policy/AtkAddValuePolicy.cs",
+         find='\t\t\tint idx = (pieceItem != null && i < pieceItem.Count) ? pieceItem[i] : -1;',
+         repl='\t\t\tint idx = i;',
+         expect="atkadd/value/each-piece-takes-its-own-entries-value"),
+    dict(name="atkadd-value-unresolved-reference-printed-as-measured", file="Policy/AtkAddValuePolicy.cs",
+         find='\t\treturn Approx + Signed(delta) + (refUnresolved ? RefUnresolved : "");',
+         repl='\t\treturn Approx + Signed(delta);',
+         expect="atkadd/value/an-unresolved-reference-prints-its-value-with-the-marker"),
+    dict(name="atkadd-value-ellipsis-takes-a-separator", file="Policy/AtkAddValuePolicy.cs",
+         find='\t\t\tif (string.Equals(p, Ellipsis, StringComparison.Ordinal)) { sb.Append(Ellipsis); continue; }',
+         repl='\t\t\tif (string.Equals(p, Ellipsis, StringComparison.Ordinal)) { if (n > 0) sb.Append(Sep); sb.Append(Ellipsis); continue; }',
+         expect="atkadd/value/a-truncated-list-keeps-its-ellipsis-tight-and-unannotated"),
+    dict(name="atkadd-value-refused-hit-reports-zero", file="Model/AtkAddFold.cs",
+         find='\t\t\tif (items != null) for (int i = 0; i < items.Count; i++) itemValues.Add(AtkAddValuePolicy.NoValue);',
+         repl='\t\t\tif (items != null) for (int i = 0; i < items.Count; i++) itemValues.Add(0);',
+         expect="atkadd/value/and-every-entry-is-marked-unvalued-not-zero"),
+    # R99: the shield column. Each of these is a way the timeline can lose a hit while still looking
+    # complete -- a failed read standing in for a reading, a cadence too coarse to tell two hits apart, and
+    # the two counters in the file that a report would be checked against.
+    dict(name="shield-failed-read-stored-as-an-observation", file="Model/ShieldTrace.cs",
+         find='\t\tif (!readable)\n\t\t{\n\t\t\tUnreadable++;\n\t\t\treturn;\n\t\t}',
+         repl='\t\tif (readable && !readable)\n\t\t{\n\t\t\tUnreadable++;\n\t\t\treturn;\n\t\t}',
+         expect="ui/shield-trace/a-failed-read-does-not-swallow-the-next-real-drop"),
+    dict(name="shield-active-cadence-not-faster-than-idle", file="Model/ShieldTrace.cs",
+         find='\tpublic const int ActiveIntervalMs = 50;',
+         repl='\tpublic const int ActiveIntervalMs = 200;',
+         expect="ui/shield-trace/the-sampler-runs-faster-while-a-shield-is-up-than-while-none-is"),
+    dict(name="shield-absorbed-total-not-the-sum-of-the-drops", file="Output/ShieldTraceWriter.cs",
+         find='\t\t  .Append(",\\"absorbed\\":").Append(t.AbsorbedTotal.ToString(CultureInfo.InvariantCulture))',
+         repl='\t\t  .Append(",\\"absorbed\\":").Append((t.AbsorbedTotal + 1).ToString(CultureInfo.InvariantCulture))',
+         expect="ui/shield-trace/one-unit-is-written-with-its-counters-and-its-drops"),
+    dict(name="shield-section-writes-the-wrong-sample-counter", file="Output/ShieldTraceWriter.cs",
+         find='\t\t  .Append(",\\"samples\\":").Append(t.Count.ToString(CultureInfo.InvariantCulture))',
+         repl='\t\t  .Append(",\\"samples\\":").Append(t.Dropped.ToString(CultureInfo.InvariantCulture))',
+         expect="ui/shield-trace/one-unit-is-written-with-its-counters-and-its-drops"),
+    # R99a: the two ways the file can hide a unit the sampler never managed to read.
+    dict(name="shield-blind-units-dropped-from-the-file", file="Output/ShieldTraceWriter.cs",
+         find='\t\t\t\tif (b == null) continue;',
+         repl='\t\t\t\tif (b != null) continue;',
+         expect="ui/shield-trace/a-unit-that-could-not-be-read-is-named-not-omitted"),
+    dict(name="shield-party-size-not-written", file="Output/ShieldTraceWriter.cs",
+         find='\t\t  .Append(",\\"sampledUnits\\":").Append((sampledUnits < 0 ? 0 : sampledUnits).ToString(CultureInfo.InvariantCulture))',
+         repl='\t\t  .Append(",\\"sampledUnits\\":").Append((sampledUnits + 1).ToString(CultureInfo.InvariantCulture))',
+         expect="ui/shield-trace/the-party-size-is-stated-beside-the-unit-list"),
     dict(name="comment-only-control", file="Model/BattleSession.cs",
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",

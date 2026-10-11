@@ -821,6 +821,29 @@ public static class ExportService
 			  .Append(Escape(ex.GetType().Name + ": " + ex.Message))
 			  .Append("\"}");
 		}
+		// R99: the sampled バリア (shield) timeline. R94/R95 deliberately kept the shield out of the file
+		// ("no new section, no published number moves"), and the price turned out to be that the feature
+		// could never be checked after the battle: the remaining value lives only in an in-memory timeline,
+		// and RuntimeLog.Init() DELETES dpsmeter_runtime.log at every launch, so the [BARPROBE] evidence is
+		// gone by the time a report arrives. MEASURED 2026-10-11: the log on disk started at 09:40:34 with
+		// ZERO [BARPROBE] lines while six battles from that morning sat in exports\ with no shield field
+		// anywhere in them. AUDIT ONLY -- it publishes no damage and taken / contribution / takenBreakdown
+		// are untouched; what it adds is the ability to say whether a missing row was the sampler's fault.
+		sb.Append(",\"shieldTrace\":");
+		try
+		{
+			ShieldTraceWriter.AppendJson(sb, ShieldTraceRegistry.Rows(), ShieldTraceRegistry.SampledCount,
+			                             ShieldTraceRegistry.BlindRows());
+		}
+		catch (System.Exception ex)
+		{
+			// Deliberately WITHOUT `units`, like the two sections above: a section that failed must fail the
+			// schema guard loudly rather than look like a battle in which no shield was ever sampled.
+			sb.Append("{\"schemaVersion\":\"").Append(ShieldTraceWriter.SchemaVersion)
+			  .Append("\",\"method\":\"").Append(ShieldTraceWriter.Method)
+			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
+			  .Append("\"}");
+		}
 		sb.Append('}');
 		return sb.ToString();
 	}

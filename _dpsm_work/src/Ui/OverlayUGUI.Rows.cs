@@ -1245,40 +1245,59 @@ public static partial class OverlayUGUI
 			// hit 12 times print "本页 3/共 12 条", while メアリー -- whose 5 absorbs all sit at t=77..94 s --
 			// printed no block at all on the first page. The absorbs are not events of that list and F7 does
 			// not filter them, so they are shown whole (bounded by AbsorbMaxRows, which says so when it bites).
-			if (taken && shield != null && shield.Absorbs.Count > 0)
+			//
+			// R100: the block is the unit's shield TIMELINE, not only its drops. A shield granted at t=2.9 s
+			// and first hit at t=78.6 s used to print a block that began at 78.6 s, which reads as "the shield
+			// only existed for the last 21 s" -- the 授予 rows and the untouched stretch printed after them
+			// are what say otherwise. The row order is the merge of the two sampled lists (grants first on a
+			// tie), and the idle annotation is suppressed when any reading failed in the battle, because then
+			// "nothing was recorded" no longer proves "the value stood still" (ShieldRows holds that rule).
+			if (taken && shield != null
+				&& DetailPerspective.ShieldBlockVisible(shield.Grants.Count, shield.Absorbs.Count))
 			{
-				int absorbTotal = shield.Absorbs.Count;
+				List<DetailPerspective.ShieldRow> timeline =
+					DetailPerspective.ShieldRows(shield.Grants, shield.Absorbs, shield.Unreadable == 0);
 				rows.Add(new RowDef
 				{
-					Text = DetailPerspective.AbsorbBlockTitle(absorbTotal, shield.AbsorbedTotal),
+					Text = DetailPerspective.ShieldBlockTitle(shield.Grants.Count, shield.Absorbs.Count, shield.AbsorbedTotal),
 					Color = HeaderColor, Height = 16f
 				});
-				int absorbShown = 0;
-				int absorbLimit = DetailPerspective.AbsorbRowsToShow(absorbTotal);
-				for (int i = 0; i < absorbTotal; i++)
+				int shieldShown = 0;
+				int shieldLimit = DetailPerspective.AbsorbRowsToShow(timeline.Count);
+				for (int i = 0; i < timeline.Count; i++)
 				{
-					if (absorbShown >= absorbLimit)
+					if (shieldShown >= shieldLimit)
 					{
-						rows.Add(new RowDef { Text = DetailPerspective.AbsorbTailRow(absorbShown, absorbTotal), Color = DimColor, Height = 16f });
+						rows.Add(new RowDef { Text = DetailPerspective.AbsorbTailRow(shieldShown, timeline.Count), Color = DimColor, Height = 16f });
 						break;
 					}
-					ShieldAbsorb ab = shield.Absorbs[i];
-					bool abEnded = ab.Kind == AbsorbKind.Ended;
-					rows.Add(new RowDef
-					{
-						Text = DetailPerspective.AbsorbLine(++absorbShown, BattleTime.Hit(ab.T), ab.Amount, abEnded,
-							abEnded ? (int?)null : shield.LifeAt(ab.T)),
-						Color = DimColor, Height = 16f
-					});
+					DetailPerspective.ShieldRow srow = timeline[i];
+					shieldShown++;
+					if (srow.IsGrant)
+						rows.Add(new RowDef
+						{
+							Text = DetailPerspective.ShieldGrantLine(shieldShown, BattleTime.Hit(srow.T), srow.Life, srow.IdleSeconds),
+							Color = NeutralColor, Height = 16f
+						});
+					else
+						rows.Add(new RowDef
+						{
+							Text = DetailPerspective.AbsorbLine(shieldShown, BattleTime.Hit(srow.T), srow.Amount, srow.Ended,
+								srow.Ended ? (int?)null : shield.LifeAt(srow.T)),
+							Color = DimColor, Height = 16f
+						});
 				}
 			}
 			if (listTotal == 0)
 				rows.Add(new RowDef
 				{
 					// R95: "no hit landed" is not "nothing happened" -- a unit whose shield ate everything
-					// belongs in the second case, and the two must not print the same sentence.
+					// belongs in the second case, and the two must not print the same sentence. R100 adds the
+					// third case: a shield that was granted and never hit.
 					Text = taken
-						? DetailPerspective.NoTakenLine(shield != null && shield.Absorbs.Count > 0, shield != null ? shield.Absorbs.Count : 0)
+						? DetailPerspective.NoTakenLine(shield != null && shield.Absorbs.Count > 0,
+							shield != null ? shield.Absorbs.Count : 0,
+							shield != null ? shield.Grants.Count : 0)
 						: "(该角色本场没有伤害事件)",
 					Color = WarnColor, Height = 16f
 				});

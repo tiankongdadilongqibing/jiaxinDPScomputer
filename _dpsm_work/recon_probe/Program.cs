@@ -580,9 +580,12 @@ public static class Program
 		// producer field was added so a reader can tell the plugin's section from the offline draft.
 		// R61 (1.7.13): it moved again to 1.2 when same-team damage (the enemy 回復反転 channel) left
 		// analyzableDealt and moved into the ledger's selfTeam bucket.
+		// R92 (1.7.42): the method tag moved from log-share/1 to log-share/2 when the addend rows started
+		// carrying the declaration keys in their row key (Contribution.cs). Stale here until R100, simply
+		// because this probe stopped compiling when AtkAddFold.cs grew the self-declared census.
 		CheckBool("section carries its schema identity",
 			json.Contains("\"schemaVersion\":\"1.2\"") && json.Contains("\"producer\":\"plugin\"")
-			&& json.Contains("\"method\":\"log-share/1\"") && json.Contains("\"damageBasis\":\"dealt\""));
+			&& json.Contains("\"method\":\"log-share/2\"") && json.Contains("\"damageBasis\":\"dealt\""));
 	}
 
 	public static int Main(string[] args)

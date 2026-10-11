@@ -60,6 +60,13 @@
          check, and the reading side is the sampler in Runtime/ShieldTraceRegistry.cs. -->
     <Compile Include="$(SrcRoot)\Model\ShieldTrace.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddDeclarePolicy.cs" />
+    <!-- R98: the per-entry VALUE annotation of the 增益 text. Pure, and it has to be: the text is assembled
+         in Composition/CompositionProbe.Chain.cs, which this suite does not compile, so the wording and the
+         two refusals (no value at all; a value whose reference was not resolved) would otherwise be
+         unexecutable. The one index that maps a printed piece to its own addend is an invariant no comment
+         can hold: a value landing on the neighbouring entry is the bug class this extraction exists to
+         prevent. -->
+    <Compile Include="$(SrcRoot)\Policy\AtkAddValuePolicy.cs" />
     <!-- R89 (方案B): the grant matcher. The whole verdict (team scope, unique-or-nothing, and the
          fallback that keeps a mapping error visible as a fallback rather than as a wrong attribution)
          is pure, so the corpus can hold it. -->
@@ -69,6 +76,11 @@
     <Compile Include="$(SrcRoot)\Output\CalcReconcile.cs" />
     <Compile Include="$(SrcRoot)\Output\JsonText.cs" />
     <Compile Include="$(SrcRoot)\Output\JsonCheck.cs" />
+    <!-- R99: the export's `shieldTrace` section. Pure, and it has to be: the section is the ONLY durable
+         record of the sampled バリア timeline (the runtime log is deleted at every launch), so its shape is
+         the thing a future report is checked against. A counter that is written under the wrong name, or an
+         `units` array that silently disappears, would make the file agree with a broken sampler. -->
+    <Compile Include="$(SrcRoot)\Output\ShieldTraceWriter.cs" />
     <Compile Include="$(SrcRoot)\Composition\TieredModifier.cs" />
     <!-- RF3: the pure policy layer. These files must stay game-free, and compiling them here is what
          enforces it: the build fails the moment one of them touches Unity/IL2CPP/Plugin. -->

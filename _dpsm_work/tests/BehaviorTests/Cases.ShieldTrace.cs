@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Text;
 using DpsMeter;
 
 namespace BehaviorTests;
@@ -156,9 +158,15 @@ internal static partial class Cases
 			&& absorbCap.Absorbs.Count == ShieldTrace.MaxSamples - 1);
 
 		// ---- R95: the words ----------------------------------------------------------------------------
+		// R100 reworded the title: the block is the unit's shield TIMELINE (grants + drops), and it says how
+		// many of each -- MEASURED 2026-10-11 (quest 411001, 1.7.51) メアリー's shield stood from t=2.9 s and
+		// was first hit at t=78.6 s, so a header counting only drops implied it had existed for 21 s.
 		r.Str("the-absorb-block-title-names-its-provenance-and-the-total",
-			DetailPerspective.AbsorbBlockTitle(12, 38591),
-			"—— 护盾吸收(采样推得;共 12 条 · 合计 38,591;来源不可读) ——");
+			DetailPerspective.ShieldBlockTitle(5, 5, 32042),
+			"—— 护盾时间线(采样推得;授予 5 次 · 吸收 5 条 · 合计 32,042;来源不可读) ——");
+		r.Str("a-title-counts-the-grants-beside-the-absorbs",
+			DetailPerspective.ShieldBlockTitle(1, 0, 0),
+			"—— 护盾时间线(采样推得;授予 1 次 · 吸收 0 条 · 合计 0;来源不可读) ——");
 		r.Str("a-capped-block-says-it-was-capped",
 			DetailPerspective.AbsorbTailRow(60, 137),
 			"… 仅显示前 60 条,共 137 条");
@@ -179,12 +187,176 @@ internal static partial class Cases
 			DetailPerspective.AbsorbLine(2, "58.9s", 2057, true, null),
 			"2. 58.9s   护盾 -2,057   护盾结束(可能为吸收,也可能为到期)   (来源不可读)");
 		r.Str("a-unit-whose-shield-ate-everything-is-not-a-quiet-unit",
-			DetailPerspective.NoTakenLine(true, 4),
+			DetailPerspective.NoTakenLine(true, 4, 5),
 			"(该角色本场没有落地的受击事件;护盾吸收了 4 次,见下)");
+		// R100's third case: a shield that was granted and never hit. Saying "护盾吸收了 0 次" here would be
+		// wrong as well as useless.
+		r.Str("a-unit-whose-shield-was-only-ever-granted-says-that",
+			DetailPerspective.NoTakenLine(false, 0, 3),
+			"(该角色本场没有落地的受击事件;护盾被授予 3 次,一次都没被打到,见下)");
 		r.Str("a-unit-nothing-touched-keeps-the-old-sentence",
-			DetailPerspective.NoTakenLine(false, 0), "(该角色本场没有受击事件)");
+			DetailPerspective.NoTakenLine(false, 0, 0), "(该角色本场没有受击事件)");
 		r.Str("the-digest-adds-the-absorbed-total-when-there-is-one",
 			DetailPerspective.ShieldSummary(true, 15534, false, 0, 5000),
 			" · 护盾 峰值 15,534 · 末 0 · 吸收 5,000");
+
+		// ---- R99: a failed read is NOT an observation ---------------------------------------------------
+		// Before R99 an unreadable reading was appended as a placeholder (active=false, life=0). That did two
+		// kinds of damage: LifeAt answered "no shield" for that instant and the whole stretch up to the next
+		// active sample, AND the placeholder became the drop baseline, so the NEXT real drop failed the
+		// `_prevActive` test and vanished. The shape below is the loss exactly: 10000 (up) -> read fails ->
+		// 7500 (up) used to book NOTHING, while the shield had really absorbed 2,500.
+		ShieldTrace gap = new ShieldTrace();
+		gap.Add(1.0, 10000, true, true);
+		gap.Add(2.0, 0, false, false);            // the read failed; the 0 is a placeholder, not a reading
+		gap.Add(3.0, 7500, true, true);           // 2,500 really was absorbed in between
+		r.True("a-failed-read-does-not-swallow-the-next-real-drop",
+			gap.Absorbs.Count == 1 && gap.Absorbs[0].Amount == 2500 && gap.AbsorbedTotal == 2500);
+		r.Eq("a-failed-read-is-counted-so-the-gap-is-visible", gap.Unreadable, 1);
+		r.Eq("and-it-is-not-stored-as-a-sample", gap.Count, 2);
+		r.True("and-the-timeline-still-answers-for-the-instant-it-could-not-read",
+			gap.LifeAt(2.5) == 10000 && gap.LifeAt(1.0) == 10000);
+
+		// ---- R99: the cadence contract -----------------------------------------------------------------
+		// Only CHANGES are stored, so the cadence does not change how many samples exist -- it changes how
+		// many hits fit inside one, and the measured attack cadence on a shielded unit (0.17-0.20 s) was the
+		// same order as the old single 200 ms interval.
+		r.True("the-sampler-runs-faster-while-a-shield-is-up-than-while-none-is",
+			ShieldTrace.ActiveIntervalMs > 0 && ShieldTrace.ActiveIntervalMs < ShieldTrace.IdleIntervalMs);
+		r.True("and-the-file-states-the-cadence-that-produced-it",
+			ShieldTraceWriter.ActiveIntervalMs == ShieldTrace.ActiveIntervalMs
+			&& ShieldTraceWriter.IdleIntervalMs == ShieldTrace.IdleIntervalMs
+			&& ShieldTraceWriter.Method == "sampled-barrier/1"
+			&& ShieldTraceWriter.SchemaVersion == "1.1");
+
+		// ---- R99: the export section -------------------------------------------------------------------
+		// This is the ONLY durable record of the timeline (the runtime log is deleted at every launch), so
+		// its shape is what a future "the column missed some" report gets checked against. The identity
+		// `absorbed == sum(absorbs.amount)` is what makes the file worth believing.
+		ShieldTrace exp = new ShieldTrace();
+		exp.Add(1.97, 0, false, true);
+		exp.Add(19.57, 14967, true, true);
+		exp.Add(20.97, 12467, true, true);
+		var rows = new List<ShieldTraceRow>
+		{
+			new ShieldTraceRow { Key = 10, Name = "[闇惑]モネモネ", Trace = exp },
+			null,
+		};
+		// R99a: the party is bigger than the list of units that produced a reading. Naming the ones the
+		// sampler could not read is what keeps "7 rows of a 10-unit party" from reading as "3 units had no
+		// shield" -- MEASURED 2026-10-11 (1.7.50): 紫の幽霊 / 大いなる クトゥルフ / 邪悪なる死のカラス are
+		// not `Character`s and `BattleObject` has no `Barrier`, so no route can read them.
+		var blind = new List<ShieldBlindRow>
+		{
+			new ShieldBlindRow { Key = 11, Name = "紫の幽霊", Kind = "P" },
+		};
+		var sb = new StringBuilder();
+		ShieldTraceWriter.AppendJson(sb, rows, 3, blind);
+		string js = sb.ToString();
+		r.True("the-section-states-its-provenance-and-cadence",
+			js.StartsWith("{\"schemaVersion\":\"1.1\",\"method\":\"sampled-barrier/1\"")
+			&& js.Contains("\"activeIntervalMs\":" + ShieldTrace.ActiveIntervalMs)
+			&& js.Contains("\"idleIntervalMs\":" + ShieldTrace.IdleIntervalMs));
+		r.True("the-party-size-is-stated-beside-the-unit-list",
+			js.Contains("\"sampledUnits\":3"));
+		r.True("one-unit-is-written-with-its-counters-and-its-drops",
+			js.Contains("\"key\":10") && js.Contains("\"name\":\"[闇惑]モネモネ\"")
+			&& js.Contains("\"samples\":3") && js.Contains("\"unreadable\":0") && js.Contains("\"dropped\":0")
+			&& js.Contains("\"everActive\":true") && js.Contains("\"peak\":14967")
+			&& js.Contains("\"lastActive\":true") && js.Contains("\"lastLife\":12467")
+			&& js.Contains("\"absorbed\":2500")
+			&& js.Contains("{\"t\":20.97,\"amount\":2500,\"kind\":\"absorbed\",\"gap\":1.40}"));
+		r.True("a-unit-that-could-not-be-read-is-named-not-omitted",
+			js.Contains("\"blindUnits\":[{\"key\":11,\"name\":\"紫の幽霊\",\"kind\":\"P\"}]"));
+		r.True("a-null-row-is-skipped-rather-than-emitted-as-a-hole",
+			js.IndexOf("null") < 0 && js.EndsWith("]}"));
+		// An empty list is a STATEMENT -- the sampler ran and saw no shield -- not a missing key.
+		var sb2 = new StringBuilder();
+		ShieldTraceWriter.AppendJson(sb2, new List<ShieldTraceRow>(), 0, null);
+		r.Str("an-empty-section-says-so-instead-of-disappearing", sb2.ToString(),
+			"{\"schemaVersion\":\"1.1\",\"method\":\"sampled-barrier/1\",\"activeIntervalMs\":"
+			+ ShieldTrace.ActiveIntervalMs + ",\"idleIntervalMs\":" + ShieldTrace.IdleIntervalMs
+			+ ",\"sampledUnits\":0,\"units\":[],\"blindUnits\":[]}");
+
+		// ---- R100: the block is the TIMELINE, and the rises are half of it -------------------------------
+		// The page printed only the drops, so a shield that was granted at t=2.9 s and first hit at t=78.6 s
+		// read as a shield that had existed for the last 21 s. The rises were always in the samples; they are
+		// now kept (ShieldTrace.Grants) and the block prints the merged order.
+		r.Group("ui/shield-timeline");
+		r.True("a-rise-is-recorded-as-a-grant-beside-the-drops",
+			drain.Grants.Count == 1 && drain.Grants[0].T == 19.57 && drain.Grants[0].Life == 14967
+			&& drain.Grants[0].GapSeconds > 17.5 && drain.Grants[0].GapSeconds < 17.7   // since the 1.97 s off reading
+			&& drain.Absorbs.Count == 2);
+		r.True("an-initial-off-reading-is-not-a-grant",
+			offFirst.Grants.Count == 0 && expired.Grants.Count == 1);
+		r.True("a-top-up-while-the-shield-is-up-is-a-second-grant",
+			refresh.Grants.Count == 2 && refresh.Grants[0].T == 24.43 && refresh.Grants[1].T == 29.27
+			&& refresh.Absorbs.Count == 1);
+		r.True("an-unreadable-reading-is-neither-a-grant-nor-a-drop",
+			unreadable.Grants.Count == 1 && unreadable.Grants[0].Life == 100 && unreadable.Absorbs.Count == 0);
+		r.True("the-grant-list-is-bounded-by-the-same-sample-cap",
+			capped.Grants.Count == ShieldTrace.MaxSamples && capped.Dropped == 3);
+
+		// MEASURED 2026-10-11 (quest 411001, plugin 1.7.51) -- メアリー's barrier exactly as the runtime log's
+		// [BARPROBE] rows read it: five rises and five falls. This is the shape the page got wrong.
+		ShieldTrace mary = new ShieldTrace();
+		mary.Add(2.87, 11985, true, true);
+		mary.Add(19.53, 18975, true, true);
+		mary.Add(29.43, 19065, true, true);
+		mary.Add(72.40, 19455, true, true);
+		mary.Add(78.73, 13955, true, true);
+		mary.Add(82.10, 6955, true, true);
+		mary.Add(82.40, 19542, true, true);
+		mary.Add(88.73, 12542, true, true);
+		mary.Add(92.00, 5542, true, true);
+		mary.Add(99.23, 0, false, true);
+		List<DetailPerspective.ShieldRow> tl = DetailPerspective.ShieldRows(mary.Grants, mary.Absorbs, true);
+		r.True("the-measured-battle-really-is-five-grants-and-five-absorbs",
+			mary.Grants.Count == 5 && mary.Absorbs.Count == 5
+			&& mary.Grants[0].GapSeconds == 0.0);         // her very first sample IS the grant
+		r.True("the-block-merges-both-lists-in-time-order",
+			tl.Count == 10 && tl[0].IsGrant && tl[0].T == 2.87
+			&& tl[3].IsGrant && tl[3].T == 72.40
+			&& !tl[4].IsGrant && tl[4].T == 78.73 && tl[4].Amount == 5500
+			&& tl[6].IsGrant && tl[6].T == 82.40
+			&& !tl[8].IsGrant && tl[8].T == 92.00 && tl[8].Amount == 7000
+			&& !tl[9].IsGrant && tl[9].Ended);
+		r.True("a-grant-row-carries-the-untouched-stretch-that-follows-it",
+			tl[2].IsGrant && tl[2].Life == 19065 && tl[2].IdleSeconds > 42.9 && tl[2].IdleSeconds < 43.0
+			&& tl[0].IdleSeconds > 16.6 && tl[0].IdleSeconds < 16.7
+			&& tl[6].IdleSeconds > 6.3 && tl[6].IdleSeconds < 6.4
+			&& tl[9].IdleSeconds == 0.0);
+		r.True("a-drop-row-never-carries-the-idle-annotation",
+			!tl[4].IsGrant && tl[4].IdleSeconds == 0.0 && !tl[8].IsGrant && tl[8].IdleSeconds == 0.0);
+		List<DetailPerspective.ShieldRow> gated = DetailPerspective.ShieldRows(mary.Grants, mary.Absorbs, false);
+		bool anyIdle = false;
+		for (int i = 0; i < gated.Count; i++) if (gated[i].IdleSeconds != 0.0) anyIdle = true;
+		r.True("a-failed-reading-anywhere-in-the-battle-suppresses-every-idle-annotation",
+			gated.Count == tl.Count && !anyIdle);
+		// A grant and a drop in the SAME sample step: the value has to be on the page before the hit that
+		// spends it, so the merge takes the grant first.
+		ShieldTrace tie = new ShieldTrace();
+		tie.Add(10.0, 5000, true, true);
+		tie.Add(10.0, 3000, true, true);
+		List<DetailPerspective.ShieldRow> tieRows = DetailPerspective.ShieldRows(tie.Grants, tie.Absorbs, true);
+		r.True("a-grant-and-a-drop-at-the-same-instant-put-the-grant-first",
+			tieRows.Count == 2 && tieRows[0].IsGrant && tieRows[0].Life == 5000
+			&& !tieRows[1].IsGrant && tieRows[1].Amount == 2000);
+		r.True("the-block-is-shown-for-a-shield-that-was-granted-and-never-hit",
+			!DetailPerspective.ShieldBlockVisible(0, 0)
+			&& DetailPerspective.ShieldBlockVisible(1, 0)
+			&& DetailPerspective.ShieldBlockVisible(0, 1)
+			&& DetailPerspective.ShieldBlockVisible(3, 2));
+		r.True("an-empty-timeline-is-no-rows-and-no-block",
+			DetailPerspective.ShieldRows(empty.Grants, empty.Absorbs, true).Count == 0
+			&& !DetailPerspective.ShieldBlockVisible(empty.Grants.Count, empty.Absorbs.Count));
+		r.True("the-merged-timeline-is-bounded-by-the-same-cap",
+			DetailPerspective.AbsorbRowsToShow(tl.Count) == 10);
+		r.Str("a-grant-row-prints-the-value-and-the-stretch-that-follows",
+			DetailPerspective.ShieldGrantLine(3, "29.4s", 19065, 43.2),
+			"3. 29.4s   护盾 授予 19,065   此后 43.2s 无变化   (来源不可读)");
+		r.Str("a-grant-row-with-nothing-after-it-prints-no-stretch",
+			DetailPerspective.ShieldGrantLine(1, "2.9s", 11985, 0.0),
+			"1. 2.9s   护盾 授予 11,985   (来源不可读)");
 	}
 }

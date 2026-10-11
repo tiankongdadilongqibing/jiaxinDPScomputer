@@ -45,5 +45,14 @@
     <!-- 1.7.4 (阶段 G): the attack-power attribution formula. Pure by construction, so the factor, the
          collision rule and every refusal guard are EXECUTED here rather than eyeballed. -->
     <Compile Include="..\src\Model\AtkAddFold.cs" />
+    <!-- R98/R99+: AtkAddFold now tracks the self-declared addend census and names AtkAddSelfEntry, which
+         lives in Model/AtkAddCensus.cs. This project compiles the real Model files it executes, so the
+         census type has to come along or the probe stops building (CS0246 at AtkAddFold.cs:136/137/140). -->
+    <Compile Include="..\src\Model\AtkAddCensus.cs" />
+    <!-- Same reason: AtkAddFold resolves the addend rows through these pure policy classes, so they are
+         compiled here instead of referenced (they touch no game assembly). -->
+    <Compile Include="..\src\Policy\AtkAddDeclarePolicy.cs" />
+    <Compile Include="..\src\Policy\AtkAddGrantPolicy.cs" />
+    <Compile Include="..\src\Policy\AtkAddValuePolicy.cs" />
   </ItemGroup>
 </Project>
