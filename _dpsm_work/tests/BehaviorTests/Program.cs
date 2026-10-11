@@ -128,8 +128,15 @@ internal static class Program
 	/// failed in the battle, because then "nothing was recorded" no longer proves "the value stood still".
 	/// A grant-only unit also gets a block and a sentence of its own, and a same-instant grant/drop pair
 	/// puts the grant first (the value has to be on the page before the hit that spends it).
+	/// R101: 1769 -> 1776 (+7, new policy/pair-trust group: `CalcBreakdown.PairTrusted` is what R62's
+	/// record-rejection gate reads, and it only accepted "live-same"/"value" -- so a live-age composition
+	/// that the game's own record corroborates (the AoE case: one calc, one record per target) was reported
+	/// untrusted and could never reject a contradicting figure. Measured 2026-10-11 over the 659-export
+	/// corpus: 15,290 live-age hits, exactly 6 corroborated, and all 6 have record hit type == composition
+	/// hit type (2), so no existing verdict moves; "fifo" stays untrusted because its flag is false by
+	/// construction.
 	/// </summary>
-	public const int ExpectedCases = 1769;
+	public const int ExpectedCases = 1776;
 
 	private static int Main(string[] args)
 	{

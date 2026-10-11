@@ -227,6 +227,26 @@ internal static partial class Cases
 		r.Eq("live-same-kind", (int)AttributionPolicy.LivePairKind(true), (int)PairKind.LiveSame);
 		r.Eq("live-age-kind", (int)AttributionPolicy.LivePairKind(false), (int)PairKind.LiveAge);
 
+		r.Group("policy/pair-trust");
+		// R101: `PairTrusted` is the flag R62's record-rejection gate reads (Aggregator.Stats ->
+		// AttributionPolicy.RecordContradictsComposition), so it must mean what its own doctrine says: the
+		// composition is ABOUT this hit because it is either the live calc for exactly this victim
+		// ("live-same"), corroborated by the damage value ("value"), or a live-age pairing the game's own
+		// record corroborates. Measured 2026-10-11 over the live 659-export corpus: 15,290 hits pair as
+		// live-age and exactly 6 of them are corroborated -- the entire population this widening can touch.
+		r.True("live-same-is-trusted", new CalcBreakdown { Pair = "live-same" }.PairTrusted);
+		r.True("value-is-trusted", new CalcBreakdown { Pair = "value" }.PairTrusted);
+		r.True("a-corroborated-live-age-pairing-is-trusted",
+		       new CalcBreakdown { Pair = "live-age", PairCorroborated = true }.PairTrusted);
+		r.True("an-uncorroborated-live-age-pairing-is-not",
+		       !new CalcBreakdown { Pair = "live-age" }.PairTrusted);
+		r.True("fifo-is-not-trusted-even-with-the-flag-set",
+		       !new CalcBreakdown { Pair = "fifo", PairCorroborated = true }.PairTrusted);
+		r.True("no-pairing-at-all-is-not-trusted", !new CalcBreakdown().PairTrusted);
+		r.True("a-corroborated-live-age-composition-can-now-reject-a-contradicting-record",
+		       AttributionPolicy.RecordContradictsComposition(2, 3, true,
+		           new CalcBreakdown { Pair = "live-age", PairCorroborated = true }.PairTrusted));
+
 		r.Group("policy/record-contradiction");
 		// R62 (A). The measured pair: the consumed figure said 魔法 (2) while the composition that
 		// describes the same hit said 貫通 (3) -- one of the two is about a different hit, and the

@@ -260,11 +260,21 @@ public struct CalcBreakdown
 	public bool PairCorroborated;
 
 	/// <summary>Can the composition be trusted to be ABOUT this hit? "live-same" is the closest thing to an
-	/// exact pairing; "value" is corroborated by the damage value. "live-age" and "fifo" are time-order
-	/// guesses and are reported as NOT trusted rather than silently presented as exact.</summary>
+	/// exact pairing; "value" is corroborated by the damage value. "fifo" is a pure time-order guess and is
+	/// reported as NOT trusted rather than silently presented as exact.
+	///
+	/// R101: a "live-age" composition whose value the game's OWN record corroborates is trusted too. The
+	/// label stays "live-age" because the live calc's blocker currently names another target -- an AoE cast
+	/// leaves one record per target -- but <c>Aggregator.Attribution.CalcValueMatches</c> already found a
+	/// recorded calc-with-THIS-victim event carrying this hit's damage, which is exactly the evidence the
+	/// "value" pairing rests on. Measured over the live 659-export corpus (2026-10-11): 15,290 hits pair as
+	/// live-age, and exactly 6 of them are corroborated, all with record hit type and composition hit type
+	/// both 2 -- so this widens the R62 sentence's trust gate
+	/// (<see cref="AttributionPolicy.RecordContradictsComposition"/>) without flipping a single verdict in
+	/// any existing export. "fifo" stays untrusted: its PairCorroborated is false by construction.</summary>
 	public bool PairTrusted
 	{
-		get { return Pair == "live-same" || Pair == "value"; }
+		get { return Pair == "live-same" || Pair == "value" || (Pair == "live-age" && PairCorroborated); }
 	}
 
 	/// <summary>The game's own figure for this hit (pre-absorption).

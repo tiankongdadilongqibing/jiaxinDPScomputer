@@ -659,6 +659,13 @@ public static class Program
 		Check("absorbed PairTrusted", abs.PairTrusted ? 1 : 0, 1);
 		Check("live-age PairTrusted", s.Events[8].Calc.PairTrusted ? 1 : 0, 0);
 		Check("fifo PairTrusted", s.Events[9].Calc.PairTrusted ? 1 : 0, 0);
+		// R101: the SAME live-age event, now carrying the corroboration the corpus proves is possible (the
+		// game's own record for this calc + this victim holds this hit's damage). The flag flips to trusted,
+		// which switches on the R62 record-rejection gate it feeds. (The gate itself is `internal`
+		// AttributionPolicy, covered by BehaviorTests' policy/pair-trust group, not callable from this probe.)
+		CalcBreakdown corrobLiveAge = s.Events[8].Calc;
+		corrobLiveAge.PairCorroborated = true;
+		Check("corroborated live-age PairTrusted", corrobLiveAge.PairTrusted ? 1 : 0, 1);
 
 		Console.WriteLine("--- [RECON] 自检行 ---");
 		Console.WriteLine("[DpsMeter][RECON] " + CalcReconcile.Summary(st));
