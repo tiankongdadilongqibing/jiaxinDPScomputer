@@ -1,97 +1,61 @@
 ====================================================================================================
-FILE battle_9999_20261031_214106__B-20261031-133149-48BA56C5A3D840CA-006.json   version=1.7.60
+FILE battle_9999_20261101_224508__B-20261101-144508-558806F43F354FC6-001.json   version=1.7.61
   missing required : none
   type problems    : none
   coverage         :
-      calc.absorbed                2
-      calc.applied                 108
-      calc.atkAdd                  100
-      calc.attackPower             108
-      calc.attrMult                108
-      calc.base                    108
-      calc.critDamageRate          108
-      calc.critRate                70
-      calc.dealtMult               108
-      calc.defense                 98
-      calc.defenseKind             98
-      calc.effectId                108
-      calc.effectiveDefense        98
-      calc.fold                    98
-      calc.givenFoldOn             108
-      calc.hitType                 108
-      calc.knownMult               108
-      calc.pair                    108
-      calc.pairCorroborated        108
-      calc.pairTrusted             108
-      calc.penetration             42
-      calc.power                   108
-      calc.ratio                   108
-      calc.residual                108
-      calc.takenMult               108
-      calc.theory                  108
-      calc.valueMatches            108
-      calc.vicBlockCount           108
-      calc.vicBlocking             108
-      calc.vicBuffs                108
-      calc.vicExtra                108
-      calc.vicExtraText            99
-      calc.vicGive                 108
-      calc.vicGiveApplied          9
-      calc.vicGiveText             9
-      calc.vicUnitBlocking         108
-      calc.victimStatuses          71
-      contribution.actors          9
-      contribution.analysisDamageCoverage 0.3294
-      contribution.attributedDamage 576112.8547
-      contribution.creditedShare   0.76887
+      contribution.actors          0
+      contribution.analysisDamageCoverage None
+      contribution.attributedDamage 0.0
+      contribution.creditedShare   0.0
       contribution.damageLedger.gap 0.0
       contribution.ledgerDelta     0.0
       contribution.ledgerVsGameTaken 0.0
-      contribution.links           6
-      contribution.rules           12
+      contribution.links           0
+      contribution.rules           0
       contribution.schemaVersion   1.2
-      contribution.totalDamage     749298.0
-      contribution.unattributedDamage 173185.1453
-      ev.atkKey                    122
-      ev.calc                      108
+      contribution.totalDamage     0.0
+      contribution.unattributedDamage 0.0
+      ev.atkKey                    0
+      ev.calc                      0
       ev.critObserved              0
-      ev.factId                    108
-      ev.hitMatch                  101
-      ev.vicKey                    122
-      events                       122
-      factCoverage.dmg             109
-      factCoverage.withFact        108
-      factCoverage.withLiveState   108
-      facts.classes                87
-      facts.hitsSum                108
-      facts.liveClasses            87
+      ev.factId                    0
+      ev.hitMatch                  0
+      ev.vicKey                    2
+      events                       2
+      factCoverage.dmg             0
+      factCoverage.withFact        0
+      factCoverage.withLiveState   0
+      facts.classes                0
       giveTalentRaw.schemaVersion  1.0
-      giveTalentRaw.shareTimeline  2
-      giveTalentRaw.shares         4
-      giveTalentRaw.units          6
-      hitDetail.matchExact         1
-      hitDetail.matchNone          8
-      hitDetail.matchPair          100
+      giveTalentRaw.shareTimeline  0
+      giveTalentRaw.shares         0
+      giveTalentRaw.units          0
+      hitDetail.matchExact         0
+      hitDetail.matchNone          0
+      hitDetail.matchPair          0
       hitDetail.matchRejected      0
-      hitDetail.produced           133
-      hpTrace.changes              12
+      hitDetail.produced           4
+      hpTrace.changes              0
       hpTrace.schemaVersion        1.0
-      hpTrace.units                11
-      shieldTrace.absorbs          6
-      shieldTrace.blindUnits       3
+      hpTrace.units                0
+      shieldTrace.absorbs          0
+      shieldTrace.blindUnits       0
       shieldTrace.schemaVersion    1.1
-      shieldTrace.units            8
-      skillTimeline                absent (pre-R101 export)
-      takenBreakdown.actors        6
+      shieldTrace.units            0
+      skillTimeline.attemptRows    0
+      skillTimeline.rows           0
+      skillTimeline.schemaVersion  1.0
+      skillTimeline.stamps         0
+      takenBreakdown.actors        0
       takenBreakdown.friendlyHits  0
-      takenBreakdown.hits          109
-      takenBreakdown.nominal       2346647
+      takenBreakdown.hits          0
+      takenBreakdown.nominal       0
       takenBreakdown.schemaVersion 1.1
       takenBreakdown.unknownHits   0
       timeline.resistChanges       0
-      timeline.rowCount            9
-      timeline.statusChanges       9
-      version                      1.7.60
+      timeline.rowCount            0
+      timeline.statusChanges       0
+      version                      1.7.61
   VERDICT          : OK
 ====================================================================================================
 TOTAL PROBLEMS: 0

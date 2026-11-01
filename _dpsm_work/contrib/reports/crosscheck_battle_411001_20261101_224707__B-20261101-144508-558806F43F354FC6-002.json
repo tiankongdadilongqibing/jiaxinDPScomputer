@@ -1,0 +1,222 @@
+{
+ "file": "battle_411001_20261101_224707__B-20261101-144508-558806F43F354FC6-002.json",
+ "pluginVersion": "1.7.61",
+ "quest": 411001,
+ "sectionPresent": true,
+ "mismatches": [
+  {
+   "field": "contribution.method",
+   "offline": "log-share/1",
+   "plugin": "log-share/2"
+  }
+ ],
+ "omissions": [],
+ "validateErrors": [],
+ "atkAddInvariants": [
+  "ATKADD_COUNTER_GT_HITS: atkAdd.emitted=10624 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit",
+  "ATKADD_COUNTER_GT_HITS: atkAdd.selfBecauseRefUnmodelled=4229 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit",
+  "ATKADD_COUNTER_GT_HITS: atkAdd.selfByKey=6355 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit",
+  "ATKADD_COUNTER_GT_HITS: atkAdd.selfValues=6355 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit"
+ ],
+ "checked": {
+  "totals": 4,
+  "actors": 10,
+  "rules": 45,
+  "links": 24
+ },
+ "tolerance": {
+  "rel": 1e-06,
+  "abs": 1.0
+ },
+ "statusCode": 1,
+ "reasons": [
+  {
+   "severity": "warning",
+   "code": "ATKADD_COUNTER_GT_HITS",
+   "message": "atkAdd.emitted=10624 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit"
+  },
+  {
+   "severity": "warning",
+   "code": "ATKADD_COUNTER_GT_HITS",
+   "message": "atkAdd.selfBecauseRefUnmodelled=4229 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit"
+  },
+  {
+   "severity": "warning",
+   "code": "ATKADD_COUNTER_GT_HITS",
+   "message": "atkAdd.selfByKey=6355 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit"
+  },
+  {
+   "severity": "warning",
+   "code": "ATKADD_COUNTER_GT_HITS",
+   "message": "atkAdd.selfValues=6355 exceeds atkAdd.hits=2443: one hit may emit one row per giver or carry several values, so this is legal but means the counter is per-value, not per-hit"
+  },
+  {
+   "severity": "ok",
+   "code": "SECTION_PRESENT",
+   "message": "contribution section present (plugin version 1.7.61)"
+  },
+  {
+   "severity": "error",
+   "code": "MISMATCH",
+   "message": "1 value mismatch(es) between the plugin section and the offline core; first: contribution.method"
+  }
+ ],
+ "notes": [],
+ "modelApplicability": "full",
+ "trainingMode": false,
+ "atkAddCensus": {
+  "nonEmptyHits": 2351,
+  "rows": 10624,
+  "nonEmptyHitsInDomain": 2351,
+  "rowsInDomain": 10624,
+  "analysedTeam": 1,
+  "root": {
+   "hits": 2443,
+   "emitted": 10624,
+   "selfValues": 6355,
+   "skippedGuard": 90,
+   "skippedCollision": 217,
+   "skippedUnowned": 0,
+   "skippedOwnerNull": 0,
+   "skippedNegative": 0,
+   "skippedType": 0,
+   "selfByKey": 6355,
+   "selfByNameFallback": 0,
+   "nameCollision": 0,
+   "ownerUnknown": 2,
+   "grantFellBackToHolder": 1663,
+   "selfBecauseRefUnmodelled": 4229,
+   "selfDeclared": {
+    "entries": 8613,
+    "values": 6355,
+    "dupKeyEntries": 2258,
+    "matched": 6607,
+    "ambiguous": 168,
+    "undeclared": 1838,
+    "noHolder": 0,
+    "givers": [
+     {
+      "key": 5,
+      "name": "[闇惑]モネモネ",
+      "team": 1,
+      "entries": 6529,
+      "items": [
+       "Actual+100(/refCurrentDefense0)",
+       "Actual+100(/refCurrentMagicDefense0)",
+       "Actual+4(/refCurrentLife0)",
+       "Actual+50(/refCurrentMagicDefense0)"
+      ]
+     },
+     {
+      "key": 2,
+      "name": "[眩愛]チェイシィ",
+      "team": 1,
+      "entries": 68,
+      "items": [
+       "Rate+6"
+      ]
+     },
+     {
+      "key": 3,
+      "name": "ルナリス",
+      "team": 1,
+      "entries": 10,
+      "items": [
+       "Actual+150"
+      ]
+     }
+    ],
+    "ambiguousItems": [
+     {
+      "item": "Rate+20",
+      "entries": 90,
+      "candidates": "[眩愛]チェイシィ, [闇惑]モネモネ, ルオシェン"
+     },
+     {
+      "item": "Rate+10",
+      "entries": 68,
+      "candidates": "[眩愛]チェイシィ, [闇惑]モネモネ"
+     },
+     {
+      "item": "Rate+150",
+      "entries": 10,
+      "candidates": "ショゴス, ショゴス"
+     }
+    ],
+    "undeclaredItems": [
+     {
+      "item": "Rate+150",
+      "entries": 1262,
+      "candidates": ""
+     },
+     {
+      "item": "Rate+300",
+      "entries": 331,
+      "candidates": ""
+     },
+     {
+      "item": "Rate+500",
+      "entries": 89,
+      "candidates": ""
+     },
+     {
+      "item": "Actual+200(/refExistenceTime3000)",
+      "entries": 58,
+      "candidates": ""
+     },
+     {
+      "item": "Actual+300(/refExistenceTime3000)",
+      "entries": 58,
+      "candidates": ""
+     },
+     {
+      "item": "Rate+3",
+      "entries": 18,
+      "candidates": ""
+     },
+     {
+      "item": "Rate+400",
+      "entries": 15,
+      "candidates": ""
+     },
+     {
+      "item": "Actual+400",
+      "entries": 7,
+      "candidates": ""
+     }
+    ]
+   }
+  }
+ },
+ "giveCensus": {
+  "givenFoldSteps": 4948,
+  "hitsWithAGivenFold": 2474,
+  "hitsWithANonCancellingGivenProduct": 2474,
+  "hitsWithDroppedFoldSteps": 0,
+  "rosterAudit": {
+   "giveApplied": 4948,
+   "giveFoldHits": 2474,
+   "giveHits": 2477
+  }
+ },
+ "giveInvariants": [],
+ "optionalBlocks": {
+  "totals": false,
+  "unattributed": true,
+  "diagnostics": true
+ },
+ "offline": {
+  "creditedShare": 0.9177081151822294,
+  "unattributedShare": 0.08229188481777243,
+  "foldAccounting": {
+   "total": 28912,
+   "resolved": 24034,
+   "unresolved": 4878,
+   "zero_factor": 0,
+   "noop_factor": 0,
+   "sub_unity": 0,
+   "unknown_reason": 0
+  }
+ },
+ "status": "ERROR"
+}
