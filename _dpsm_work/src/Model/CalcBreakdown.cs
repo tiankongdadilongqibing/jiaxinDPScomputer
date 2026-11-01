@@ -35,8 +35,22 @@ public struct CalcBreakdown
 	/// <summary>计算威力 (the game's own number, fixed when the calc was built).</summary>
 	public int Power;
 
-	/// <summary>Power / AttackPower -- the skill's damage coefficient, as recovered (not read).</summary>
+	/// <summary>Power / AttackPower -- the skill's damage coefficient, as recovered (not read). R108: this is
+	/// now computed from the attack the chain PRINTS, so `AttackPower × Ratio == Power` always holds for the
+	/// exported triple; before R108 it was `Power / rawRead`, which contradicted the printed attack on
+	/// 38.6% of the corpus (18,214 of 47,149 hits).</summary>
 	public double Ratio;
+
+	/// <summary>R108: this hit's 计算威力 is LOCKED -- the same `Power` has been read with more than one
+	/// attack value in this battle, which is what a detached (脱手) damage-over-time skill looks like: the
+	/// game fixes 计算威力 when the skill is CAST and every later tick reuses it, so the live attack read
+	/// drifts while the power stands still. MEASURED 2026-10-18: power 18,960 read with attack 9,480 /
+	/// 4,740 / 3,160 on consecutive one-second ticks (系数 2.00 / 4.00 / 6.00 for ONE skill).</summary>
+	public bool PowLocked;
+
+	/// <summary>R108: how many DISTINCT attack values this hit's `Power` was read with (1 = the ordinary,
+	/// self-consistent case). Exported so the offline side can tell a locked power from a lucky one.</summary>
+	public int PowReads;
 
 	/// <summary>The defence figure actually subtracted. 0 = none applied.</summary>
 	public int DefenseUsed;

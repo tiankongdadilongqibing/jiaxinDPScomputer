@@ -189,6 +189,8 @@ public static partial class OverlayUGUI
 	private static readonly Color WarnColor = new Color(1f, 0.55f, 0.35f, 1f);
 	/// <summary>Row colour for status abnormalities (kept visually distinct from the victim row).</summary>
 	private static readonly Color StatusColor = new Color(0.72f, 0.85f, 1f, 1f);
+	// R103: the merged 承伤明细 timeline paints a heal row green so it reads as a recovery next to the hits.
+	private static readonly Color HealColor = new Color(0.55f, 0.9f, 0.6f, 1f);
 	private static readonly Color DimColor = new Color(0.62f, 0.66f, 0.72f, 1f);
 	/// <summary>R81: one bright colour per 受击来源拆分 sub-table. R80 stopped folding, so a victim with 300
 	/// attackers makes a page hundreds of rows long; the section's label row is the only landmark, so each

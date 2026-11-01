@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
@@ -76,6 +78,7 @@ internal static class Program
 							il = Hex(sha.ComputeHash(bytes)).Substring(0, 16) + ":len=" + bytes.Length;
 					}
 					methods.Add("  METHOD " + mn + " sig=" + Sig(mdef.Signature, md) + " il=" + il);
+					methods.Add("    PARAMS sig=" + Sig(mdef.Signature, md) + " " + MethodSigText(mdef, md));
 				}
 				methods.Sort(StringComparer.Ordinal);
 				outLines.Add("  METHODCOUNT n=" + methods.Count);
@@ -90,5 +93,65 @@ internal static class Program
 	private static string Hash(string s)
 	{
 		using (var sha = SHA256.Create()) return Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(s))).Substring(0, 16);
+	}
+
+	/// <summary>Readable parameter/return types for one method, decoded from its signature blob. The hash in
+	/// `sig=` proves a signature CHANGED; this tells a human WHAT it is, which the hash deliberately cannot.
+	/// Best-effort: any decode failure yields a placeholder rather than losing the method row.</summary>
+	private static string MethodSigText(MethodDefinition mdef, MetadataReader md)
+	{
+		try
+		{
+			MethodSignature<string> sig = mdef.DecodeSignature(new TypeProvider(), null);
+			var sb = new StringBuilder(64);
+			sb.Append(sig.ReturnType).Append(" (");
+			for (int i = 0; i < sig.ParameterTypes.Length; i++)
+			{
+				if (i > 0) sb.Append(", ");
+				sb.Append(sig.ParameterTypes[i]);
+			}
+			sb.Append(')');
+			return sb.ToString();
+		}
+		catch { return "?"; }
+	}
+
+	private sealed class TypeProvider : ISignatureTypeProvider<string, object>
+	{
+		public string GetPrimitiveType(PrimitiveTypeCode typeCode) { return typeCode.ToString(); }
+
+		public string GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
+		{
+			TypeDefinition td = reader.GetTypeDefinition(handle);
+			string ns = reader.GetString(td.Namespace), n = reader.GetString(td.Name);
+			return string.IsNullOrEmpty(ns) ? n : ns + "." + n;
+		}
+
+		public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
+		{
+			TypeReference tr = reader.GetTypeReference(handle);
+			string ns = reader.GetString(tr.Namespace), n = reader.GetString(tr.Name);
+			return string.IsNullOrEmpty(ns) ? n : ns + "." + n;
+		}
+
+		public string GetTypeFromSpecification(MetadataReader reader, object genericContext,
+			TypeSpecificationHandle handle, byte rawTypeKind)
+		{
+			return reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+		}
+
+		public string GetSZArrayType(string elementType) { return elementType + "[]"; }
+		public string GetArrayType(string elementType, ArrayShape shape) { return elementType + "[]"; }
+		public string GetByReferenceType(string elementType) { return "ref " + elementType; }
+		public string GetPointerType(string elementType) { return elementType + "*"; }
+		public string GetGenericInstantiation(string genericType, ImmutableArray<string> typeArguments)
+		{
+			return genericType + "<" + string.Join(",", typeArguments) + ">";
+		}
+		public string GetGenericMethodParameter(object genericContext, int index) { return "!!" + index; }
+		public string GetGenericTypeParameter(object genericContext, int index) { return "!" + index; }
+		public string GetFunctionPointerType(MethodSignature<string> signature) { return "fnptr"; }
+		public string GetModifiedType(string modifier, string unmodifiedType, bool isRequired) { return unmodifiedType; }
+		public string GetPinnedType(string elementType) { return elementType; }
 	}
 }

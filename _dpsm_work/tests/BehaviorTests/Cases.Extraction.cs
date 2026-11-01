@@ -114,6 +114,19 @@ internal static partial class Cases
 		// THE credit must not move: the census is a report, not a decision.
 		r.EqD("the-census-does-not-change-the-unattributed-amount", res.Stats.Unattributed, 100.0);
 		r.EqD("nor-the-credited-amount", res.Stats.Attributed, 1000.0);
+		// R110: the unresolved 100 is credited to NOBODY, but it is still part of what this attacker DEALT.
+		// Without the fourth term the row contradicts itself by exactly the pool -- MEASURED 2026-10-20:
+		// 131 of 647 rows failed `base+self+received == direct`, and the per-file sum of those gaps equalled
+		// the section's unattributedDamage exactly in every file checked.
+		ContributionActorRow atkRow = res.Actors.Find(x => x.Key == 2);
+		r.True("the-attacker-has-a-row", atkRow != null);
+		r.EqD("the-row-records-what-it-dealt", atkRow.Direct, 1100.0);
+		r.EqD("the-row-records-the-unresolved-part", atkRow.Unattributed, 100.0);
+		r.EqD("the-four-terms-close-the-row",
+			atkRow.Base + atkRow.Self + atkRow.Received + atkRow.Unattributed, atkRow.Direct);
+		double rowUnattr = 0.0;
+		for (int ai = 0; ai < res.Actors.Count; ai++) rowUnattr += res.Actors[ai].Unattributed;
+		r.EqD("the-row-unattributed-sums-to-the-section-pool", rowUnattr, res.Stats.Unattributed);
 		r.Str("and-the-exported-reason-is-the-same-code", res.Unattributed[0].Reason, "given_carrier_none");
 
 		// a unique holding actor -> the loadout route is determinate (but still only reported)

@@ -438,6 +438,8 @@ public static partial class CompositionProbe
 		text = null;
 		double mult = 1.0;
 		var sb = new StringBuilder(64);
+		// R102 (步骤 C): the switch lives in the config so a regression can be isolated without a rebuild.
+		GivenConditionOn = Plugin.CfgGivenCondition == null || Plugin.CfgGivenCondition.Value;
 		try
 		{
 			if (GameRef.IsNull(bo)) return 1.0;
@@ -488,6 +490,25 @@ public static partial class CompositionProbe
 					// enemy"; neither is a damage multiplier we can honour, and honouring them silently is
 					// how a model ends up predicting 0 damage. Count them instead of folding them.
 					if (!usable) { if (measure && v != 0) GivenUnusable++; continue; }
+					// R102 (步骤 C): the game folds only the entries whose OWN condition currently holds.
+					// MEASURED 2026-10-13: a 城塞's three 1006 entries (30/60/90) are NOT all satisfied at
+					// once -- gating on the game's own verdict reproduces its subset to the hit. Fail-open:
+					// an unreadable verdict keeps the entry (never invent a skip; see GivenConditionPolicy).
+					if (GivenConditionOn)
+					{
+						bool? holds = null;
+						try
+						{
+							var ic = t.m_triggerCondition;
+							if (ic != null) holds = ic.Check(bo, new Il2CppSystem.Nullable<int>());
+						}
+						catch { if (measure) GivenCondErrors++; }
+						if (!GivenConditionPolicy.Applies(holds))
+						{
+							if (measure) GivenCondSkipped++;
+							continue;
+						}
+					}
 					// 1.3.6/1.3.8: a granted modifier that the composition's own cross-unit rule path is
 					// responsible for must NOT be added again. Measured 2026-10-03 on battle_...132600:
 					// without this, 39.1% of all hits landed on residual 1/1.15^5 and another 24.8% on
@@ -558,6 +579,29 @@ public static partial class CompositionProbe
 				}
 				catch { if (measure) GivenErrors++; }
 			}
+			// R102 (步骤 C): the -30%/-60% tiers are NOT 1006 entries on the victim -- MEASURED they are a
+			// same-team `1060 伤害代偿` substituted by an ally (`T.O.W.E.R.typeR`), selected by that ally's
+			// `IsOverSkillActivated`. Fold the tier the ally currently selects (cached per team; the scan is
+			// a global object find and must not run per hit). Fail-open: tier 0 -> factor 1.0, no change.
+			if (wantType == 1006 && GivenConditionOn)
+			{
+				int tier = GivenShareRegistry.TierFor(bo);
+				double sf = GivenConditionPolicy.SubstitutionFactor(tier);
+				if (sf != 1.0)
+				{
+					if (applyToChain)
+					{
+						mult *= sf;
+						applied++;
+						if (measure) { GivenApplied++; GivenSubFolded++; }
+						if (ctx != null)
+							ctx.Add("vic", "given", "given#sub/1060/" + tier, sf,
+								"伤害代偿-" + tier + "%(赋予)", null);
+					}
+					if (sb.Length > 0) sb.Append('、');
+					sb.Append("伤害代偿-").Append(tier).Append("%(赋予)");
+				}
+			}
 			if (sb.Length > 0) text = sb.ToString();
 		}
 		catch { if (measure) GivenErrors++; }
@@ -611,6 +655,22 @@ public static partial class CompositionProbe
 	/// to reproduce the 1.3.5 behaviour for a measurement.
 	/// </summary>
 	internal static bool GivenCancelsGlobal = true;
+
+	/// <summary>
+	/// R102 (步骤 C): whether a granted 1006 entry must satisfy the GAME'S OWN condition verdict
+	/// (`InvokingCondition.Check(victim, null)`), and whether the same-team `1060 伤害代偿` tier is folded.
+	/// On by default -- the ungated path multiplied ALL THREE of a 城塞's entries (`0.028`) on every hit while
+	/// the game folded only the satisfied subset. Turned off only to reproduce the pre-R102 behaviour for a
+	/// measurement (see `GivenConditionPolicy`).
+	/// </summary>
+	internal static bool GivenConditionOn = true;
+
+	/// <summary>Entries skipped because the game's own verdict said the condition does not hold.</summary>
+	internal static int GivenCondSkipped;
+	/// <summary>Condition verdicts that could not be read (kept the entry -- fail-open).</summary>
+	internal static int GivenCondErrors;
+	/// <summary>Substitution tiers folded (one per hit whose team had an active 1060 carrier).</summary>
+	internal static int GivenSubFolded;
 
 	/// <summary>TalentType/param -> how many granted entries carried it. This is what makes the first
 	/// battle decisive even when nothing is folded: it says WHAT was in the list, not just that it was
@@ -683,6 +743,10 @@ public static partial class CompositionProbe
 		GivenPassive = 0;
 		GivenClauseDeferred = 0;
 		GivenCancelled = 0;
+		GivenCondSkipped = 0;
+		GivenCondErrors = 0;
+		GivenSubFolded = 0;
+		GivenShareRegistry.Reset();
 		GiverResolved = 0;
 		GiverNull = 0;
 		GiverErrors = 0;

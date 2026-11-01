@@ -44,7 +44,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-EXPORTS = os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
+# R111: `--files` carries BARE names (the acceptance batch passes the frozen snapshot's names), so the
+# resolution root must be the corpus those names came from. The live directory was wiped at R106 on the
+# user's request; the frozen snapshot is the project's canonical analysis corpus.
+FROZEN = os.path.join(HERE, "batch_inputs", "rf0")
+EXPORTS = FROZEN if os.path.isdir(FROZEN) else os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
 
 if HERE not in sys.path:
     sys.path.insert(0, HERE)

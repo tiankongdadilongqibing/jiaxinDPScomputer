@@ -1438,9 +1438,13 @@ MUTATIONS = [
     # order puts the grant AFTER the hit that spends it, only the FIRST grant is kept, the "nothing changed
     # for 43 s" annotation is printed even though a failed reading could have hidden a change, and a unit
     # whose shield was granted but never hit still gets no block at all.
+    # R111 repair: R105 moved the TIME to the front of the row, so the old find text ('"   护盾 授予 "')
+    # occurs 0 times and the driver reported it as a failure. The find now follows the row's current shape
+    # (time + "  " + idx + ". 护盾 授予 " + life) and drops the 授予 word itself, which is what the case
+    # pins.
     dict(name="shield-grant-rows-hidden", file="Ui/DetailPerspective.cs",
-         find='"   护盾 授予 "',
-         repl='"   护盾 "',
+         find='". 护盾 授予 "',
+         repl='". 护盾 "',
          expect="ui/shield-timeline/a-grant-row-prints-the-value-and-the-stretch-that-follows"),
     dict(name="shield-timeline-prints-grants-last", file="Ui/DetailPerspective.cs",
          find='\t\t\tif (ai >= an || (gi < gn && grants[gi].T <= absorbs[ai].T))',
@@ -1541,6 +1545,91 @@ MUTATIONS = [
          find="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller).",
          repl="/// <summary>Advance the clock by one frame's REAL seconds (already stall-clamped by the caller) [prose].",
          expect=None),
+    # ---- R102 (步骤 C): the two pure halves of a victim's GRANTED 被伤害 chain ----
+    dict(name="given-cond-applies-drops-null", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn !holds.HasValue || holds.Value;",
+         repl="\t\treturn holds.HasValue && holds.Value;",
+         expect="policy/given-cond-applies/null-verdict-keeps-the-entry (fail-open)"),
+    dict(name="given-sub-tier-picks-smallest", file="Policy/GivenConditionPolicy.cs",
+         find="\t\t\tif (active[i] && ps[i] > best) best = ps[i];",
+         repl="\t\t\tif (active[i] && ps[i] < best) best = ps[i];",
+         expect="policy/given-sub-tier/all-three-active-takes-90"),
+    dict(name="given-sub-factor-flips-sign", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn 1.0 - tier / 100.0;",
+         repl="\t\treturn 1.0 + tier / 100.0;",
+         expect="policy/given-sub-factor/tier-30-is-0.70"),
+    dict(name="given-sub-scope-accepts-every-kind", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn kind == \"C\";",
+         repl="\t\treturn true;",
+         expect="policy/given-sub-scope/player-kind-is-out-of-scope"),
+    # ---- R103: the max-HP trace + the merged 承伤明细 timeline ----
+    dict(name="hp-trace-unchanged-is-recorded", file="Model/HpTrace.cs",
+         find="\t\tif (max == _lastMax) return;",
+         repl="\t\tif (false) return;",
+         expect="policy/hp-trace/an-unchanged-reading-is-not-a-change"),
+    dict(name="maxhp-line-drops-the-plus-sign", file="Ui/DetailPerspective.cs",
+         find="\t\t\t+ \"   (\" + (d >= 0 ? \"+\" : \"\") + d.ToString(\"N0\", CultureInfo.InvariantCulture) + \")\";",
+         repl="\t\t\t+ \"   (\" + d.ToString(\"N0\", CultureInfo.InvariantCulture) + \")\";",
+         expect="ui/detail-timeline/maxhp-line-rise"),
+    # R105: the 护盾时间线 rows must LEAD with the change instant. Reverting to the ordinal-first shape is a
+    # one-token edit that keeps every number intact, so only a dedicated order assertion can catch it.
+    dict(name="shield-row-puts-the-ordinal-first", file="Ui/DetailPerspective.cs",
+         find="\t\treturn time + \"  \" + idx + \". 护盾 授予 \"",
+         repl="\t\treturn idx + \". \" + time + \"   护盾 授予 \"",
+         expect="ui/shield-timeline/the-change-time-leads-the-row"),
+    # R107: the published reconciliationGap must NOT subtract the same-team bucket -- `totals.dealt` is the
+    # game's own sum over actors and a 回復反転 hit has no attacker, so the game books it in `totals.taken`
+    # only. Putting it back is a one-token edit that leaves every other number intact.
+    dict(name="ledger-gap-subtracts-self-team", file="Output/Contribution.cs",
+         find="\t\t\treturn TotalsDealt - (Analyzable + OutsideTeamDamage);",
+         repl="\t\t\treturn TotalsDealt - (Analyzable + OutsideTeamDamage + SelfTeamDamage);",
+         expect="export/contribution-ledger/self-team-damage-alone-creates-no-gap"),
+    # R108: the exported ratio must pair with the attack the chain PRINTS. Returning the raw
+    # `power / liveAttack` (what the code did before) is the 38.6%-of-corpus inconsistency.
+    dict(name="calc-ratio-keeps-the-raw-read", file="Policy/CalcRatePolicy.cs",
+         find="\t\treturn (double)power / shownAttack;",
+         repl="\t\treturn fallback;",
+         expect="export/calc-rate/the-ratio-pairs-with-the-attack-we-print"),
+    # R108: the detached signature needs TWO distinct reads. Accepting one makes every ordinary hit
+    # "locked", which would pin the basis of self-consistent hits to a single reading.
+    dict(name="pow-locked-on-one-read", file="Policy/CalcRatePolicy.cs",
+         find="\t\treturn distinctAttackReads >= 2;",
+         repl="\t\treturn distinctAttackReads >= 1;",
+         expect="export/calc-rate/one-read-is-not-locked"),
+    # R110: the actor row must carry the unattributed part of what it dealt. Dropping the accumulation
+    # leaves `direct` larger than base+self+received by exactly the pool -- the 131/647 defect.
+    dict(name="actor-row-drops-the-unattributed-part", file="Output/Contribution.cs",
+         find="\t\t\t\t\tac.Unattributed += share;",
+         repl="\t\t\t\t\tac.Unattributed += 0.0;",
+         expect="extract/census/the-row-records-the-unresolved-part"),
+    # ---- R101 (1.7.61): the export's `skillTimeline` section ----
+    # The stamps already existed; what is new is that they reach a FILE. These mutations are about the file
+    # staying evidence: the fold tally must survive, the description must be escaped, the counters must be
+    # clamped, an attempt-only row must keep its tally, and the fold itself must not be skipped.
+    dict(name="skilltimeline-writer-drops-the-fold-tally", file="Output/SkillTimelineWriter.cs",
+         find="\t\tsb.Append(\"],\\\"merged\\\":\").Append(g.Merged.ToString(CultureInfo.InvariantCulture))",
+         repl="\t\tsb.Append(\"],\\\"merged\\\":\").Append(0.ToString(CultureInfo.InvariantCulture))",
+         expect="policy/skill-timeline-export/the-row-carries-the-fold-tally-and-the-raw-count"),
+    dict(name="skilltimeline-writer-emits-a-raw-line-break", file="Output/SkillTimelineWriter.cs",
+         find="\t\tsb.Append(\"],\\\"desc\\\":\\\"\").Append(JsonText.Str(g.Desc)).Append(\"\\\"}\");",
+         repl="\t\tsb.Append(\"],\\\"desc\\\":\\\"\").Append(g.Desc).Append(\"\\\"}\");",
+         expect="policy/skill-timeline-export/a-line-break-inside-a-description-is-escaped-not-emitted-raw"),
+    dict(name="skilltimeline-writer-keeps-a-negative-counter", file="Output/SkillTimelineWriter.cs",
+         find="\t\t  .Append(\"\\\",\\\"cmd\\\":\").Append(Math.Max(0, cmd).ToString(CultureInfo.InvariantCulture))",
+         repl="\t\t  .Append(\"\\\",\\\"cmd\\\":\").Append(cmd.ToString(CultureInfo.InvariantCulture))",
+         expect="policy/skill-timeline-export/negative-counters-are-clamped-to-zero"),
+    dict(name="skilltimeline-attempt-row-loses-its-tally", file="Policy/SkillTimelinePolicy.cs",
+         find="\t\t\tg.Attempts += a.Count;",
+         repl="\t\t\tg.Attempts += 0;",
+         expect="policy/skill-timeline-export/an-attempt-only-row-has-no-stamp-but-keeps-its-tally"),
+    dict(name="skilltimeline-fold-skips-the-cooldown-test", file="Policy/SkillTimelinePolicy.cs",
+         find="\t\t\tif (n > 0 && (e.Active - g.Stamps[n - 1]) < g.StampFold[n - 1])",
+         repl="\t\t\tif (false)",
+         expect="policy/skill-timeline-export/the-fold-is-counted-and-not-hidden"),
+    dict(name="skilltimeline-description-is-never-filled-in-later", file="Policy/SkillTimelinePolicy.cs",
+         find="\t\t\tif (string.IsNullOrEmpty(g.Desc) && !string.IsNullOrEmpty(e.Desc)) g.Desc = e.Desc;",
+         repl="\t\t\tif (false) g.Desc = e.Desc;",
+         expect="policy/skill-timeline-export/a-later-reading-fills-a-description-the-first-call-could-not-give"),
 ]
 
 def build_and_run(srcroot):

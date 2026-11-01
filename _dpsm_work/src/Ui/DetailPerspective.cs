@@ -196,13 +196,17 @@ internal static class DetailPerspective
 	}
 
 	/// <summary>One absorbed hit. `remaining` is the shield's value AFTER the drop (null when the drop also
-	/// turned the shield off, where the value means nothing).</summary>
+	/// turned the shield off, where the value means nothing).
+	///
+	/// R105: the TIME leads the row. The block is a timeline, so the change instant is the column a reader
+	/// scans; putting it before the ordinal makes every row start with the same shape ("t=…") instead of
+	/// starting with a varying-width "1. "/"10. " that pushed the times out of line.</summary>
 	public static string AbsorbLine(int idx, string time, int amount, bool ended, int? remaining)
 	{
 		string tail = ended
 			? "   护盾结束(可能为吸收,也可能为到期)"
 			: (remaining.HasValue ? "   余 " + remaining.Value.ToString("N0", CultureInfo.InvariantCulture) : "");
-		return idx + ". " + time + "   护盾 -" + amount.ToString("N0", CultureInfo.InvariantCulture)
+		return time + "  " + idx + ". 护盾 -" + amount.ToString("N0", CultureInfo.InvariantCulture)
 			+ tail + "   (来源不可读)";
 	}
 
@@ -284,13 +288,16 @@ internal static class DetailPerspective
 	/// <summary>R100: one grant row. `idleSeconds` &gt; 0 appends the untouched stretch that follows it, which
 	/// is the reason these rows exist at all -- "授予 19,065" and then "吸收 7,000" 43 s later says the shield
 	/// stood there untouched, where the drop list alone said nothing happened until the shield appeared out of
-	/// nowhere. Callers pass 0 when the battle had a failed reading (see <see cref="ShieldRows"/>).</summary>
+	/// nowhere. Callers pass 0 when the battle had a failed reading (see <see cref="ShieldRows"/>).
+	///
+	/// R105: the TIME leads the row, for the same reason as <see cref="AbsorbLine"/> -- grants and drops share
+	/// one block, so their left edges have to line up or the merged timeline stops being scannable.</summary>
 	public static string ShieldGrantLine(int idx, string time, int life, double idleSeconds)
 	{
 		string idle = idleSeconds > 0.0
 			? "   此后 " + idleSeconds.ToString("0.#", CultureInfo.InvariantCulture) + "s 无变化"
 			: "";
-		return idx + ". " + time + "   护盾 授予 " + life.ToString("N0", CultureInfo.InvariantCulture)
+		return time + "  " + idx + ". 护盾 授予 " + life.ToString("N0", CultureInfo.InvariantCulture)
 			+ idle + "   (来源不可读)";
 	}
 
@@ -305,5 +312,54 @@ internal static class DetailPerspective
 		if (grantCount > 0)
 			return "(该角色本场没有落地的受击事件;护盾被授予 " + grantCount.ToString(CultureInfo.InvariantCulture) + " 次,一次都没被打到,见下)";
 		return "(该角色本场没有受击事件)";
+	}
+
+	// ---- R103: the merged 承伤明细 timeline (受击 + 回复 + 上限变化) ------------------------------------
+	// 承伤明细 used to list only the DAMAGE the unit took. The user asked to see the two other things that
+	// happen to a character in the same window -- the heals it RECEIVED and the changes of its max HP (耐久)
+	// -- so the per-hit list becomes a merged timeline. The decisions that have a right answer live here
+	// (pure), because `Ui/OverlayUGUI.Rows.cs` cannot be compiled into the behaviour suite.
+
+	/// <summary>What kind of record a timeline row is. The ORDER of the values IS the tie-break used when a
+	/// hit, a heal and a max-HP change share a battle second: the hit first, then the restoration, then the
+	/// state change -- so the row order is a stated decision rather than whatever the collection happened to
+	/// produce.</summary>
+	public enum TimelineKind
+	{
+		Dmg = 0,
+		Heal = 1,
+		MaxHp = 2,
+	}
+
+	/// <summary>R103: only 承伤明细 merges in heals and max-HP changes. 输出明细 answers the mirror question
+	/// about DAMAGE dealt, and neither a heal received nor a max change is part of it.</summary>
+	public static bool TimelineShowsExtras(bool taken) { return taken; }
+
+	/// <summary>R103: one timeline row for a HEAL the unit received. `source` is the healer's display name
+	/// (empty / "?" prints the same 未知来源 bucket a damage row uses); `self` marks a self-heal.</summary>
+	public static string HealLine(int idx, string time, string source, long amount, bool self)
+	{
+		string src = (string.IsNullOrEmpty(source) || source == "?") ? UnknownSource : source;
+		return idx + ". " + time + " ← " + src + "   回复 +" + amount.ToString("N0", CultureInfo.InvariantCulture)
+			+ (self ? "   [自身]" : "");
+	}
+
+	/// <summary>R103: one timeline row for a MAX-HP change. The delta is SIGNED -- a max-HP DECREASE (a buff
+	/// falling off) is a real change and must not be printed as a rise.</summary>
+	public static string MaxHpLine(int idx, string time, int oldMax, int newMax)
+	{
+		int d = newMax - oldMax;
+		return idx + ". " + time + "   上限 " + oldMax.ToString("N0", CultureInfo.InvariantCulture)
+			+ " → " + newMax.ToString("N0", CultureInfo.InvariantCulture)
+			+ "   (" + (d >= 0 ? "+" : "") + d.ToString("N0", CultureInfo.InvariantCulture) + ")";
+	}
+
+	/// <summary>R103: the heading above the merged timeline. 承伤明细 names all three record kinds it merges;
+	/// 输出明细 keeps the plain 伤害 wording (it does not merge anything).</summary>
+	public static string TimelineHeader(bool taken)
+	{
+		string tail = "(每页 20 秒;←/→ 翻页,滚轮/PgUp·PgDn 滚动)——";
+		return taken ? ("—— 逐条承伤 / 回复 / 上限变化" + tail)
+		             : ("—— 逐条" + AmountWord(taken) + tail);
 	}
 }

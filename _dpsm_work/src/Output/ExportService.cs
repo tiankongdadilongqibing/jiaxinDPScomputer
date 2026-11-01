@@ -205,6 +205,10 @@ public static class ExportService
 			string givline = "[DpsMeter][GIVAPP] " + GiveApplierProbe.Summary();
 			Plugin.LogSource.LogInfo(givline);
 			RuntimeLog.Write(givline);
+			// R102: the raw granted-talent dump states what it read, next to the fold it shadows.
+			string rawline = "[DpsMeter][GIVRAW] " + GiveTalentRawProbe.Summary();
+			Plugin.LogSource.LogInfo(rawline);
+			RuntimeLog.Write(rawline);
 			// 1.5.0 (B1): the fact store, with its MEASURED coverage -- "every hit has facts" has to be a
 			// number in the log, not a claim in a comment.
 			int cf, cl, cd;
@@ -544,6 +548,9 @@ public static class ExportService
 		StatusApplierProbe.AppendJson(sb);
 		// 1.5.5 (贡献归因 A): give applications + the target->giver map counters.
 		GiveApplierProbe.AppendJson(sb);
+		// R102 diagnostic: the raw granted-talent entries (the 城塞 -60% investigation). Always written as a
+		// complete object, so "ran and saw nothing" and "did not run" never look alike.
+		GiveTalentRawProbe.AppendJson(sb);
 		// 1.5.0 (B1): the deduplicated fact table every hit points into, plus its measured coverage.
 		FactStore.AppendJson(sb);
 		int covFact, covLive, covDmg;
@@ -841,6 +848,45 @@ public static class ExportService
 			// schema guard loudly rather than look like a battle in which no shield was ever sampled.
 			sb.Append("{\"schemaVersion\":\"").Append(ShieldTraceWriter.SchemaVersion)
 			  .Append("\",\"method\":\"").Append(ShieldTraceWriter.Method)
+			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
+			  .Append("\"}");
+		}
+		// R103: the sampled max-HP (耐久) timeline. Same reason as shieldTrace above: the game emits no event
+		// when a 耐久 buff lands (e.g. モネモネ's +40%/+80%), so the change lives only in an in-memory
+		// timeline and RuntimeLog.Init() deletes the log at every launch. AUDIT ONLY -- it publishes no
+		// damage and moves no published number; it exists so "why did this HP% jump" is checkable offline.
+		sb.Append(",\"hpTrace\":");
+		try
+		{
+			HpTraceWriter.AppendJson(sb, HpTraceRegistry.Rows(), HpTraceRegistry.UnitCount);
+		}
+		catch (System.Exception ex)
+		{
+			sb.Append("{\"schemaVersion\":\"").Append(HpTraceWriter.SchemaVersion)
+			  .Append("\",\"method\":\"").Append(HpTraceWriter.Method)
+			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
+			  .Append("\"}");
+		}
+		// R101: the 技能时间表 page as data. The activation stamps lived only in an in-memory list and in the
+		// human-readable `[SKILLTL]` text, and RuntimeLog.Init() deletes that log at every launch -- MEASURED
+		// 2026-11-01 on quest 401002: a 2,462-hit export with `atkAddProbe`, `hpTrace`, `shieldTrace` and not
+		// one row saying WHEN a skill fired, so a timing question about a finished battle could only be
+		// answered by reverse-engineering the attack-power ladder out of `hitValue`. AUDIT ONLY -- it
+		// publishes no damage and moves no published number.
+		sb.Append(",\"skillTimeline\":");
+		try
+		{
+			SkillTimelineWriter.AppendJson(sb, SkillTimelineProbe.Groups(), SkillTimelineProbe.AttemptSnapshot(),
+				SkillTimelineProbe.CommandEvents, SkillTimelineProbe.SkillCmdEvents, SkillTimelineProbe.AttemptEvents,
+				SkillTimelineProbe.ForeignTotal, SkillTimelineProbe.DroppedEvents,
+				SkillTimelineProbe.DroppedAttemptRows, SkillTimelineProbe.ClockOriginShift());
+		}
+		catch (System.Exception ex)
+		{
+			// Deliberately WITHOUT `rows`/`attemptRows`, like the sections above: a section that failed must
+			// fail the schema guard loudly rather than look like a battle in which nothing was ever cast.
+			sb.Append("{\"schemaVersion\":\"").Append(SkillTimelineWriter.SchemaVersion)
+			  .Append("\",\"method\":\"").Append(SkillTimelineWriter.Method)
 			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
 			  .Append("\"}");
 		}

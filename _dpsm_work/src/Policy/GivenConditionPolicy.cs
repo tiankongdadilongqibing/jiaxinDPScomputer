@@ -1,0 +1,66 @@
+using System.Collections.Generic;
+
+namespace DpsMeter;
+
+/// <summary>R102 (步骤 C): the two halves of a victim's GRANTED 被伤害 chain, as PURE decisions so they can be
+/// pinned by the behaviour suite (the caller, `CompositionProbe.GivenTalentDamage`, is not in the suite).
+///
+/// MEASURED 2026-10-13 (`battle_9999_20261013_221818` / `233230`): a 城塞 carries three granted `1006 被伤害-`
+/// entries (30/60/90) whose conditions are NOT all satisfied at once, and the game folds only the satisfied
+/// subset -- the tool multiplied all three (`0.028`) on every hit. The measured rule is
+///
+///     生效集 = {1006 条目 : Check(victim) == true} ∪ {同队 1060 伤害代偿的 active 档}
+///
+/// (1) `InvokingCondition.Check(victim, null)` is the GAME'S OWN verdict for a 1006 entry's condition; gating
+/// on it reproduces the 90%/60% tiers to the hit (the `{90}->{60}` switch tracks the applied set
+/// `{30,90}->{30,60}`). (2) The 30%/60% tiers are NOT 1006 at all -- they are a `1060 伤害代偿` substituted by
+/// a same-team ally (`T.O.W.E.R.typeR`), selected by that ally's `IsOverSkillActivated`.
+///
+/// FAIL-OPEN, both halves: an UNREADABLE verdict (the call threw) must KEEP the entry / add NO tier. Dropping
+/// damage the model cannot prove the game dropped is the same "never invent a skip" rule the granted-talent
+/// path already follows for unusable values (`GivenUnusable`).</summary>
+internal static class GivenConditionPolicy
+{
+	/// <summary>Whether a granted 1006 entry should fold, given the game's verdict for its condition.
+	/// `holds` is null when the verdict could not be read -> keep the entry (fail-open).</summary>
+	public static bool Applies(bool? holds)
+	{
+		return !holds.HasValue || holds.Value;
+	}
+
+	/// <summary>The active `1060 伤害代偿` tier among a same-team carrier's entries: the LARGEST `p` whose
+	/// condition currently holds, or 0 when none does. Taking the largest (rather than a sum) matches the
+	/// game's pick-one-tier shape; `ps` and `active` are parallel and must be the same length.</summary>
+	public static int SubstitutionTier(IReadOnlyList<int> ps, IReadOnlyList<bool> active)
+	{
+		if (ps == null || active == null) return 0;
+		int n = ps.Count < active.Count ? ps.Count : active.Count;
+		int best = 0;
+		for (int i = 0; i < n; i++)
+			if (active[i] && ps[i] > best) best = ps[i];
+		return best;
+	}
+
+	/// <summary>The damage multiplier of a substitution tier: `1 - tier/100`, and exactly 1.0 for tier 0
+	/// (no substitution) so "no carrier" and "a 0% carrier" can never be confused. Tiers outside 1..100 are
+	/// refused (a 0 or negative `p` is not a multiplier we can honour).</summary>
+	public static double SubstitutionFactor(int tier)
+	{
+		if (tier <= 0 || tier >= 100) return 1.0;
+		return 1.0 - tier / 100.0;
+	}
+
+	/// <summary>Whether the granted `1060 伤害代偿` applies to a victim of this KIND at all.
+	///
+	/// MEASURED 2026-10-14 over 6 quest-9999 battles (`battle_9999_20261014_224517`..`225341`): the tower
+	/// `T.O.W.E.R.typeR` substitutes the damage of the CITADEL only. Splitting the hits by the victim's
+	/// `CharacterInfo.KindLabel`: the citadel (`"C"`) fits WITH the fold **168/340** vs 33/340 without,
+	/// while every player unit (`"P"`) fits **971/1803 WITHOUT** the fold vs 2/1803 with it -- i.e. applying
+	/// the 1060 to a `"P"` unit is a systematic over-reduction (the bug the user caught on 2026-10-14).
+	/// So the fold is confined to `"C"`; anything else (an unreadable kind included) gets NO substitution,
+	/// which is the same fail-open direction as `SubstitutionFactor(0)`: never invent a reduction.</summary>
+	public static bool SubstitutionAppliesTo(string kind)
+	{
+		return kind == "C";
+	}
+}

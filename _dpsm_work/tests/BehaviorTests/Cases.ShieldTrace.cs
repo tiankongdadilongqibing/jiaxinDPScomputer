@@ -182,10 +182,10 @@ internal static partial class Cases
 			&& DetailPerspective.AbsorbRowsToShow(137) == DetailPerspective.AbsorbMaxRows);
 		r.Str("an-absorbed-hit-prints-its-amount-and-what-is-left",
 			DetailPerspective.AbsorbLine(1, "20.9s", 2500, false, 12467),
-			"1. 20.9s   护盾 -2,500   余 12,467   (来源不可读)");
+			"20.9s  1. 护盾 -2,500   余 12,467   (来源不可读)");
 		r.Str("a-drop-that-ended-the-shield-says-it-is-ambiguous",
 			DetailPerspective.AbsorbLine(2, "58.9s", 2057, true, null),
-			"2. 58.9s   护盾 -2,057   护盾结束(可能为吸收,也可能为到期)   (来源不可读)");
+			"58.9s  2. 护盾 -2,057   护盾结束(可能为吸收,也可能为到期)   (来源不可读)");
 		r.Str("a-unit-whose-shield-ate-everything-is-not-a-quiet-unit",
 			DetailPerspective.NoTakenLine(true, 4, 5),
 			"(该角色本场没有落地的受击事件;护盾吸收了 4 次,见下)");
@@ -354,9 +354,18 @@ internal static partial class Cases
 			DetailPerspective.AbsorbRowsToShow(tl.Count) == 10);
 		r.Str("a-grant-row-prints-the-value-and-the-stretch-that-follows",
 			DetailPerspective.ShieldGrantLine(3, "29.4s", 19065, 43.2),
-			"3. 29.4s   护盾 授予 19,065   此后 43.2s 无变化   (来源不可读)");
+			"29.4s  3. 护盾 授予 19,065   此后 43.2s 无变化   (来源不可读)");
 		r.Str("a-grant-row-with-nothing-after-it-prints-no-stretch",
 			DetailPerspective.ShieldGrantLine(1, "2.9s", 11985, 0.0),
-			"1. 2.9s   护盾 授予 11,985   (来源不可读)");
+			"2.9s  1. 护盾 授予 11,985   (来源不可读)");
+		// R105: the change INSTANT leads every row. Grants and drops share one block, so a reader scans the
+		// left edge for "when"; an ordinal first ("1. "/"10. ") pushed the times out of line by a character
+		// width. Pinned separately from the full strings above so a reorder is a named failure, not a diff.
+		string gRow = DetailPerspective.ShieldGrantLine(10, "2.9s", 11985, 0.0);
+		string aRow = DetailPerspective.AbsorbLine(10, "20.9s", 2500, false, 12467);
+		r.True("the-change-time-leads-the-row",
+			gRow.StartsWith("2.9s") && aRow.StartsWith("20.9s")
+			&& gRow.IndexOf("2.9s") < gRow.IndexOf("10.")
+			&& aRow.IndexOf("20.9s") < aRow.IndexOf("10."));
 	}
 }

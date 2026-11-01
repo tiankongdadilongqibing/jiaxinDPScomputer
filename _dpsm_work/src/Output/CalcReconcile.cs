@@ -367,6 +367,11 @@ internal static class CalcReconcile
 		if (b.Penetration != 0) sb.Append(",\"penetration\":").Append(b.Penetration);
 		if (b.EffectiveDefense != 0) sb.Append(",\"effectiveDefense\":").Append(b.EffectiveDefense);
 		if (b.MinRule) sb.Append(",\"minRule\":true");
+		// R108: the detached (脱手) signature. `powLocked` says the SAME 计算威力 was read with more than one
+		// attack value -- i.e. the power was built at cast time and reused, so the coefficient is pinned to
+		// the first reading instead of drifting with the live attack. Omitted in the ordinary case.
+		if (b.PowLocked) sb.Append(",\"powLocked\":true");
+		if (b.PowReads > 1) sb.Append(",\"powReads\":").Append(b.PowReads);
 		if (b.Absorbed != 0) sb.Append(",\"absorbed\":").Append(b.Absorbed);
 		if (b.CritRate != 0) sb.Append(",\"critRate\":").Append(b.CritRate);
 		if (b.CritDamageRate != 0) sb.Append(",\"critDamageRate\":").Append(b.CritDamageRate);

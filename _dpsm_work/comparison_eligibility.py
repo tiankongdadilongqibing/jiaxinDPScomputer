@@ -28,7 +28,10 @@ import argparse, glob, hashlib, io, json, os, re, shutil, subprocess, sys, tempf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DEF_EXPORTS = os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
+# R111: the selftests name 2026-10-04 exports; the live directory was wiped at R106 (user request), and
+# the frozen snapshot is the project's canonical analysis corpus, so the default resolves there first.
+FROZEN = os.path.join(HERE, "batch_inputs", "rf0")
+DEF_EXPORTS = FROZEN if os.path.isdir(FROZEN) else os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
 
 ELIGIBLE, RESTRICTED, REJECTED, NOT_APPLICABLE = "ELIGIBLE", "RESTRICTED", "REJECTED", "NOT_APPLICABLE"
 METRICS = ("team_damage", "actor_credit", "rule_coverage", "outcome")

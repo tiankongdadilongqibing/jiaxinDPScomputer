@@ -42,6 +42,13 @@ internal sealed class SkillTimelineEvent
 	/// <summary>Battle-clock seconds (`Session.ActiveSeconds`).</summary>
 	internal double Active;
 
+	/// <summary>R101: the game's OWN description text of this skill (`Skill.Description`), newlines folded to
+	/// spaces and cut at <see cref="SkillTimelineProbe.DescChars"/>. Captured because no master table in the
+	/// dump carries the 奥义/特殊 descriptions (`masterdata/ability.json.text` is empty for most rows and
+	/// `auto_skill.json.text` covers only the auto skills), so a battle file that only names a skill cannot
+	/// say what it did. Empty when the field was unreadable -- never invented.</summary>
+	internal string Desc = "";
+
 	/// <summary>R69: this skill's own cooldown in GAME seconds (`Skill.CoolTime`, which equals
 	/// `Skill.CoolTimeFrame / 30` on every one of the 568 measured command rows -- verified 2026-10-06, 0
 	/// mismatches). It is the physics of the fold: the game CANNOT execute the same skill twice inside its

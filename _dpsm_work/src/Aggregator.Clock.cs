@@ -182,6 +182,10 @@ public static partial class Aggregator
 			// the feature, and switching the probe off must not blank the panel. Same 200 ms cadence, ally
 			// side only, no Harmony patch.
 			ShieldTraceRegistry.Observe(Session);
+			// R103: the max-HP (耐久) timeline the F6 承伤明细 page and the export read. Same idea as the
+			// shield: the game emits no event when a 耐久 buff lands, so it has to be sampled. Ally side
+			// only, no Harmony patch.
+			HpTraceRegistry.Observe(Session);
 			// diagnostic: real clock vs game counter vs engine deltas. One run is enough to check that
 			// active tracks wall 1:1 and to spot the engine's fixed-step behaviour (see the Clock field).
 			try

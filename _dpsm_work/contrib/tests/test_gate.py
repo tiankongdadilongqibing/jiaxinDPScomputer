@@ -285,7 +285,10 @@ def main():
     # 509 rows). Case 1 exercises the REAL export end to end: it is the file that failed, and it
     # must not be an ERROR for that reason any more. Case 2 is the negative control: the check has
     # to stay able to reject a section that under-restates its atkadd folds.
-    exports_dir = os.path.join(os.path.dirname(WORK), "BepInEx", "plugins", "DpsMeter", "exports")
+    # R111: the 2026-10-04 exports this case names no longer exist in the LIVE directory (R106 wiped it on
+    # the user's request). They live in the frozen snapshot, the project's canonical analysis corpus.
+    _frozen = os.path.join(WORK, "batch_inputs", "rf0")
+    exports_dir = _frozen if os.path.isdir(_frozen) else os.path.join(os.path.dirname(WORK), "BepInEx", "plugins", "DpsMeter", "exports")
     training_path = os.path.join(exports_dir, "battle_9999_20261004_042458.json")
     if os.path.exists(training_path):
         tr = crosscheck.compare(training_path)

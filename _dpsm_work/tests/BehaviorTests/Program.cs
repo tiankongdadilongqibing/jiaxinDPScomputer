@@ -135,8 +135,37 @@ internal static class Program
 	/// corpus: 15,290 live-age hits, exactly 6 corroborated, and all 6 have record hit type == composition
 	/// hit type (2), so no existing verdict moves; "fifo" stays untrusted because its flag is false by
 	/// construction.
+	/// R102 (步骤 C): 1776 -> 1794 (+18 in policy/given-cond-applies, policy/given-sub-tier,
+	/// policy/given-sub-factor: the two PURE halves of a victim's GRANTED 被伤害 chain -- the
+	/// InvokingCondition gate (fail-open: an unreadable verdict KEEPS the entry) and the 1060 伤害代偿 tier
+	/// pick (largest active p; tier 0 / out-of-range all collapse to factor 1.0 so an unreadable scan never
+	/// invents a reduction). Measured 2026-10-13 over battle_9999_20261013_233230: a 城塞 folds only the
+	/// satisfied 1006 subset plus the same-team ally's active 1060 tier, not all three 1006 entries at once).
+	/// R102q: 1794 -> 1802 (+8 in policy/given-sub-scope: the 1060 substitution is confined to the CITADEL
+	/// (kind "C"). Measured 2026-10-14 over 6 battles: citadel hits fit 168/340 WITH the fold vs 33/340
+	/// without, while 1803 'P' hits fit 971 WITHOUT vs 2 with -- applying it to a player unit is a
+	/// systematic over-reduction, the bug the user caught).
+	/// R103: 1802 -> 1834 (+22 in policy/hp-trace for the max-HP (耐久) change store -- baseline /
+	/// unchanged / rise / fall / unreadable / cap; +9 in ui/detail-timeline for the merged 承伤明细 rows
+	/// the user asked for: the heal row, the max-HP change row (signed) and the heading; +1 in
+	/// export/hp-trace for the section's bytes).
+	/// R105: 1834 -> 1835 (+1 in ui/detail-shield: "the-change-time-leads-the-row" -- the 护盾时间线 rows
+	/// now start with the change instant instead of the ordinal, so grants and drops line up on the left).
+	/// R107: 1835 -> 1840 (+5 in export/contribution-ledger: the published reconciliationGap must NOT
+	/// subtract the same-team bucket -- `totals.dealt` is the game's own sum over actors, and a 回復反転
+	/// hit has no attacker, so the game books it in `totals.taken` only. Measured 2026-10-18 on quest
+	/// 9999: 4,493,843 + 4,406,566 == 8,900,409 == totals.dealt, while selfTeam 1,837,481 is exactly the
+	/// false gap R61 published).
+	/// R108: 1840 -> 1847 (+7 in export/calc-rate: the exported triple must close -- attackPower*ratio ==
+	/// power for the attack the chain PRINTS, not for the raw read -- and a power read with two or more
+	/// distinct attack values is LOCKED, which is what a detached (脱手) DoT looks like. Measured
+	/// 2026-10-18: one skill printed 系数 2.00/4.00/6.00 for the same power 18,960).
+	/// R110: 1847 -> 1852 (+5 in extract/census: the actor row's own identity has FOUR terms. A fold share
+	/// whose owner cannot be resolved is credited to nobody but is still part of what the attacker DEALT,
+	/// so `directDamage == base+self+received+unattributedCredit`. Measured 2026-10-20: 131 of 647 rows
+	/// failed the three-term form, and the per-file sum of the gaps equalled unattributedDamage exactly).
 	/// </summary>
-	public const int ExpectedCases = 1776;
+	public const int ExpectedCases = 1875;
 
 	private static int Main(string[] args)
 	{
@@ -156,6 +185,10 @@ internal static class Program
 		// RF3: the extracted pure policies, plus grid sweeps against oracles transcribed from the
 		// pre-extraction source (git 8f3aafd).
 		Cases.Policy(r);
+		// R102 (步骤 C): the two pure halves of a victim's GRANTED 被伤害 chain -- the InvokingCondition
+		// gate and the 1060 伤害代偿 tier pick -- now executed as production code (the caller in the main
+		// chain is not game-free, so the rule lives here).
+		Cases.GivenCondition(r);
 		// RF4: the cross-session state family (Start/End/resume/F9, consecutive battles).
 		Cases.Runtime(r);
 		// RF4 family 2: the battle-wide rule classification (the decision half of the registration path).
@@ -246,6 +279,19 @@ internal static class Program
 		// units have almost no 受击 records to hang it on), and the two things that must not drift are the
 		// lookup ("the newest ACTIVE sample at or before this instant") and the words that publish it.
 		Cases.ShieldTraceCases(r);
+		// R103: the max-HP (耐久) trace and the merged 承伤明细 timeline (受击 + 回复 + 上限变化) it feeds.
+		Cases.HpTraceCases(r);
+		// R101: the export's `skillTimeline` section. The activation stamps used to exist only in memory and
+		// as TEXT in the runtime log (deleted at every launch), so a timing question about a finished battle
+		// could not be answered from the file at all. What must not drift: the row identities the schema
+		// guard re-checks (n / merged / events / cells), the attempt tallies, and the escaping of the
+		// description text that only ever reaches the file through this writer.
+		Cases.SkillTimelineExportCases(r);
+		// R107: the ledger's published reconciliation gap. The same-team bucket is TAKEN but never DEALT,
+		// so subtracting it (R61) published a gap equal to the bucket on every 回復反転 battle.
+		Cases.ContributionLedgerCases(r);
+		// R108: the coefficient a hit publishes, and the detached (脱手) power-lock signature.
+		Cases.CalcRateCases(r);
 		// R96: the per-page 返回 slots. F6/F3/F5/F4 shared ONE field, so opening any of them FROM the detail
 		// page made the detail page's own return target point at itself -- the `F6返回` entry then ran
 		// `View = Detail`, i.e. the page it was leaving. The slots are now independent and a slot that holds

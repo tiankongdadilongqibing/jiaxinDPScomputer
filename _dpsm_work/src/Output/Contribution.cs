@@ -113,13 +113,21 @@ public sealed class ContributionStats
 	/// unresolvable-attacker pool, because that damage is not part of totals.dealt at all (the game
 	/// reports it separately as totals.unattributedDamage) -- measured 2026-10-04 on 1.7.6:
 	/// analyzable 190,889,625 + outside 94,717 = 190,984,342 = totals.dealt EXACTLY, and
-	/// unknown 273,702 = totals.unattributedDamage EXACTLY.</summary>
+	/// unknown 273,702 = totals.unattributedDamage EXACTLY.
+	///
+	/// R107: and NOT the self-team bucket either. `totalsDealt` is the game's own `totals.dealt`, which
+	/// sums DamageDealt over the actors -- a 回復反転 hit has no attacker, so the game never books it as
+	/// dealt by anyone, while it IS booked in `totals.taken`. MEASURED 2026-10-18 (quest 9999,
+	/// battle_9999_20261018_141957): analyzable 4,493,843 + outsideTeam 4,406,566 = 8,900,409 =
+	/// totals.dealt EXACTLY, while selfTeam 1,837,481 pushes the event sum to 10,737,890 = totals.taken
+	/// EXACTLY. Subtracting selfTeam here (R61 did) therefore published a gap of -1,837,481 that was
+	/// exactly the bucket itself -- the dictionary never said to (see CONTRIBUTION-DATA-DICTIONARY).</summary>
 	public double ReconciliationGap
 	{
 		get
 		{
 			if (double.IsNaN(TotalsDealt)) return double.NaN;
-			return TotalsDealt - (Analyzable + OutsideTeamDamage + SelfTeamDamage);
+			return TotalsDealt - (Analyzable + OutsideTeamDamage);
 		}
 	}
 	public double AnalysisDamageCoverage { get { return TotalsDealt > 0.0 ? Analyzable / TotalsDealt : double.NaN; } }
@@ -157,6 +165,13 @@ public sealed class ContributionActorRow
 	public string Kind = "";
 	public bool Summon;
 	public double Direct, Base, Self, Assist, Received;
+	/// <summary>R110: the part of THIS actor's damage whose fold could not be resolved to an owner (no
+	/// carrier in the roster, or a fold naming nothing). It is credited to nobody -- it lands in the
+	/// section's `unattributedDamage` -- but it IS part of what this actor dealt, so without it the row's
+	/// own identity cannot close. MEASURED 2026-10-20: 131 of 647 rows failed
+	/// `base+self+received == direct`, and the per-file sum of those gaps equalled `unattributedDamage`
+	/// EXACTLY in every file checked (e.g. -17,136,268.8 vs 17,136,268.8).</summary>
+	public double Unattributed;
 	/// <summary>1.7.13 (R61): the actor's same-team hits (self-damage included). They are NOT part of
 	/// <see cref="Direct"/> any more -- the analysed pool only carries enemy-facing damage -- but they are
 	/// published here, counted, so the 自伤 column and the ledger agree with the raw events.</summary>
@@ -491,6 +506,8 @@ public static class Contribution
 	{
 		public ContributionActor Actor;
 		public double Direct, Base, Self, Assist, Received;
+		/// <summary>R110: this actor's damage that no fold owner could take (see the row field).</summary>
+		public double Unattributed;
 		public double Friendly;
 		public int FriendlyHits;
 		public int Hits;
@@ -560,8 +577,10 @@ public static class Contribution
 				// 1.7.13 (R61, user decision): same-team damage is the ENEMY's effect (回復反転 turns the team's
 				// healing into damage on itself) and it is not contribution, so it is OUT of the analysed pool:
 				// it is neither in analyzableDealt nor credited. It is not dropped either -- the session ledger
-				// counts it in selfTeam*, which is what keeps `totalsDealt == analyzable + outsideTeam + selfTeam`
-				// exact.
+				// counts it in selfTeam*, which is what keeps `eventSumAll == analyzable + outsideTeam + selfTeam`
+				// exact. R107: it is NOT part of totalsDealt (the game's totals.dealt excludes it -- no actor
+				// dealt it), but it IS part of totals.taken, so the identity against the game is
+				// `taken == dealt + selfTeam + unattributed`.
 				//
 				// R90: this test comes BEFORE the "no attacker" one on purpose. 回復反転 reports NO attacker at
 				// all (Aggregator.Stats.cs drops the owner==victim self-reference), so classifying these hits by
@@ -639,6 +658,10 @@ public static class Contribution
 				if (owner == null)
 				{
 					st.Unattributed += share;
+					// R110: the share is nobody's credit, but it is still part of what THIS attacker dealt --
+					// without this the row's own identity (direct == base+self+received+unattributed) breaks
+					// by exactly the unattributed pool (measured: 131/647 rows, 2026-10-20).
+					ac.Unattributed += share;
 					double[] slot;
 					if (!unattr.TryGetValue(reason, out slot)) { slot = new double[2]; unattr[reason] = slot; }
 					slot[0] += share; slot[1] += 1.0;
@@ -684,7 +707,7 @@ public static class Contribution
 			{
 				Key = c.Actor.Key, Name = c.Actor.Name, Kind = c.Actor.Kind, Summon = c.Actor.Summon,
 				Direct = c.Direct, Base = c.Base, Self = c.Self, Assist = c.Assist,
-				Received = c.Received, Hits = c.Hits,
+				Received = c.Received, Unattributed = c.Unattributed, Hits = c.Hits,
 				Friendly = c.Friendly, FriendlyHits = c.FriendlyHits,
 			});
 		}
@@ -762,7 +785,9 @@ public static class Contribution
 		sb.Append(",\"unknownAttackerHits\":").Append(st.UnknownAttackerHits);
 		sb.Append(",\"unknownAttackerDealt\":"); Num(sb, st.UnknownAttackerDamage);
 		// 1.7.13 (R61): the same-team bucket. Schema 1.2 moved it OUT of analyzableDealt, so the ledger
-		// identity totalsDealt == analyzable + outsideTeam + selfTeam is what keeps the exclusion visible.
+		// identity `analyzable + outsideTeam == totalsDealt` (the game's dealt, which excludes it) is what
+		// keeps the exclusion visible; the bucket lands in `eventSumAll == analyzable + outsideTeam +
+		// selfTeam` instead (R107).
 		sb.Append(",\"selfTeamHits\":").Append(st.SelfTeamHits);
 		sb.Append(",\"selfTeamDealt\":"); Num(sb, st.SelfTeamDamage);
 		sb.Append(",\"eventSumAll\":"); Num(sb, st.EventSumAll);
@@ -788,6 +813,15 @@ public static class Contribution
 			sb.Append(",\"assistCredit\":"); Num(sb, c.Assist);
 			sb.Append(",\"totalCredit\":"); Num(sb, c.Base + c.Self + c.Assist);
 			sb.Append(",\"receivedAssist\":"); Num(sb, c.Received);
+			// R110: the part of `directDamage` no fold owner could take. Omitted when zero (the usual
+			// case), same convention as the other optional keys; absence means 0, so the row identity
+			// `directDamage == baseCredit + selfRuleCredit + receivedAssist + unattributedCredit` still
+			// holds for a row that does not carry the key.
+			if (c.Unattributed != 0.0)
+			{
+				sb.Append(",\"unattributedCredit\":");
+				Num(sb, c.Unattributed);
+			}
 			// 1.7.12: the same-team split of directDamage. `friendly` counts the hits whose VICTIM was on
 			// the attacker's own team (self-damage included) and `hostileDamage` is the rest; both are
 			// derived from the EVENT flag, so they do NOT move when Overlay/FilterFriendlyFire excludes the

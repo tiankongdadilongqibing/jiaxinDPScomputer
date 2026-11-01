@@ -43,7 +43,11 @@ import collections
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(ROOT)
-EXPORTS = os.path.join(REPO, 'BepInEx', 'plugins', 'DpsMeter', 'exports')
+# R111: the selftest names 2026-10-04 exports, and the live directory was wiped at R106 (user request).
+# Those files live in the FROZEN snapshot, which is the project's canonical analysis corpus, so the
+# default resolves there first; an explicit --exports still wins for the mainline.
+FROZEN = os.path.join(ROOT, 'batch_inputs', 'rf0')
+EXPORTS = FROZEN if os.path.isdir(FROZEN) else os.path.join(REPO, 'BepInEx', 'plugins', 'DpsMeter', 'exports')
 OUT = os.path.join(ROOT, 'v150_validate.txt')
 
 

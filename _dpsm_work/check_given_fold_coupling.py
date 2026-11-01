@@ -15,9 +15,11 @@ THE DEFECT THIS PINS (found 2026-10-04 by reading CompositionProbe.Chain.cs agai
 WHAT IS CHECKED (source contract; no plugin build, ASCII-only output):
     1. GivenTalentDamage takes `applyToChain` and it defaults to true, so the flag-ON path is unchanged.
     2. Inside the callee, ALL FOUR side effects (mult *= f, applied++, the global GivenApplied++ and
-       ctx.Add("vic","given",...)) sit inside `if (applyToChain)`, and that ctx.Add occurs exactly once
-       in the whole src tree. The text/read path stays outside, which is what keeps switch-OFF a
-       measurement (count + text still exported) rather than a deletion.
+       ctx.Add("vic","given",...)) sit inside `if (applyToChain)`. Since R102 there are TWO registration
+       families (the 1006 granted entries and the same-team 1060 代偿 tier), so the guard requires exactly
+       two registrations and that EACH one sits inside its own gate, right after its own multiply. The
+       text/read path stays outside, which is what keeps switch-OFF a measurement (count + text still
+       exported) rather than a deletion.
     3. The single production call site passes the SAME identifier that GivenFoldApplies() evaluates --
        the structural property that makes caller and callee agree by construction, not by coincidence.
     4. The pure decision helper exists (so recon_probe can exercise it offline).
@@ -72,6 +74,27 @@ def span_of_if(text, if_text):
 def inside(span, idx):
     return span is not None and span[0] < idx < span[1]
 
+def gate_spans(text, needle):
+    """Every {...} block controlled by an occurrence of `needle`, as (start, end) pairs."""
+    out = []
+    start = 0
+    while True:
+        i = text.find(needle, start)
+        if i < 0:
+            return out
+        j = text.find('{', i + len(needle))
+        if j >= 0:
+            out.append(matching_block(text, j))
+        start = i + 1
+
+def enclosing(gates, idx):
+    """The innermost gate containing idx, or None."""
+    best = None
+    for g in gates:
+        if g[0] < idx < g[1] and (best is None or g[0] > best[0]):
+            best = g
+    return best
+
 # ------------------------------------------------------------------------------------- audit
 def audit(talents, chain, breakdown, calc, forensic, diag=None):
     out = []
@@ -86,21 +109,37 @@ def audit(talents, chain, breakdown, calc, forensic, diag=None):
         'signature: ' + ' '.join(sig.split())[-90:] if sig else 'signature not found')
 
     # 2. all four side effects inside if (applyToChain)
-    gate = span_of_if(talents, 'if (applyToChain)')
+    # R111 (this guard had been red since R102): the callee now has TWO registration families -- the 1006
+    # granted entries and the same-team `1060 伤害代偿` tier the ally substitutes (R102 step C). Each one
+    # must sit inside its OWN `if (applyToChain)` block, right after its own multiply; a bare count of 1
+    # would have called the (legitimate) second family a violation, and a count of 2 without the gate
+    # check would stop catching the original defect.
+    gates = gate_spans(talents, 'if (applyToChain)')
     idx_mult = talents.find('mult *= f;')
     idx_app = talents.find('applied++;')
     idx_glob = talents.find('if (measure) GivenApplied++;')
-    idx_add = talents.find('ctx.Add("vic", "given"')
-    n_add = talents.count('ctx.Add("vic", "given"')
+    adds = [i for i in range(len(talents)) if talents.startswith('ctx.Add("vic", "given"', i)]
+    n_add = len(adds)
+    gate = enclosing(gates, adds[0]) if adds else None
     add('2a. found the applyToChain gate and the ctx.Add side effect',
-        gate is not None and idx_add > 0,
-        'gate=%s ctxAdd=%d occurrence(s)' % ('yes' if gate else 'MISSING', n_add))
-    add('2b. ctx.Add("vic","given",...) occurs exactly once in the callee',
-        n_add == 1, 'occurrences=%d' % n_add)
+        bool(gates) and n_add > 0,
+        'gates=%d ctxAdd=%d occurrence(s)' % (len(gates), n_add))
+    add('2b. ctx.Add("vic","given",...) occurs exactly twice -- one per rule family (1006 grants / 1060 代偿)',
+        n_add == 2, 'occurrences=%d' % n_add)
     add('2c. mult *= f is inside the gate', inside(gate, idx_mult), 'idx=%d' % idx_mult)
     add('2d. applied++ is inside the gate', inside(gate, idx_app), 'idx=%d' % idx_app)
     add('2e. the global GivenApplied++ is inside the gate', inside(gate, idx_glob), 'idx=%d' % idx_glob)
-    add('2f. the fold registration is inside the gate', inside(gate, idx_add), 'idx=%d' % idx_add)
+    add('2f. every fold registration is inside its own applyToChain gate',
+        n_add > 0 and all(enclosing(gates, i) is not None for i in adds),
+        'registrations=%s' % [i for i in adds])
+    # the registration must follow ITS OWN multiply in the same block: that is the property that stops a
+    # fold step from existing without a factor the exported product contains.
+    reg_mult = []
+    for i in adds:
+        g = enclosing(gates, i)
+        reg_mult.append(g is not None and 'mult *=' in talents[g[0]:i])
+    add('2h. every fold registration is preceded by its own multiply in the same gate',
+        n_add > 0 and all(reg_mult), 'per-registration=%s' % reg_mult)
     # the measurement must survive: text building stays outside the gate
     idx_sb = talents.find('sb.Append(v < 0')
     add('2g. the measurement/text path stays OUTSIDE the gate (switch-off is still a read)',
@@ -181,7 +220,7 @@ def selftest():
     # M2 the original defect: register outside the gate
     cases.append(('M2 registration moved outside the gate',
                   mutate(t0, 'if (applyToChain)', 'if (true)'),
-                  c0, b0, k0, f0, '2f. the fold registration is inside the gate'))
+                  c0, b0, k0, f0, '2f. every fold registration is inside its own applyToChain gate'))
     # M3 call site hard-wires true
     cases.append(('M3 caller passes literal true',
                   t0, mutate(c0, ', fctx, true, givenFold);', ', fctx, true, true);'),

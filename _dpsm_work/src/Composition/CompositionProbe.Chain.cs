@@ -193,6 +193,15 @@ public static partial class CompositionProbe
 			brk.GivenApplied = gvApplied;
 			brk.GivenFoldOn = givenFold;
 			brk.GivenTalentText = gvTxtStored;
+			// R102 diagnostic: dump the RAW granted-talent list of THIS victim, beside the fold it produced.
+			// Read-only; the arithmetic above is untouched. Fed here (not at export) because the victim object
+			// is alive now -- the same reason the fold itself is a per-hit capture.
+			try
+			{
+				GiveTalentRawProbe.Capture(blocker, Aggregator.NameOf(blocker),
+					(Aggregator.Session != null) ? Aggregator.Session.ActiveSeconds : 0.0);
+			}
+			catch { }
 			// ---- 狂気 on the VICTIM: INCOMING multiplier (1.5.3) ----
 			// The 1.4.1 fold below is OUTGOING -- the attacker DEALS more. 狂気 ALSO raises the damage its
 			// holder TAKES (被ダメージ+50%), and the composition never modelled that side, so every hit whose
@@ -307,12 +316,24 @@ public static partial class CompositionProbe
 			int mainAtk = (dominant > 0.0 && pow > 0) ? (int)System.Math.Round(pow / dominant) : 0;
 			int samePowAtk = SamePowerAttack(pow);
 			bool samePowOk = (samePowAtk <= 0) || Within(atkPower, samePowAtk, CompositionTolerancePolicy.TightRate);
+			// R108: is this power LOCKED? Two or more DISTINCT attack reads for one power means the power
+			// was not built from the attack being read now -- it was built earlier and reused (脱手 DoT).
+			int powReads = PowReadCount(pow);
+			bool powLocked = CalcRatePolicy.PowLocked(powReads);
 			if (!samePowOk)
 			{
 				// The same 计算威力 was read with a different attack on other hits -> that other value is
 				// the basis this power was built from (works even for hits without a skill id).
 				shownAtk = samePowAtk;
 				shownSrc = "同威力主档";
+			}
+			else if (powLocked)
+			{
+				// R108: no majority reading (every tick saw a different attack), so the rule above can never
+				// fire. The power is locked to the moment the skill was CAST, and the FIRST tick is the
+				// closest reading to it -- pin the basis there so ONE skill stops printing N coefficients.
+				int firstAtk = PowFirstAttack(pow);
+				if (firstAtk > 0) { shownAtk = firstAtk; shownSrc = "锁定首读"; }
 			}
 			else if (dominant > 0.0 && pow > 0 && !MatchesRate(atkPower, pow, dominant, CompositionTolerancePolicy.TightRate))
 			{
@@ -350,6 +371,11 @@ public static partial class CompositionProbe
 				double gap = (atkPower > 0) ? System.Math.Abs(samePowAtk - atkPower) / (double)atkPower : 0.0;
 				coefNote = $"【同一计算威力 {pow} 的其它命中读到的攻击力是 {samePowAtk}:本次读到的 {atkPower}"
 					+ $" 与其相差 {gap * 100:F1}%,按多数口径显示】";
+			}
+			else if (shownSrc == "锁定首读")
+			{
+				coefNote = $"【脱手/锁定:同一计算威力 {pow} 被读到 {powReads} 种攻击力(本次 {atkPower}),"
+					+ $"按首次读到 {shownAtk} 显示 —— 该伤害的威力在出手时已锁定,系数不随当前攻击力变化】";
 			}
 			else if (shownSrc.Length > 0)
 			{
@@ -437,7 +463,12 @@ public static partial class CompositionProbe
 				brk.HitType = hitType;
 				brk.AttackPower = shownAtk;
 				brk.Power = pow;
-				brk.Ratio = ratio;
+				// R108: pair the exported ratio with the exported attack. Using the RAW read here (what the
+				// code did before) made the triple contradict itself whenever the chain corrected the
+				// attack: 18,214 of 47,149 corpus hits, 38.6%.
+				brk.Ratio = CalcRatePolicy.RatioFor(pow, shownAtk, ratio);
+				brk.PowLocked = powLocked;
+				brk.PowReads = powReads;
 				brk.DefenseUsed = use;
 				brk.DefenseKind = defLabel;
 				brk.Penetration = pen;
@@ -912,6 +943,37 @@ public static partial class CompositionProbe
 		catch { return 0; }
 	}
 
+	/// <summary>R108: the FIRST attack read for each 计算威力. A detached (脱手) skill builds its power once,
+	/// at cast time, and the first tick is the reading closest to that moment -- so it is the basis the
+	/// coefficient should be pinned to when no majority reading exists.</summary>
+	private static readonly System.Collections.Generic.Dictionary<int, int> _powFirstAtk =
+		new System.Collections.Generic.Dictionary<int, int>();
+
+	/// <summary>R108: how many DISTINCT attack values this power has been read with (0 = never seen).
+	/// Distinct reads are counted on the same histogram <see cref="SamePowerAttack"/> uses.</summary>
+	private static int PowReadCount(int pow)
+	{
+		try
+		{
+			if (pow <= 0) return 0;
+			System.Collections.Generic.Dictionary<int, int> hist;
+			if (!_powAttacks.TryGetValue(pow, out hist) || hist == null) return 0;
+			return hist.Count;
+		}
+		catch { return 0; }
+	}
+
+	/// <summary>R108: the first attack value this power was read with (0 = never seen).</summary>
+	private static int PowFirstAttack(int pow)
+	{
+		try
+		{
+			int atk;
+			return _powFirstAtk.TryGetValue(pow, out atk) ? atk : 0;
+		}
+		catch { return 0; }
+	}
+
 	private static void NotePowerAttack(int pow, int atk)
 	{
 		try
@@ -927,6 +989,12 @@ public static partial class CompositionProbe
 			int c;
 			hist.TryGetValue(atk, out c);
 			hist[atk] = c + 1;
+			// R108: remember the first reading for the locked-power rule (see CalcRatePolicy.PowLocked).
+			if (!_powFirstAtk.ContainsKey(pow))
+			{
+				if (_powFirstAtk.Count >= PowAttackMaxKeys) return;
+				_powFirstAtk[pow] = atk;
+			}
 		}
 		catch { }
 	}
@@ -1017,6 +1085,7 @@ public static partial class CompositionProbe
 		{
 			_skillRates.Clear();
 			_powAttacks.Clear();
+			_powFirstAtk.Clear();
 		}
 		catch { }
 	}

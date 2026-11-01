@@ -79,9 +79,11 @@ def to_json(an, export, issues, summary):
                 # totals.dealt (the game reports it separately), so subtracting it again would report
                 # a gap that is exactly that pool. Measured 1.7.6: analyzable + outsideTeam == totals.dealt
                 # exactly, and unknownAttackerDealt == totals.unattributedDamage exactly.
-                "reconciliationGap": _totals_dealt - (an.analyzable + _outside_damage
-                                                      + (0.0 if an.same_team_in_pool
-                                                         else an.self_team_damage)),
+                # R107: and NOT selfTeam either -- a 回復反転 hit has no attacker, so the game books it in
+                # totals.taken only, never in totals.dealt. Measured 2026-10-18 (quest 9999): analyzable
+                # 4,493,843 + outsideTeam 4,406,566 == totals.dealt 8,900,409 exactly, while selfTeam
+                # 1,837,481 is exactly what pushes the event sum up to totals.taken 10,737,890.
+                "reconciliationGap": _totals_dealt - (an.analyzable + _outside_damage),
             },
             "totals": {
                 "dealt": T.get("dealt"),

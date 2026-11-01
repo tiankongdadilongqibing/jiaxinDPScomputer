@@ -129,10 +129,11 @@ internal static class SkillTimelinePolicy
 			SkillTimelineGroup g;
 			if (!byKey.TryGetValue(key, out g))
 			{
-				g = new SkillTimelineGroup { Unit = e.Unit, Skill = e.Skill, Type = e.Type };
+				g = new SkillTimelineGroup { Unit = e.Unit, Skill = e.Skill, Type = e.Type, Desc = e.Desc };
 				byKey[key] = g;
 				groups.Add(g);
 			}
+			if (string.IsNullOrEmpty(g.Desc) && !string.IsNullOrEmpty(e.Desc)) g.Desc = e.Desc;
 			g.Events++;
 			if (!string.IsNullOrEmpty(e.Channel) && !g.Channels.Contains(e.Channel)) g.Channels.Add(e.Channel);
 			int n = g.Stamps.Count;
@@ -258,6 +259,11 @@ internal sealed class SkillTimelineGroup
 	/// answer to "why does my unit look like it fires every 5 s when its cooldown is 99 s". Kept per row so
 	/// the table can print `试N` next to the activations it did produce.</summary>
 	internal int Attempts;
+
+	/// <summary>R101: the game's own description of this skill, taken from the first activation that carried
+	/// one (`Skill.Description`). Exported so a battle file can say what a skill DOES and not only when it
+	/// fired -- no dumped master table holds the 奥义/特殊 texts. Empty when no reading succeeded.</summary>
+	internal string Desc = "";
 
 	/// <summary>Kept stamps that absorbed at least one fold.</summary>
 	internal int BurstCells

@@ -1,0 +1,79 @@
+using System;
+using System.Collections.Generic;
+using DpsMeter;
+
+namespace BehaviorTests;
+
+internal static partial class Cases
+{
+	/// <summary>
+	/// R102 (步骤 C): the two PURE halves of a victim's GRANTED 被伤害 chain, pinned so the main-chain edit
+	/// in CompositionProbe.GivenTalentDamage cannot silently change the rule. The production
+	/// `GivenConditionPolicy` is game-free (no Unity / IL2CPP), so it is compiled here verbatim.
+	///
+	/// The MEASURED rule (battle_9999_20261013_233230): a 城塞's three 1006 被伤害- entries (30/60/90) are
+	/// gated by InvokingCondition.Check(victim), and the 30% / 60% tiers are a same-team 1060 伤害代偿 whose
+	/// ACTIVE tier this policy picks. Fail-open on BOTH halves: an unreadable verdict KEEPS the entry (never
+	/// invent a skip); no active carrier is tier 0 --&gt; factor 1.0, so an unreadable scan can only ever
+	/// leave the chain where it was, never invent a reduction.
+	/// </summary>
+	public static void GivenCondition(Runner r)
+	{
+		r.Group("policy/given-cond-applies");
+		// FAIL-OPEN: an unreadable verdict (null) must KEEP the entry, exactly as the main chain intends.
+		// A non-null true keeps it; a false drops it.
+		r.True("null-verdict-keeps-the-entry (fail-open)", GivenConditionPolicy.Applies(null));
+		r.True("true-verdict-keeps-the-entry", GivenConditionPolicy.Applies(true));
+		r.True("false-verdict-drops-the-entry", !GivenConditionPolicy.Applies(false));
+
+		r.Group("policy/given-sub-tier");
+		// The active 1060 伤害代偿 tier among a team's entries: the LARGEST p whose condition holds.
+		r.Eq("null-list-pair-is-tier-0", GivenConditionPolicy.SubstitutionTier(null, null), 0);
+		r.Eq("empty-lists-is-tier-0", GivenConditionPolicy.SubstitutionTier(new List<int>(), new List<bool>()), 0);
+		r.Eq("only-inactive-entries-is-tier-0",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { false, false, false }), 0);
+		r.Eq("largest-active-p-wins",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { true, false, false }), 30);
+		r.Eq("second-tier-active-wins",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { false, true, false }), 60);
+		r.Eq("two-active-takes-the-larger",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { true, true, false }), 60);
+		r.Eq("all-three-active-takes-90",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { true, true, true }), 90);
+		// Mismatched lengths: the SHORTER bound wins, so a lone active flag still selects its own p.
+		r.Eq("mismatched-lengths-use-the-shorter",
+		     GivenConditionPolicy.SubstitutionTier(new List<int> { 30, 60, 90 },
+		                                           new List<bool> { true, false }), 30);
+
+		r.Group("policy/given-sub-factor");
+		// tier 0 (no substitution) and the out-of-range guards (&lt;=0 or &gt;=100) all collapse to 1.0, so
+		// an unreadable scan can only ever leave the chain where it was -- never invent a reduction.
+		r.EqD("tier-0-is-1.0 (no substitution)", GivenConditionPolicy.SubstitutionFactor(0), 1.0);
+		r.EqD("tier-30-is-0.70", GivenConditionPolicy.SubstitutionFactor(30), 0.70);
+		r.EqD("tier-60-is-0.40", GivenConditionPolicy.SubstitutionFactor(60), 0.40);
+		r.EqD("tier-90-is-0.10", GivenConditionPolicy.SubstitutionFactor(90), 0.10);
+		r.EqD("negative-tier-is-1.0 (refused)", GivenConditionPolicy.SubstitutionFactor(-1), 1.0);
+		r.EqD("tier-100-is-1.0 (refused)", GivenConditionPolicy.SubstitutionFactor(100), 1.0);
+		r.EqD("tier-over-100-is-1.0 (refused)", GivenConditionPolicy.SubstitutionFactor(150), 1.0);
+
+		r.Group("policy/given-sub-scope");
+		// The 1060 substitution is confined to the CITADEL. MEASURED 2026-10-14 over 6 battles: citadel hits
+		// fit 168/340 WITH the fold vs 33/340 without, while 1803 'P' hits fit 971 WITHOUT vs 2 with -- the
+		// bug the user caught (a player unit carried a 伤害代偿 that is not its own).
+		r.True("citadel-kind-is-in-scope", GivenConditionPolicy.SubstitutionAppliesTo("C"));
+		r.True("player-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo("P"));
+		r.True("enemy-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo("E"));
+		r.True("token-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo("T"));
+		r.True("boss-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo("Boss"));
+		r.True("bomb-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo("B"));
+		r.True("empty-kind-is-out-of-scope", !GivenConditionPolicy.SubstitutionAppliesTo(""));
+		// fail-open: an unreadable kind gets NO substitution (never invent a reduction).
+		r.True("unreadable-kind-is-out-of-scope (fail-open)",
+		       !GivenConditionPolicy.SubstitutionAppliesTo(null) && !GivenConditionPolicy.SubstitutionAppliesTo("?"));
+	}
+}

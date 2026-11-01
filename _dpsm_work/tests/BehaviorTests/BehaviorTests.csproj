@@ -59,6 +59,10 @@
          at or before this instant", null when there is none) are the two things a reader has to be able to
          check, and the reading side is the sampler in Runtime/ShieldTraceRegistry.cs. -->
     <Compile Include="$(SrcRoot)\Model\ShieldTrace.cs" />
+    <!-- R103: the max-HP (耐久) trace behind the F6 承伤明细 merged timeline. Pure (no Unity/IL2CPP): the
+         change detection (baseline / unchanged / rise / fall / unreadable / cap) is exactly what a reader
+         has to be able to check, and the sampler that feeds it is not in the suite. -->
+    <Compile Include="$(SrcRoot)\Model\HpTrace.cs" />
     <Compile Include="$(SrcRoot)\Policy\AtkAddDeclarePolicy.cs" />
     <!-- R98: the per-entry VALUE annotation of the 增益 text. Pure, and it has to be: the text is assembled
          in Composition/CompositionProbe.Chain.cs, which this suite does not compile, so the wording and the
@@ -81,10 +85,14 @@
          the thing a future report is checked against. A counter that is written under the wrong name, or an
          `units` array that silently disappears, would make the file agree with a broken sampler. -->
     <Compile Include="$(SrcRoot)\Output\ShieldTraceWriter.cs" />
+    <!-- R103: the export's `hpTrace` section. Pure, and it has to be: R80 shipped a section whose writer
+         produced unquoted strings and no compiled test could see the bytes, so this one is parsed back. -->
+    <Compile Include="$(SrcRoot)\Output\HpTraceWriter.cs" />
     <Compile Include="$(SrcRoot)\Composition\TieredModifier.cs" />
     <!-- RF3: the pure policy layer. These files must stay game-free, and compiling them here is what
          enforces it: the build fails the moment one of them touches Unity/IL2CPP/Plugin. -->
     <Compile Include="$(SrcRoot)\Policy\BattleClockPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\CalcRatePolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\SessionTransitionPolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\AttributionPolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\GlobalRuleClassifier.cs" />
@@ -92,6 +100,10 @@
     <Compile Include="$(SrcRoot)\Policy\MasterDataLabelPolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\CompositionTolerancePolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\GlobalRuleApplyPolicy.cs" />
+    <!-- R102 (步骤 C): the two pure halves of a victim's GRANTED 被伤害 chain (the condition gate and the
+         1060 伤害代偿 tier pick). Game-free by construction, so the rule is executed rather than argued
+         about; GivenShareRegistry is NOT compiled here (it touches the IL2CPP surface). -->
+    <Compile Include="$(SrcRoot)\Policy\GivenConditionPolicy.cs" />
     <!-- R63's `SkillCooldownPolicy` was DELETED in R65: its only caller published the auto-skill
          cooldown x30, and a live battle falsified the "the master stores seconds" premise (the live
          `Skill.CoolTimeFrame` equals the master value verbatim on 9 of 9 auto skills). The knowledge that
@@ -198,5 +210,10 @@
     <Compile Include="$(SrcRoot)\Model\BattleSession.cs" />
     <Compile Include="$(SrcRoot)\Output\ContributionSession.cs" />
     <Compile Include="$(SrcRoot)\Output\TakenSession.cs" />
+    <!-- R101: the export's `skillTimeline` section. Pure (no Unity, no IL2CPP, no probe state: the rows
+         come in as arguments), and compiled here for the same reason R80 added TakenSession: the writer's
+         bytes are the evidence, and a section that is only exercised by a real battle can ship broken
+         (unquoted values, a count that disagrees with its array) with every test still green. -->
+    <Compile Include="$(SrcRoot)\Output\SkillTimelineWriter.cs" />
   </ItemGroup>
 </Project>

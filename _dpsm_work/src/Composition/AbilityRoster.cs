@@ -669,8 +669,10 @@ internal static class AbilityRoster
 
 	/// <summary>The structured trigger condition of a talent, decoded from InvokingCondition.m_data.
 	/// This is the machine-readable replacement for parsing Japanese ability text: eTalentCondType names
-	/// the exact predicate, so "does this talent fire on 凍結 / on 貫通" is a value comparison.</summary>
-	private static string CondText(InvokingCondition ic)
+	/// the exact predicate, so "does this talent fire on 凍結 / on 貫通" is a value comparison.
+	/// R102: `internal` (was private) so the granted-talent raw probe can decode the SAME way -- a granted
+	/// 被伤害 entry's condition is the prime suspect for "the chain multiplies it but the game does not".</summary>
+	internal static string CondText(InvokingCondition ic)
 	{
 		var sb = new StringBuilder(48);
 		try

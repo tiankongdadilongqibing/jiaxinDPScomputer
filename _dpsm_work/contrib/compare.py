@@ -33,7 +33,10 @@ from . import loader, aggregate
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.dirname(HERE)
 ROOT = os.path.dirname(WORK)
-EXPORTS = os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
+# R111: the selftest names 2026-10-04 exports; the live directory was wiped at R106 (user request), and
+# the frozen snapshot is the project's canonical analysis corpus, so the default resolves there first.
+FROZEN = os.path.join(WORK, "batch_inputs", "rf0")
+EXPORTS = FROZEN if os.path.isdir(FROZEN) else os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
 OUTDIR = os.path.join(HERE, "reports")
 CONTRACT = "compare/2"
 

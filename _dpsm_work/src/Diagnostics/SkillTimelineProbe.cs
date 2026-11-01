@@ -49,6 +49,13 @@ internal static class SkillTimelineProbe
 	/// not shrink it when it removed the attempts from the stream: only ACTIVATIONS are stored now.</summary>
 	internal const int MaxEvents = 600;
 
+	/// <summary>R101: how many characters of `Skill.Description` an event keeps. The export is the only place
+	/// these texts are ever written down (no master table carries the 奥义/特殊 descriptions), so they have to
+	/// be captured live -- but a described skill is worth far less than a row, and the wall of text must not
+	/// be allowed to grow the export without bound. 160 fits the longest measured description (モネモネ's
+	/// 実験失敗！) with room to spare.</summary>
+	internal const int DescChars = 160;
+
 	/// <summary>R69: distinct (unit, skill, type) attempt rows kept. 24 units were seen in 9 battles, so
 	/// this is ~2.5x the observed worst case; the overflow is counted.</summary>
 	internal const int MaxAttemptRows = 64;
@@ -195,7 +202,8 @@ internal static class SkillTimelineProbe
 			if (string.IsNullOrEmpty(unit) || string.IsNullOrEmpty(name)) return;
 			double wall, active;
 			if (!Clocks(out wall, out active)) return;
-			Add(unit, name, TypeOf(skill), SkillTimelineEvent.ChannelCommand, 0, wall, active, coolSeconds);
+			Add(unit, name, TypeOf(skill), SkillTimelineEvent.ChannelCommand, 0, wall, active, coolSeconds,
+				SkillDesc(skill));
 			lock (Gate) CommandEvents++;
 		}
 		catch { ReadErrors++; }
@@ -297,13 +305,14 @@ internal static class SkillTimelineProbe
 					+ " wall=" + wall.ToString("F2", CultureInfo.InvariantCulture) + "s"
 					+ " active=" + active.ToString("F2", CultureInfo.InvariantCulture) + "s");
 			}
-			Add(unit, name, type, SkillTimelineEvent.ChannelSkillCommand, 0, wall, active, CoolSecondsOf(sk));
+			Add(unit, name, type, SkillTimelineEvent.ChannelSkillCommand, 0, wall, active, CoolSecondsOf(sk),
+				SkillDesc(sk));
 		}
 		catch { ReadErrors++; }
 	}
 
 	private static void Add(string unit, string skill, int type, string channel, int recordType,
-		double wall, double active, double coolSeconds)
+		double wall, double active, double coolSeconds, string desc)
 	{
 		lock (Gate)
 		{
@@ -311,7 +320,7 @@ internal static class SkillTimelineProbe
 			Events.Add(new SkillTimelineEvent
 			{
 				Unit = unit, Skill = skill, Type = type, Channel = channel,
-				Wall = wall, Active = active, CoolSeconds = coolSeconds,
+				Wall = wall, Active = active, CoolSeconds = coolSeconds, Desc = desc,
 			});
 		}
 	}
@@ -331,6 +340,25 @@ internal static class SkillTimelineProbe
 		catch { ReadErrors++; return 0.0; }
 	}
 
+	/// <summary>R101: the game's own description of the skill, folded onto one line and cut at
+	/// <see cref="DescChars"/>. Read here (and not in the export writer) because the `Skill` object only
+	/// exists while the battle does: an activation that is not captured NOW cannot be described later, and no
+	/// master table in the dump carries these texts. Empty on any read failure -- a description is evidence,
+	/// and evidence that was not read must not be invented.</summary>
+	private static string SkillDesc(Skill sk)
+	{
+		if (sk == null) return "";
+		try
+		{
+			string d = sk.Description;
+			if (string.IsNullOrEmpty(d)) return "";
+			d = d.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+			if (d.Length > DescChars) d = d.Substring(0, DescChars);
+			return d;
+		}
+		catch { ReadErrors++; return ""; }
+	}
+
 	/// <summary>The page's rows, built by the pure text layer from a snapshot of the events, of the attempt
 	/// tallies and of the non-ally drop count. All copies are taken under the same lock the hooks use, so a
 	/// row can never be read half-written.</summary>
@@ -340,10 +368,23 @@ internal static class SkillTimelineProbe
 		return SkillTimelineText.Rows(copy, AttemptSnapshot(), ForeignTotal, inBattle, ClockOriginShift());
 	}
 
+	/// <summary>R101: the SAME rows the page shows, as data, for the export's `skillTimeline` section. It goes
+	/// through the same policy calls as the page (<see cref="SkillTimelinePolicy.Group"/> + ApplyAttempts), so
+	/// the file and the panel cannot disagree about what folded into what -- the panel text and this table are
+	/// two renderings of one computation, which is the only way "the log says 47 and the panel listed 5" cannot
+	/// recur.</summary>
+	internal static List<SkillTimelineGroup> Groups()
+	{
+		List<SkillTimelineGroup> groups = SkillTimelinePolicy.Group(Snapshot());
+		SkillTimelinePolicy.ApplyAttempts(groups, AttemptSnapshot());
+		return groups;
+	}
+
 	/// <summary>R71: how far this battle's clock origin was moved onto the game's own battle start (0 when
 	/// it was not, which the `[CLOCK]` line explains). Read from the live session, so the page and the log
-	/// can never disagree about which axis the stamps are on.</summary>
-	private static double ClockOriginShift()
+	/// can never disagree about which axis the stamps are on. R101: internal, because the export's
+	/// `skillTimeline` section declares the same shift it applied to the stamps.</summary>
+	internal static double ClockOriginShift()
 	{
 		try
 		{

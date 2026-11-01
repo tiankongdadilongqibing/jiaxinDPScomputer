@@ -87,6 +87,8 @@ public static partial class Aggregator
 		StateTimeline.Reset();
 		StatusApplierProbe.Reset();
 		GiveApplierProbe.Reset();
+		// R102 diagnostic: the raw granted-talent dump, same per-battle lifecycle as the fold it shadows.
+		GiveTalentRawProbe.Reset();
 		ParamOwnerProbe.Reset();
 		AtkAddFold.Reset();
 		// R88: the probe's sample is per battle (it holds rows keyed by actor key, which the next battle
@@ -103,6 +105,8 @@ public static partial class Aggregator
 		BarrierProbe.Reset();
 		// R94: the shield timeline is per battle and keyed by actor key, which the next battle re-numbers.
 		ShieldTraceRegistry.Reset();
+		// R103: the max-HP timeline is per battle and keyed by actor key, which the next battle re-numbers.
+		HpTraceRegistry.Reset();
 		// R66: the 技能时间表's activation list is per battle too (the page shows THIS battle).
 		SkillTimelineProbe.Reset();
 		// Ability rosters and talent activation counters are per-battle state cached on ActorStats.

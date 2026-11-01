@@ -175,7 +175,12 @@ def test_export_fact(export_dir):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--dir', default=os.path.join(HERE, '..', 'BepInEx', 'plugins', 'DpsMeter', 'exports'))
+    # R111: the 1.7.6 export this guard cites no longer exists in the LIVE directory (R106 wiped it on the
+    # user's request). The frozen snapshot is the project's canonical analysis corpus; an explicit --dir
+    # still wins.
+    _frozen = os.path.join(HERE, 'batch_inputs', 'rf0')
+    _default = _frozen if os.path.isdir(_frozen) else os.path.join(HERE, '..', 'BepInEx', 'plugins', 'DpsMeter', 'exports')
+    ap.add_argument('--dir', default=_default)
     args = ap.parse_args()
     ok = True
     ok &= test_fromsummary(args.dir)

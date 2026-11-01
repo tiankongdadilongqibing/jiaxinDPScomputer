@@ -25,7 +25,10 @@ import argparse, io, json, math, os, random, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-EXPORTS = os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
+# R111: the selftest names 2026-10-04 exports; the live directory was wiped at R106 (user request), and
+# the frozen snapshot is the project's canonical analysis corpus, so the default resolves there first.
+FROZEN = os.path.join(HERE, "batch_inputs", "rf0")
+EXPORTS = FROZEN if os.path.isdir(FROZEN) else os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "exports")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from contrib import loader, aggregate

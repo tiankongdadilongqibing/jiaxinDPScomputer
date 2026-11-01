@@ -74,6 +74,17 @@ ROOT_REQUIRED = [
     # (optional when absent). The per-unit keys are checked below, because a section whose counters were
     # renamed would otherwise agree with a sampler that had gone blind.
     ('shieldTrace', dict, '1.7.50'),
+    # R103 (1.7.56): the sampled max-HP (耐久) timeline. Same rationale as shieldTrace: the game emits no
+    # event when a 耐久 buff lands, so the change lives only in an in-memory timeline and RuntimeLog.Init()
+    # deletes the log at every launch. REQUIRED from 1.7.56 on; every earlier export stays valid (optional
+    # when absent). The per-unit keys are checked below.
+    ('hpTrace', dict, '1.7.56'),
+    # R101 (1.7.61): the 技能时间表 (skill activation timeline) as data. It publishes no damage -- but the
+    # activation stamps otherwise exist only in memory and as TEXT in the runtime log, and
+    # RuntimeLog.Init() deletes that log at every launch, so "when did it fire, relative to the buffs" was
+    # unanswerable for a finished battle. REQUIRED from 1.7.61 on; every earlier export stays valid (the
+    # section is optional when absent). The row identities are checked below.
+    ('skillTimeline', dict, '1.7.61'),
 ]
 
 # 1.7.12: the config block. Version-gated by ROOT_REQUIRED, so every older export stays valid.
@@ -218,6 +229,9 @@ CALC_OPTIONAL = [
     # only from 1.7.9 on; checked for type whenever it IS present, like every other optional per-hit key.
     ('givenFoldOn', bool),
     ('pair', str), ('pairTrusted', bool), ('pairCorroborated', bool), ('valueMatches', bool),
+    # R108: the detached (脱手) signature -- `powLocked` = the same 计算威力 was read with >1 attack value,
+    # `powReads` = how many distinct values. Both omitted in the ordinary case, so absence is not an error.
+    ('powLocked', bool), ('powReads', int),
     # 1.5.0 (A1/A5)
     ('fold', list), ('cancel', list), ('responsibility', int), ('maxAbsorbed', int), ('foldDropped', int),
 ]
@@ -260,7 +274,9 @@ CONTRIBUTION_REQUIRED = [
 # would otherwise make the column read as a measured 0. Every one of the 15 sections on disk has it.
 # 1.7.12: the same-team split. Optional on disk (every section written before 1.7.12 lacks it) but
 # validated whenever present -- see the identity check in _check_contribution.
-CONTRIBUTION_ACTOR_OPTIONAL = [('friendly', (int, float)), ('friendlyHits', int), ('hostileDamage', (int, float))]
+CONTRIBUTION_ACTOR_OPTIONAL = [('friendly', (int, float)), ('friendlyHits', int), ('hostileDamage', (int, float)),
+                               # R110: the part of directDamage no fold owner could take (see the identity below).
+                               ('unattributedCredit', (int, float))]
 
 CONTRIBUTION_ACTOR_KEYS = [
     ('key', int), ('name', str),
@@ -369,6 +385,50 @@ SHIELD_ABSORB_KEYS = [('t', (int, float)), ('amount', int), ('kind', str), ('gap
 SHIELD_KINDS = ('absorbed', 'ended')
 
 SHIELD_METHOD = 'sampled-barrier/1'
+
+# R102 (diagnostic): giveTalentRaw -- the RAW entries of each victim's `m_giveTalentData`, captured per hit
+# beside the fold they produced. Added to answer why the 城塞's -60% granted 被伤害 entry is multiplied by
+# the chain but not by the game. It publishes no damage, so the thing worth checking is the AUDIT: the
+# counters that make a truncated sample visible, plus two identities that keep the file self-consistent --
+# `victims == len(units)`, and per unit `sum(variant.n) <= captures` (a variant cannot have been seen more
+# times than its list was read). Optional when absent: the section is diagnostic and every export written
+# before it stays valid.
+GIVERAW_REQUIRED = [
+    ('schemaVersion', str), ('method', str),
+    ('reads', int), ('errors', int), ('entryReadErrors', int),
+    ('victims', int), ('victimsDropped', int), ('variantsDropped', int), ('entriesDropped', int),
+    ('maxVictims', int), ('maxEntriesPerVictim', int), ('units', list),
+]
+GIVERAW_METHOD = 'raw-give-list/1'
+GIVERAW_UNIT_KEYS = [('name', str), ('team', int), ('captures', int), ('variants', list)]
+GIVERAW_VARIANT_KEYS = [('n', int), ('firstT', (int, float)), ('lastT', (int, float)), ('entries', list)]
+# R102e/f columns added as the probe learned more. They are OPTIONAL (a pre-R102e/f export that still has
+# the section must keep validating -- the contract follows the data), but type-checked whenever present.
+GIVERAW_VARIANT_OPTIONAL = [('raw', int)]
+# Every field the probe reads, one per column: the four the fold uses (ty/p0..p2) plus the ones it does NOT
+# (`give`, `del`, the trigger timing `tt`, the range `rng`, the AbilityTalent id `tid`, the activation
+# counter `act`, `Talent.IsGiven` `giv`, the give index `gidx`) -- those extra columns ARE the point.
+GIVERAW_ENTRY_KEYS = [
+    ('i', int), ('ty', int), ('p0', int), ('p1', int), ('p2', int),
+    ('give', bool), ('del', bool), ('tt', int), ('rng', int), ('tid', int),
+    ('act', int), ('giv', bool), ('gidx', int),
+    # R102b: the fields that could gate application but the fold never reads (`cond` is the prime suspect).
+    ('cond', str), ('tac', int), ('abk', bool), ('rself', bool), ('mrange', bool), ('srange', bool),
+    ('p3', int), ('apb', bool), ('play', bool), ('ask', int),
+]
+# R102e: `craw` = `cond` WITH the comparison operator + distinction number that `CondText` drops.
+# R102f: `chk` = the GAME'S OWN verdict `InvokingCondition.Check(victim,null)`, `lim` = `CheckLimit(TalentData)`.
+# All three are OPTIONAL (pre-R102e/f exports keep validating) but type-checked when present.
+# R102j: `own` = the GIVER of this entry (`GiveTalentData.ownerAction` -> `TalentAction.Character` name),
+# `ocraw` = that giver's own activate condition (`TalentAction.m_activateCondition`).
+GIVERAW_ENTRY_OPTIONAL = [('craw', str), ('chk', bool), ('lim', bool), ('own', str), ('ocraw', str)]
+# R102m: the same-team 伤害代偿 carriers (the -30%/-60% is substituted by an ALLY, so the victim's own list
+# cannot show it). `p` is the 1060 param (30/60), `active` = that talent's condition (`IsOverSkillActivated`)
+# at scan time. Optional like the other R102 columns; validated whenever present.
+GIVERAW_SHARE_KEYS = [('name', str), ('team', int), ('p', int), ('active', bool), ('n', int),
+                      ('firstT', (int, float)), ('lastT', (int, float))]
+# R102n: the same timeline, signature-deduped, so a hit can be aligned to the 1060 tier in force at that moment.
+GIVERAW_SHARETL_KEYS = [('n', int), ('firstT', (int, float)), ('lastT', (int, float)), ('sig', str)]
 
 TAKEN_BUCKET_KEYS = [
     ('key', int), ('name', str), ('amount', (int, float)), ('hits', int), ('quality', str),
@@ -559,10 +619,28 @@ def _check_contribution(d, problems, cov):
                 # `assistCredit`), so the identity only closed on the 17 sections it was measured on.
                 # The identity that IS true for every version is checked just above: base+self+assist == total.
                 dv, rv = row.get('directDamage'), row.get('receivedAssist')
-                if is_120 and all(isinstance(x, (int, float)) for x in (b, s_, dv, rv)) and not _close(b + s_ + rv, dv):
-                    problems.append('contribution.actors[key=%s] identity broken: base+self+received(%.0f) != direct(%.0f)'
-                                    % (row.get('key'), b + s_ + rv, dv))
-                    break
+                # R110: the row's own identity has FOUR terms, not three. `directDamage` is everything this
+                # actor dealt; a fold share whose owner cannot be resolved is credited to NOBODY (it lands in
+                # the section's unattributedDamage) but it is still part of what the actor dealt. MEASURED
+                # 2026-10-20: 131 of 647 rows failed the three-term form, and in every file checked the sum
+                # of those per-actor gaps equalled `unattributedDamage` EXACTLY (e.g. -17,136,268.8 vs
+                # 17,136,268.8) -- i.e. the missing term WAS that pool. From 1.7.60 the row carries
+                # `unattributedCredit`; older rows omit it (absence means 0), so there the check degrades to
+                # the bound that is true for every version: credits can never EXCEED the damage dealt.
+                uc = row.get('unattributedCredit')
+                if is_120 and all(isinstance(x, (int, float)) for x in (b, s_, dv, rv)):
+                    _uc = uc if isinstance(uc, (int, float)) else 0.0
+                    if uc is not None or _ver_tuple(d.get('version', '0')) >= (1, 7, 60):
+                        if not _close(b + s_ + rv + _uc, dv):
+                            problems.append('contribution.actors[key=%s] identity broken: '
+                                            'base+self+received+unattributed(%.0f) != direct(%.0f)'
+                                            % (row.get('key'), b + s_ + rv + _uc, dv))
+                            break
+                    elif b + s_ + rv > dv + max(1.0, abs(dv) * 1e-6):
+                        problems.append('contribution.actors[key=%s] credits exceed the damage: '
+                                        'base+self+received(%.0f) > direct(%.0f)'
+                                        % (row.get('key'), b + s_ + rv, dv))
+                        break
                 # 1.7.12: the same-team split of the actor's own hits. The three fields are OPTIONAL on
                 # disk (the sections written before 1.7.12 do not carry them), so a missing field is not a
                 # problem -- but a present one must be well typed and must CLOSE, or the new 自伤 column
@@ -621,6 +699,14 @@ def _check_contribution(d, problems, cov):
                 if _sh_ok and _isnum(_led.get('analyzableDealt')) and abs(_sd - float(_led['analyzableDealt'])) > CONTRIB_TOL_ABS:
                     problems.append('contribution actor directDamage sum(%.0f) != damageLedger.analyzableDealt(%.0f) [schema 1.2]'
                                     % (_sd, _led['analyzableDealt']))
+                # R110: the rows must ALSO partition `coverage.analyzableDealt` -- every point of the analysed
+                # pool was dealt by exactly one row. Checked separately because a section may omit
+                # `damageLedger.analyzableDealt` (the selftest fixture does), and then the form above never
+                # runs; MEASURED 2026-10-20: 30/30 live 1.2 sections close exactly on this one.
+                _az_cov = (sec.get('coverage') or {}).get('analyzableDealt')
+                if _sh_ok and _isnum(_az_cov) and abs(_sd - float(_az_cov)) > max(CONTRIB_TOL_ABS, abs(float(_az_cov)) * 1e-6):
+                    problems.append('contribution actor directDamage sum(%.0f) != coverage.analyzableDealt(%.0f) [schema 1.2]'
+                                    % (_sd, _az_cov))
 
 
 
@@ -669,12 +755,24 @@ def _check_coverage_110(d, sec, cv, attributed, problems, cov, is_120=False):
     # the difference is EXACTLY 0 (190,889,625 + 94,717 == 190,984,342), and 0.001% still catches a
     # dropped or double-counted bucket (which moves ~0.05% of a 200M battle, i.e. ~95,000 units).
     st_d = led.get('selfTeamDealt') if is_120 else 0.0
-    if _isnum(az) and _isnum(out_d) and _isnum(td) and (not is_120 or _isnum(st_d)):
+    # R107: totalsDealt is the game's own totals.dealt, which sums DamageDealt over the actors. A 回復反転
+    # hit has no attacker, so the game never books it as dealt by anyone -- it appears in totals.taken only.
+    # Subtracting selfTeam here (what R61 did) reported a gap that WAS the bucket: MEASURED 2026-10-18 on
+    # quest 9999 (battle_9999_20261018_141957) analyzable 4,493,843 + outsideTeam 4,406,566 = 8,900,409 =
+    # totals.dealt exactly, while selfTeam 1,837,481 made the sum 10,737,890 = totals.taken exactly.
+    if _isnum(az) and _isnum(out_d) and _isnum(td):
         _ledger_tol = max(CONTRIB_TOL_ABS, 1e-5 * abs(td))
-        _sum = az + out_d + (st_d if _isnum(st_d) else 0.0)
+        _sum = az + out_d
         if abs(_sum - td) > _ledger_tol:
-            problems.append('contribution ledger identity broken: analyzable(%.0f)+outsideTeam(%.0f)%s != totalsDealt(%.0f)'
-                            % (az, out_d, ('+selfTeam(%.0f)' % st_d) if is_120 else '', td))
+            problems.append('contribution ledger identity broken: analyzable(%.0f)+outsideTeam(%.0f) != totalsDealt(%.0f)'
+                            % (az, out_d, td))
+        else:
+            # The published gap is DERIVED from these same buckets, so a non-zero gap next to a closing
+            # identity means the producer subtracted something the total never contained (R107's bug).
+            _gap = led.get('reconciliationGap')
+            if _isnum(_gap) and abs(_gap) > _ledger_tol:
+                problems.append('contribution ledger: reconciliationGap(%.0f) is not 0 while '
+                                'analyzable+outsideTeam == totalsDealt(%.0f)' % (_gap, td))
         cov['contribution.ledgerDelta'] = _sum - td
     root_un = (d.get('totals') or {}).get('unattributedDamage')
     if _isnum(unk_d) and _isnum(root_un) and not _close(unk_d, root_un):
@@ -697,9 +795,13 @@ def _check_coverage_110(d, sec, cv, attributed, problems, cov, is_120=False):
     root_totals = d.get('totals') or {}
     tk = root_totals.get('taken')
     rd, ru = root_totals.get('dealt'), root_totals.get('unattributedDamage')
-    if _isnum(tk) and _isnum(rd) and _isnum(ru) and not _close(tk, rd + ru):
-        problems.append('totals identity broken: taken(%.0f) != dealt(%.0f)+unattributedDamage(%.0f)'
-                        % (tk, rd, ru))
+    # R107: same-team (回復反転) damage is TAKEN but never DEALT -- the effect has no attacker, so the
+    # game books it in totals.taken only. It therefore belongs on the right-hand side.
+    # MEASURED 2026-10-18 (quest 9999): taken 10,737,890 == dealt 8,900,409 + selfTeam 1,837,481 + 0.
+    _taken_self = st_d if _isnum(st_d) else 0.0
+    if _isnum(tk) and _isnum(rd) and _isnum(ru) and not _close(tk, rd + ru + _taken_self):
+        problems.append('totals identity broken: taken(%.0f) != dealt(%.0f)+unattributedDamage(%.0f)%s'
+                        % (tk, rd, ru, ('+selfTeam(%.0f)' % _taken_self) if _taken_self else ''))
     esum = led.get('eventSumAll')
     if _isnum(esum) and _isnum(tk):
         _esum_tol = max(CONTRIB_TOL_ABS, 1e-5 * abs(tk))
@@ -864,6 +966,262 @@ def _check_taken(d, problems, cov):
         cov['takenBreakdown.unknownHits'] = sec['unknownHits']
 
 
+# R103 (1.7.56): the sampled max-HP (耐久) timeline. Like shieldTrace it publishes no damage -- it is the
+# only durable record of a max-HP change (the game emits no event for a 耐久 buff), and the runtime log is
+# deleted at every launch, so without it "why did this HP% jump" can never be checked after the fact.
+HP_REQUIRED = [('schemaVersion', str), ('method', str), ('intervalMs', int), ('sampledUnits', int),
+               ('units', list)]
+HP_METHOD = 'sampled-maxlife/1'
+HP_UNIT_KEYS = [('key', int), ('name', str), ('firstMax', int), ('lastMax', int), ('unreadable', int),
+                ('dropped', int), ('changes', list)]
+HP_CHANGE_KEYS = [('t', (int, float)), ('from', int), ('to', int), ('delta', int)]
+
+
+def _check_hp(d, problems, cov):
+    """Optional-section validation for the R103 sampled max-HP (耐久) timeline."""
+    sec = d.get('hpTrace')
+    if sec is None:
+        cov['hpTrace'] = 'absent (pre-R103 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('hpTrace is not an object')
+        return
+    if 'error' in sec:
+        problems.append('hpTrace reported an internal error (the export itself is intact): %s'
+                        % str(sec.get('error'))[:200])
+    for name, typ in HP_REQUIRED:
+        if name not in sec:
+            problems.append('hpTrace.%s missing' % name)
+        elif not isinstance(sec[name], typ):
+            problems.append('hpTrace.%s type=%s want=%s' % (name, type(sec[name]).__name__, _tname(typ)))
+    if sec.get('method') != HP_METHOD:
+        problems.append('hpTrace.method=%r (want %s)' % (sec.get('method'), HP_METHOD))
+    cov['hpTrace.schemaVersion'] = sec.get('schemaVersion')
+    v = sec.get('intervalMs')
+    if isinstance(v, int) and not isinstance(v, bool) and v <= 0:
+        problems.append('hpTrace.intervalMs=%r must be positive' % v)
+    units = sec.get('units')
+    if not isinstance(units, list):
+        units = []
+    cov['hpTrace.units'] = len(units)
+    total_changes = 0
+    for i, u in enumerate(units):
+        if not isinstance(u, dict):
+            problems.append('hpTrace.units[%d] is not an object' % i)
+            continue
+        for k, t in HP_UNIT_KEYS:
+            if k not in u:
+                problems.append('hpTrace.units[%d] missing %s' % (i, k))
+            elif not _typ_ok(u[k], t):
+                problems.append('hpTrace.units[%d].%s type=%s want=%s'
+                                % (i, k, type(u[k]).__name__, _tname(t)))
+        for k in ('unreadable', 'dropped'):
+            v = u.get(k)
+            if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+                problems.append('hpTrace.units[%d].%s=%d is negative' % (i, k, v))
+        chs = u.get('changes')
+        if not isinstance(chs, list):
+            chs = []
+        total_changes += len(chs)
+        for j, c in enumerate(chs):
+            if not isinstance(c, dict):
+                problems.append('hpTrace.units[%d].changes[%d] is not an object' % (i, j))
+                continue
+            for k, t in HP_CHANGE_KEYS:
+                if k not in c:
+                    problems.append('hpTrace.units[%d].changes[%d] missing %s' % (i, j, k))
+                elif not _typ_ok(c[k], t):
+                    problems.append('hpTrace.units[%d].changes[%d].%s type=%s want=%s'
+                                    % (i, j, k, type(c[k]).__name__, _tname(t)))
+            # The delta must be the signed difference the two maxima state -- a writer that recorded a
+            # change but mis-signed it would otherwise agree with a broken timeline.
+            fr, to, de = c.get('from'), c.get('to'), c.get('delta')
+            if (isinstance(fr, int) and isinstance(to, int) and isinstance(de, int)
+                    and not isinstance(fr, bool) and not isinstance(to, bool) and not isinstance(de, bool)
+                    and de != to - fr):
+                problems.append('hpTrace.units[%d].changes[%d] delta(%s) != to-from(%s)'
+                                % (i, j, de, to - fr))
+    cov['hpTrace.changes'] = total_changes
+
+
+# R101 (1.7.61): the 技能时间表 (skill activation timeline) as data. This one is not about a missing value:
+# the activation stamps already existed, but only as an in-memory list and as TEXT in the runtime log, and
+# RuntimeLog.Init() deletes that log at every launch -- MEASURED 2026-11-01: a 2,462-hit export carried
+# `atkAddProbe`, `hpTrace`, `shieldTrace` and no row saying WHEN any skill fired, so a timing question about
+# a finished battle could only be answered by reverse-engineering the attack-power ladder. The section is
+# AUDIT ONLY (it publishes no damage), and these checks exist so a file can be read as evidence:
+#   * `n` must equal the length of `t` -- a count that disagrees with its own array is a writing bug;
+#   * `n + merged` must equal `events` -- the fold is never hidden, so a row that swallowed activations has
+#     to say how many, and no activation may vanish between the counter and the stamps;
+#   * `cells` counts the stamps that absorbed a fold, so it can never exceed `merged` (nor `n`);
+#   * consecutive stamps are at least their skill's own cooldown apart by construction (the fold's floor is
+#     0.25 s), so they must be STRICTLY ascending -- two stamps at the same instant would mean the fold did
+#     not run on a real activation;
+#   * every attempt row must have a row with the same identity and the row's `tries` must equal the attempt
+#     count: the tallies are attached to the rows by the same policy call the panel makes, so a mismatch
+#     means the file says "25 failed tries" and the timeline claims none of them.
+SKILLTL_REQUIRED = [('schemaVersion', str), ('method', str), ('cmd', int), ('skl', int), ('tries', int),
+                    ('foreign', int), ('dropped', int), ('droppedAttemptRows', int),
+                    ('clockShift', (int, float)), ('rows', list), ('attemptRows', list)]
+SKILLTL_METHOD = 'skill-activation/1'
+SKILLTL_ROW_KEYS = [('unit', str), ('skill', str), ('kind', str), ('type', int), ('cool', (int, float)),
+                    ('n', int), ('t', list), ('merged', int), ('events', int), ('cells', int),
+                    ('tries', int), ('med', (int, float)), ('ch', list), ('desc', str)]
+SKILLTL_ATTEMPT_KEYS = [('unit', str), ('skill', str), ('kind', str), ('type', int), ('count', int)]
+SKILLTL_COUNTERS = ('cmd', 'skl', 'tries', 'foreign', 'dropped', 'droppedAttemptRows')
+SKILLTL_KIND = {0: '技能', 1: '特殊', 2: '奥义', 3: '自动1', 4: '自动2'}
+#: The writer cuts `desc` at `SkillTimelineProbe.DescChars`; a longer string means the cut was bypassed.
+SKILLTL_DESC_CHARS = 160
+
+
+def _check_skill_timeline(d, problems, cov):
+    """Optional-section validation for the R101 技能时间表 (skill activation) section."""
+    sec = d.get('skillTimeline')
+    if sec is None:
+        cov['skillTimeline'] = 'absent (pre-R101 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('skillTimeline is not an object')
+        return
+    if 'error' in sec:
+        problems.append('skillTimeline reported an internal error (the export itself is intact): %s'
+                        % str(sec.get('error'))[:200])
+    for name, typ in SKILLTL_REQUIRED:
+        if name not in sec:
+            problems.append('skillTimeline.%s missing' % name)
+        elif not _typ_ok(sec[name], typ):
+            problems.append('skillTimeline.%s type=%s want=%s'
+                            % (name, type(sec[name]).__name__, _tname(typ)))
+    if sec.get('method') != SKILLTL_METHOD:
+        problems.append('skillTimeline.method=%r (want %s)' % (sec.get('method'), SKILLTL_METHOD))
+    cov['skillTimeline.schemaVersion'] = sec.get('schemaVersion')
+    for k in SKILLTL_COUNTERS:
+        v = sec.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            problems.append('skillTimeline.%s=%d is negative' % (k, v))
+    sh = sec.get('clockShift')
+    if _isnum(sh) and sh != sh:  # NaN
+        problems.append('skillTimeline.clockShift is NaN')
+
+    rows = sec.get('rows')
+    if not isinstance(rows, list):
+        rows = []
+    cov['skillTimeline.rows'] = len(rows)
+    by_ident = {}
+    stamps_total = 0
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict):
+            problems.append('skillTimeline.rows[%d] is not an object' % i)
+            continue
+        for k, t in SKILLTL_ROW_KEYS:
+            if k not in r:
+                problems.append('skillTimeline.rows[%d] missing %s' % (i, k))
+            elif not _typ_ok(r[k], t):
+                problems.append('skillTimeline.rows[%d].%s type=%s want=%s'
+                                % (i, k, type(r[k]).__name__, _tname(t)))
+        ident = (r.get('unit'), r.get('skill'), r.get('type'))
+        if ident in by_ident:
+            problems.append('skillTimeline.rows[%d] repeats identity %r (rows[%d]): the panel groups by it'
+                            % (i, ident, by_ident[ident]))
+        else:
+            by_ident[ident] = i
+        want_kind = SKILLTL_KIND.get(r.get('type'))
+        if want_kind is not None and r.get('kind') != want_kind:
+            problems.append('skillTimeline.rows[%d].kind=%r but type=%r means %r'
+                            % (i, r.get('kind'), r.get('type'), want_kind))
+        for k in ('n', 'merged', 'cells', 'events', 'tries', 'cool', 'med'):
+            v = r.get(k)
+            if _isnum(v) and v < 0:
+                problems.append('skillTimeline.rows[%d].%s=%s is negative' % (i, k, v))
+        stamps = r.get('t')
+        if not isinstance(stamps, list):
+            stamps = []
+        stamps_total += len(stamps)
+        n, merged, events, cells = r.get('n'), r.get('merged'), r.get('events'), r.get('cells')
+        if isinstance(n, int) and not isinstance(n, bool):
+            if n != len(stamps):
+                problems.append('skillTimeline.rows[%d].n=%d but t has %d stamps' % (i, n, len(stamps)))
+            if isinstance(merged, int) and not isinstance(merged, bool) \
+                    and isinstance(events, int) and not isinstance(events, bool) \
+                    and n + merged != events:
+                problems.append('skillTimeline.rows[%d] %d stamps + %d folded != %d events: an activation '
+                                'went missing between the counter and the stamps' % (i, n, merged, events))
+            if isinstance(cells, int) and not isinstance(cells, bool):
+                if cells > n:
+                    problems.append('skillTimeline.rows[%d].cells=%d > stamps(%d)' % (i, cells, n))
+                if isinstance(merged, int) and not isinstance(merged, bool) and cells > merged:
+                    problems.append('skillTimeline.rows[%d].cells=%d > merged(%d): a cell claims a fold '
+                                    'that the tally says never happened' % (i, cells, merged))
+            if n == 0 and not (isinstance(r.get('tries'), int) and r.get('tries', 0) > 0):
+                problems.append('skillTimeline.rows[%d] has no stamps and no attempts: an empty row is '
+                                'not a finding' % i)
+        prev = None
+        for j, t in enumerate(stamps):
+            if not _isnum(t):
+                problems.append('skillTimeline.rows[%d].t[%d] type=%s' % (i, j, type(t).__name__))
+                continue
+            if t < 0:
+                problems.append('skillTimeline.rows[%d].t[%d]=%s is negative' % (i, j, t))
+            if prev is not None and not (t > prev):
+                problems.append('skillTimeline.rows[%d].t[%d]=%s is not after %s: the fold must keep '
+                                'consecutive stamps at least one cooldown apart' % (i, j, t, prev))
+            prev = t
+        if isinstance(n, int) and not isinstance(n, bool):
+            med = r.get('med')
+            if n >= 2 and _isnum(med) and not med > 0:
+                problems.append('skillTimeline.rows[%d].med=%s with %d stamps: a median gap of zero means '
+                                'the fold published the same instant twice' % (i, med, n))
+            if n < 2 and _isnum(med) and med != 0:
+                problems.append('skillTimeline.rows[%d].med=%s with %d stamps (a single stamp has no gap)'
+                                % (i, med, n))
+        desc = r.get('desc')
+        if isinstance(desc, str):
+            if len(desc) > SKILLTL_DESC_CHARS:
+                problems.append('skillTimeline.rows[%d].desc is %d chars (the writer cuts at %d)'
+                                % (i, len(desc), SKILLTL_DESC_CHARS))
+            if '\n' in desc or '\r' in desc:
+                problems.append('skillTimeline.rows[%d].desc contains a raw line break (the writer folds '
+                                'them to spaces)' % i)
+    cov['skillTimeline.stamps'] = stamps_total
+
+    attempts = sec.get('attemptRows')
+    if not isinstance(attempts, list):
+        attempts = []
+    cov['skillTimeline.attemptRows'] = len(attempts)
+    seen = {}
+    for i, a in enumerate(attempts):
+        if not isinstance(a, dict):
+            problems.append('skillTimeline.attemptRows[%d] is not an object' % i)
+            continue
+        for k, t in SKILLTL_ATTEMPT_KEYS:
+            if k not in a:
+                problems.append('skillTimeline.attemptRows[%d] missing %s' % (i, k))
+            elif not _typ_ok(a[k], t):
+                problems.append('skillTimeline.attemptRows[%d].%s type=%s want=%s'
+                                % (i, k, type(a[k]).__name__, _tname(t)))
+        cnt = a.get('count')
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt < 1:
+            problems.append('skillTimeline.attemptRows[%d].count=%d: the writer never publishes a row '
+                            'with no attempts' % (i, cnt))
+        ident = (a.get('unit'), a.get('skill'), a.get('type'))
+        if ident in seen:
+            problems.append('skillTimeline.attemptRows[%d] repeats identity %r (attemptRows[%d])'
+                            % (i, ident, seen[ident]))
+            continue
+        seen[ident] = i
+        # Every attempt row must be attached to a row, with the SAME count: the tallies are attached by the
+        # policy call the panel also makes, so a mismatch means this file disagrees with the screen.
+        if ident not in by_ident:
+            problems.append('skillTimeline.attemptRows[%d] %r has no row: an attempt tally must be attached '
+                            'to the row it belongs to' % (i, ident))
+            continue
+        row = rows[by_ident[ident]]
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and isinstance(row.get('tries'), int) \
+                and not isinstance(row.get('tries'), bool) and row['tries'] != cnt:
+            problems.append('skillTimeline.attemptRows[%d] count=%d but rows[%d].tries=%d'
+                            % (i, cnt, by_ident[ident], row['tries']))
+
+
 def _check_shield(d, problems, cov):
     """Optional-section validation for the R99 sampled バリア (shield) timeline."""
     sec = d.get('shieldTrace')
@@ -997,6 +1355,121 @@ def _check_shield(d, problems, cov):
         if isinstance(u, dict) and u.get('key') in seen_keys:
             problems.append('shieldTrace.units[%d].key=%r is also listed as blind: a unit that produced a '
                             'reading is not blind' % (i, u.get('key')))
+
+
+def _check_give_raw(d, problems, cov):
+    """Optional-section validation for the R102 raw granted-talent dump (giveTalentRaw)."""
+    sec = d.get('giveTalentRaw')
+    if sec is None:
+        cov['giveTalentRaw'] = 'absent (pre-R102 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('giveTalentRaw is not an object')
+        return
+    for name, typ in GIVERAW_REQUIRED:
+        if name not in sec:
+            problems.append('giveTalentRaw.%s missing' % name)
+        elif not _typ_ok(sec[name], typ):
+            problems.append('giveTalentRaw.%s type=%s want=%s'
+                            % (name, type(sec[name]).__name__, _tname(typ)))
+    if sec.get('method') != GIVERAW_METHOD:
+        problems.append('giveTalentRaw.method=%r (want %s)' % (sec.get('method'), GIVERAW_METHOD))
+    cov['giveTalentRaw.schemaVersion'] = sec.get('schemaVersion')
+    units = sec.get('units')
+    if not isinstance(units, list):
+        units = []
+    cov['giveTalentRaw.units'] = len(units)
+    if isinstance(sec.get('victims'), int) and not isinstance(sec.get('victims'), bool) \
+            and sec['victims'] != len(units):
+        problems.append('giveTalentRaw.victims(%d) != len(units)(%d): the header count and the array '
+                        'disagree' % (sec['victims'], len(units)))
+    for i, u in enumerate(units):
+        if not isinstance(u, dict):
+            problems.append('giveTalentRaw.units[%d] is not an object' % i)
+            continue
+        for k, t in GIVERAW_UNIT_KEYS:
+            if k not in u:
+                problems.append('giveTalentRaw.units[%d] missing %s' % (i, k))
+            elif not _typ_ok(u[k], t):
+                problems.append('giveTalentRaw.units[%d].%s type=%s want=%s'
+                                % (i, k, type(u[k]).__name__, _tname(t)))
+        vs = u.get('variants')
+        if not isinstance(vs, list):
+            continue
+        seen = 0
+        for k, va in enumerate(vs):
+            if not isinstance(va, dict):
+                problems.append('giveTalentRaw.units[%d].variants[%d] is not an object' % (i, k))
+                continue
+            for kk, tt in GIVERAW_VARIANT_KEYS:
+                if kk not in va:
+                    problems.append('giveTalentRaw.units[%d].variants[%d] missing %s' % (i, k, kk))
+                elif not _typ_ok(va[kk], tt):
+                    problems.append('giveTalentRaw.units[%d].variants[%d].%s type=%s want=%s'
+                                    % (i, k, kk, type(va[kk]).__name__, _tname(tt)))
+            for kk, tt in GIVERAW_VARIANT_OPTIONAL:
+                if kk in va and not _typ_ok(va[kk], tt):
+                    problems.append('giveTalentRaw.units[%d].variants[%d].%s type=%s want=%s'
+                                    % (i, k, kk, type(va[kk]).__name__, _tname(tt)))
+            if isinstance(va.get('n'), int) and not isinstance(va.get('n'), bool):
+                seen += va['n']
+            ents = va.get('entries')
+            if not isinstance(ents, list):
+                continue
+            for j, en in enumerate(ents):
+                if not isinstance(en, dict):
+                    problems.append('giveTalentRaw.units[%d].variants[%d].entries[%d] is not an object'
+                                    % (i, k, j))
+                    continue
+                for kk, tt in GIVERAW_ENTRY_KEYS:
+                    if kk not in en:
+                        problems.append('giveTalentRaw.units[%d].variants[%d].entries[%d] missing %s'
+                                        % (i, k, j, kk))
+                    elif not _typ_ok(en[kk], tt):
+                        problems.append('giveTalentRaw.units[%d].variants[%d].entries[%d].%s type=%s want=%s'
+                                        % (i, k, j, kk, type(en[kk]).__name__, _tname(tt)))
+                for kk, tt in GIVERAW_ENTRY_OPTIONAL:
+                    if kk in en and not _typ_ok(en[kk], tt):
+                        problems.append('giveTalentRaw.units[%d].variants[%d].entries[%d].%s type=%s want=%s'
+                                        % (i, k, j, kk, type(en[kk]).__name__, _tname(tt)))
+        cap = u.get('captures')
+        if isinstance(cap, int) and not isinstance(cap, bool) and seen > cap:
+            problems.append('giveTalentRaw.units[%d]: sum(variant.n)(%d) > captures(%d) -- a variant '
+                            'cannot have been seen more times than its list was read' % (i, seen, cap))
+    # R102m: the same-team 伤害代偿 carriers (optional; validated whenever present).
+    shares = sec.get('shares')
+    if shares is not None:
+        if not isinstance(shares, list):
+            problems.append('giveTalentRaw.shares is not an array')
+        else:
+            cov['giveTalentRaw.shares'] = len(shares)
+            for i, sh in enumerate(shares):
+                if not isinstance(sh, dict):
+                    problems.append('giveTalentRaw.shares[%d] is not an object' % i)
+                    continue
+                for k, t in GIVERAW_SHARE_KEYS:
+                    if k not in sh:
+                        problems.append('giveTalentRaw.shares[%d] missing %s' % (i, k))
+                    elif not _typ_ok(sh[k], t):
+                        problems.append('giveTalentRaw.shares[%d].%s type=%s want=%s'
+                                        % (i, k, type(sh[k]).__name__, _tname(t)))
+    # R102n: the signature-deduped same-team 1060 timeline (optional; validated whenever present).
+    stl = sec.get('shareTimeline')
+    if stl is not None:
+        if not isinstance(stl, list):
+            problems.append('giveTalentRaw.shareTimeline is not an array')
+        else:
+            cov['giveTalentRaw.shareTimeline'] = len(stl)
+            for i, v in enumerate(stl):
+                if not isinstance(v, dict):
+                    problems.append('giveTalentRaw.shareTimeline[%d] is not an object' % i)
+                    continue
+                for k, t in GIVERAW_SHARETL_KEYS:
+                    if k not in v:
+                        problems.append('giveTalentRaw.shareTimeline[%d] missing %s' % (i, k))
+                    elif not _typ_ok(v[k], t):
+                        problems.append('giveTalentRaw.shareTimeline[%d].%s type=%s want=%s'
+                                        % (i, k, type(v[k]).__name__, _tname(t)))
 
 
 def _ver_tuple(v):
@@ -1223,6 +1696,7 @@ def check_export(d, name='<mem>'):
         # key is reported -- a wrong type in 5,485 events is one bug, not 5,485 lines.
         calc_seen = {}
         calc_bad = set()
+        calc_identity_bad = False
         shape_done = set()
         for e in ev:
             c = e.get('calc')
@@ -1235,6 +1709,22 @@ def check_export(d, name='<mem>'):
                     calc_bad.add(k)
                     problems.append('calc.%s type=%s want=%s (first hit t=%s)'
                                     % (k, type(c[k]).__name__, _tname(t), e.get('t')))
+            # R108: the exported triple must not contradict itself -- `ratio` is DEFINED as power/attackPower
+            # (CalcRatePolicy), and before R108 the RAW ratio was written next to the CORRECTED attack, which
+            # broke this on 18,214 of 47,149 corpus hits (38.6%). Gated on the version that fixed it so the
+            # historical exports stay readable; reported once per file.
+            if not calc_identity_bad and _ver_tuple(d.get('version', '0')) >= (1, 7, 59):
+                _ap, _rt, _pw = c.get('attackPower'), c.get('ratio'), c.get('power')
+                if _isnum(_ap) and _isnum(_rt) and _isnum(_pw) and _ap > 0 and _pw > 0:
+                    # `ratio` is written with TWO decimals (CalcReconcile: ToString("F2")), so the largest
+                    # honest gap is attackPower*0.005 plus the final rounding step -- measured 1.7.59:
+                    # 3,784/7,574 = 0.49960 -> "0.50" -> 7,574*0.50 = 3,787 (a 3-unit gap that is pure
+                    # rounding, not a contradiction).
+                    _calc_tol = max(2.0, _pw * 1e-4, _ap * 0.005 + 1.0)
+                    if abs(_ap * _rt - _pw) > _calc_tol:
+                        calc_identity_bad = True
+                        problems.append('calc identity broken: attackPower(%d)*ratio(%.2f)=%.1f != power(%d)'
+                                        ' (first hit t=%s)' % (_ap, _rt, _ap * _rt, _pw, e.get('t')))
             # entry SHAPE of the 1.5.0 provenance lists: pinned on the first non-empty one
             for listKey, spec in (('fold', FOLD_STEP_KEYS), ('cancel', CANCEL_STEP_KEYS), ('atkAdd', FOLD_STEP_KEYS)):
                 if listKey in shape_done:
@@ -1310,6 +1800,12 @@ def check_export(d, name='<mem>'):
 
     # R99: the sampled shield timeline (validated whenever present)
     _check_shield(d, problems, cov)
+    _check_hp(d, problems, cov)
+    # R101: the 技能时间表 (skill activation) timeline (validated whenever present)
+    _check_skill_timeline(d, problems, cov)
+
+    # R102: the raw granted-talent dump (validated whenever present)
+    _check_give_raw(d, problems, cov)
 
 
     return problems, missing, cov
@@ -1441,9 +1937,9 @@ def _contrib_fixture_120():
     """R61: the same acceptance sample one contract step later. Same-team damage (the enemy 回復反転
     channel, which schema 1.1 still counted inside analyzableDealt) is now OUT of the pool and carried by
     the ledger's third bucket:
-        totalsDealt 1000 = analyzable 400 + outsideTeam 400 + selfTeam 200
+        totalsDealt 800 = analyzable 400 + outsideTeam 400 (the game's dealt -- selfTeam is NOT in it)
         events 10 = analyzableHits 4 + outsideTeamHits 3 + unknownAttackerHits 2 + selfTeamHits 1
-        eventSumAll 1400 = 400 + 400 + 200 + 400
+        eventSumAll 1400 = 400 + 400 + 200 + 400  (== totals.taken; selfTeam 200 lands HERE)
         attributed 300 + unattributed 100 == analyzable 400
     """
     return {
@@ -1451,11 +1947,11 @@ def _contrib_fixture_120():
         'totalDamage': 400, 'attributedDamage': 300, 'unattributedDamage': 100,
         'coverage': {
             'creditedShare': 0.75, 'unattributedShare': 0.25, 'analyzableDealt': 400,
-            'excludedDamage': 400, 'analysisDamageCoverage': 0.4,
-            'creditCoverageWithinAnalyzed': 0.75, 'overallAttributedCoverage': 0.3, 'hits': 4,
+            'excludedDamage': 400, 'analysisDamageCoverage': 0.5,
+            'creditCoverageWithinAnalyzed': 0.75, 'overallAttributedCoverage': 0.375, 'hits': 4,
         },
         'damageLedger': {
-            'totalsDealt': 1000, 'events': 10, 'analyzableHits': 4, 'outsideTeamHits': 3,
+            'totalsDealt': 800, 'events': 10, 'analyzableHits': 4, 'outsideTeamHits': 3,
             'outsideTeamDealt': 400, 'unknownAttackerHits': 2, 'unknownAttackerDealt': 400,
             'selfTeamHits': 1, 'selfTeamDealt': 200, 'eventSumAll': 1400, 'reconciliationGap': 0,
         },
@@ -1475,6 +1971,11 @@ def _fixture_113():
     d['version'] = '1.7.13'
     d['config'] = {'filterFriendlyFire': False}
     d['contribution'] = _contrib_fixture_120()
+    # R107: under schema 1.2 the same-team bucket is OUT of analyzableDealt, so the game's dealt is
+    # analyzable 400 + outsideTeam 400 = 800, and taken closes as dealt 800 + selfTeam 200 + unattributed
+    # 400 = 1400 (== eventSumAll). The 1.1 numbers in _fixture_178 do not apply here.
+    d['totals']['dealt'] = 800
+    d['totals']['taken'] = 1400
     return d
 
 
@@ -1537,8 +2038,9 @@ def _fixture_178():
     d['atkAdd'] = _atkadd_fixture()
     d['totals']['dealt'] = 1000
     d['totals']['unattributedDamage'] = 400
-    # 1.7.9: the game's own taken accumulator, consistent with dealt+unattributed and with the fixture
-    # ledger's eventSumAll (1400). The checker ties all three together.
+    # 1.7.9: the game's own taken accumulator, consistent with dealt+unattributed (1000 + 400) and with
+    # the fixture ledger's eventSumAll (1400). The checker ties all three together. R107: the 1.2 variant
+    # (_fixture_113) rewrites dealt/taken, because there selfTeam is a separate bucket that `dealt` omits.
     d['totals']['taken'] = 1400
     d['contribution'] = _contrib_fixture_178()
     return d
@@ -1575,6 +2077,78 @@ def _paramowners_fixture():
         'rows': [{'unit': '-1|Alpha', 'owner': 'Lunaris', 'keyOwner': None, 'tgt': 'ATK',
                   'ty': 'Actual', 'val': 300, 'vTgt': 'ATK', 'vTy': 'Actual',
                   'ref': '/refExistenceTime3000', 'firstT': 1.0, 'lastT': 60.0, 'seen': 24}],
+    }
+
+
+def _hp_fixture():
+    return {
+        'schemaVersion': '1.0', 'method': 'sampled-maxlife/1', 'intervalMs': 200, 'sampledUnits': 1,
+        'units': [{'key': 3, 'name': '城塞', 'firstMax': 1000, 'lastMax': 1400, 'unreadable': 0,
+                   'dropped': 0,
+                   'changes': [{'t': 1.6, 'from': 1000, 'to': 1400, 'delta': 400}]}],
+    }
+
+
+def _skilltl_fixture():
+    """R101: a well-formed skillTimeline section -- the shape a 401002-like battle produces: one 奥义 row
+    with a folded burst, and one 自動1 row that was only ever TRIED (25 calls, never executed) and therefore
+    carries no stamp at all."""
+    return {
+        'schemaVersion': '1.0', 'method': 'skill-activation/1',
+        'cmd': 41, 'skl': 1, 'tries': 25, 'foreign': 0, 'dropped': 0, 'droppedAttemptRows': 0,
+        'clockShift': 0.9,
+        'rows': [
+            {'unit': 'ルナリス', 'skill': '水神クタアト', 'kind': '奥义', 'type': 2, 'cool': 40.0,
+             'n': 2, 't': [16.90, 65.20], 'merged': 1, 'events': 3, 'cells': 1, 'tries': 0,
+             'med': 48.30, 'ch': ['skl'], 'desc': '敵1体に攻撃力×5のダメージを与える'},
+            {'unit': 'ルナリス', 'skill': '古代の加護', 'kind': '自动1', 'type': 3, 'cool': 20.0,
+             'n': 0, 't': [], 'merged': 0, 'events': 0, 'cells': 0, 'tries': 25,
+             'med': 0.0, 'ch': ['cmd'], 'desc': ''},
+        ],
+        'attemptRows': [
+            {'unit': 'ルナリス', 'skill': '古代の加護', 'kind': '自动1', 'type': 3, 'count': 25},
+        ],
+    }
+
+
+def _giveraw_fixture():
+    """R102: a well-formed giveTalentRaw section -- the 城塞 case (three 被伤害 entries) that motivated it."""
+    return {
+        'schemaVersion': '1.0', 'method': 'raw-give-list/1',
+        'reads': 24, 'errors': 0, 'entryReadErrors': 0,
+        'chkError': '', 'shareScans': 5, 'shareErrors': 0,
+        'victims': 1, 'victimsDropped': 0, 'variantsDropped': 0, 'entriesDropped': 0,
+        'maxVictims': 48, 'maxEntriesPerVictim': 16,
+        'shares': [{'name': 'T.O.W.E.R.typeR', 'team': 1, 'p': 30, 'active': True,
+                    'n': 5, 'firstT': 5.0, 'lastT': 27.0}],
+        'shareTimeline': [{'n': 40, 'firstT': 2.0, 'lastT': 89.73,
+                           'sig': 'T.O.W.E.R.typeR|1|30|1;T.O.W.E.R.typeR|1|60|0'}],
+        'units': [{
+            'name': '城塞', 'team': 2, 'captures': 6,
+            'variants': [{
+                'n': 6, 'raw': 3, 'firstT': 5.87, 'lastT': 21.27,
+                'entries': [
+                    {'i': 0, 'ty': 1006, 'p0': 30, 'p1': 0, 'p2': 0, 'give': True, 'del': False,
+                     'tt': 3, 'rng': 1, 'tid': 1006, 'act': 2, 'giv': False, 'gidx': 0,
+                     'cond': '', 'craw': 't2032/n1/oGreaterOrEqual/d1;t40000/n1/o/d1',
+                     'chk': True, 'lim': True, 'own': 'ホルテウス', 'ocraw': 't2044/n0/o/d-1',
+                     'tac': 2, 'abk': False, 'rself': False, 'mrange': False, 'srange': False,
+                     'p3': 0, 'apb': False, 'play': True, 'ask': -1},
+                    {'i': 1, 'ty': 1006, 'p0': 60, 'p1': 0, 'p2': 0, 'give': True, 'del': False,
+                     'tt': 1, 'rng': 1, 'tid': 1006, 'act': 0, 'giv': False, 'gidx': 1,
+                     'cond': 'IsFrozen', 'craw': 't3/n1/oGreater/d1',
+                     'chk': False, 'lim': True,
+                     'tac': 0, 'abk': False, 'rself': False, 'mrange': False, 'srange': False,
+                     'p3': 0, 'apb': False, 'play': True, 'ask': -1},
+                    {'i': 2, 'ty': 1006, 'p0': 90, 'p1': 0, 'p2': 0, 'give': True, 'del': False,
+                     'tt': 3, 'rng': 1, 'tid': 1006, 'act': 2, 'giv': False, 'gidx': 2,
+                     'cond': '', 'craw': 't2032/n3/oGreaterOrEqual/d3;t40000/n5/o/d5',
+                     'chk': True, 'lim': True,
+                     'tac': 2, 'abk': False, 'rself': False, 'mrange': False, 'srange': False,
+                     'p3': 0, 'apb': False, 'play': True, 'ask': -1},
+                ],
+            }],
+        }],
     }
 
 
@@ -1653,6 +2227,123 @@ def selftest():
     c_round['contribution']['attributedDamage'] = 2999.0
     c_round['contribution']['unattributedDamage'] = 1.0
     cases.append(('accepts a 1-unit rounding gap in the totals identity', c_round, 0))
+
+    # R102 giveTalentRaw: present -> validated; absent -> accepted (the whole pre-R102 archive stays green).
+    g_ok = _fixture()
+    g_ok['giveTalentRaw'] = _giveraw_fixture()
+    cases.append(('accepts a well-formed giveTalentRaw section', g_ok, 0))
+
+    g_noentry = _fixture()
+    g_noentry['giveTalentRaw'] = _giveraw_fixture()
+    g_noentry['giveTalentRaw']['units'][0]['variants'][0]['entries'][0].pop('tt')
+    cases.append(('REJECTS a giveTalentRaw entry missing its trigger-timing column', g_noentry, 1))
+
+    g_mismatch = _fixture()
+    g_mismatch['giveTalentRaw'] = _giveraw_fixture()
+    g_mismatch['giveTalentRaw']['victims'] = 2
+    cases.append(('REJECTS a giveTalentRaw victims/units mismatch', g_mismatch, 1))
+
+    g_cap = _fixture()
+    g_cap['giveTalentRaw'] = _giveraw_fixture()
+    g_cap['giveTalentRaw']['units'][0]['captures'] = 1
+    cases.append(('REJECTS a giveTalentRaw variant seen more times than the list was read', g_cap, 1))
+
+    g_flag = _fixture()
+    g_flag['giveTalentRaw'] = _giveraw_fixture()
+    g_flag['giveTalentRaw']['units'][0]['variants'][0]['entries'][0]['give'] = 1
+    cases.append(('REJECTS a giveTalentRaw count where a flag belongs', g_flag, 1))
+
+    # R102e/f: `craw`/`chk`/`lim` (entry) and `raw` (variant) are OPTIONAL -- a pre-R102e/f export that
+    # still has the section must keep validating, so their ABSENCE is accepted but a WRONG TYPE is not.
+    g_opt_absent = _fixture()
+    g_opt_absent['giveTalentRaw'] = _giveraw_fixture()
+    for k in ('craw', 'chk', 'lim'):
+        g_opt_absent['giveTalentRaw']['units'][0]['variants'][0]['entries'][0].pop(k)
+    g_opt_absent['giveTalentRaw']['units'][0]['variants'][0].pop('raw')
+    cases.append(('accepts a giveTalentRaw entry/variant without the optional R102e/f columns', g_opt_absent, 0))
+
+    g_badcraw = _fixture()
+    g_badcraw['giveTalentRaw'] = _giveraw_fixture()
+    g_badcraw['giveTalentRaw']['units'][0]['variants'][0]['entries'][0]['craw'] = 5
+    cases.append(('REJECTS a giveTalentRaw condition-operator column of the wrong type', g_badcraw, 1))
+
+    g_badchk = _fixture()
+    g_badchk['giveTalentRaw'] = _giveraw_fixture()
+    g_badchk['giveTalentRaw']['units'][0]['variants'][0]['entries'][0]['chk'] = 1
+    cases.append(('REJECTS a giveTalentRaw game-verdict column of the wrong type', g_badchk, 1))
+
+    g_badraw = _fixture()
+    g_badraw['giveTalentRaw'] = _giveraw_fixture()
+    g_badraw['giveTalentRaw']['units'][0]['variants'][0]['raw'] = 'x'
+    cases.append(('REJECTS a giveTalentRaw raw list count of the wrong type', g_badraw, 1))
+
+    g_badown = _fixture()
+    g_badown['giveTalentRaw'] = _giveraw_fixture()
+    g_badown['giveTalentRaw']['units'][0]['variants'][0]['entries'][0]['own'] = 7
+    cases.append(('REJECTS a giveTalentRaw giver column of the wrong type', g_badown, 1))
+
+    g_badshare = _fixture()
+    g_badshare['giveTalentRaw'] = _giveraw_fixture()
+    g_badshare['giveTalentRaw']['shares'][0]['p'] = 'x'
+    cases.append(('REJECTS a giveTalentRaw share entry of the wrong type', g_badshare, 1))
+
+    g_badstl = _fixture()
+    g_badstl['giveTalentRaw'] = _giveraw_fixture()
+    g_badstl['giveTalentRaw']['shareTimeline'][0]['sig'] = 3
+    cases.append(('REJECTS a giveTalentRaw share-timeline signature of the wrong type', g_badstl, 1))
+
+    hp_ok = _fixture()
+    hp_ok['hpTrace'] = _hp_fixture()
+    cases.append(('accepts a well-formed hpTrace section', hp_ok, 0))
+
+    hp_bad = _fixture()
+    hp_bad['hpTrace'] = _hp_fixture()
+    hp_bad['hpTrace']['units'][0]['changes'][0]['delta'] = 999
+    cases.append(('REJECTS an hpTrace change whose delta contradicts from/to', hp_bad, 1))
+
+    stl_ok = _fixture()
+    stl_ok['skillTimeline'] = _skilltl_fixture()
+    cases.append(('accepts a well-formed skillTimeline section', stl_ok, 0))
+
+    stl_n = _fixture()
+    stl_n['skillTimeline'] = _skilltl_fixture()
+    stl_n['skillTimeline']['rows'][0]['n'] = 3
+    cases.append(('REJECTS a skillTimeline row whose n disagrees with its stamp list', stl_n, 1))
+
+    stl_ev = _fixture()
+    stl_ev['skillTimeline'] = _skilltl_fixture()
+    stl_ev['skillTimeline']['rows'][0]['merged'] = 0
+    cases.append(('REJECTS a skillTimeline row where stamps+merged != events', stl_ev, 1))
+
+    stl_ord = _fixture()
+    stl_ord['skillTimeline'] = _skilltl_fixture()
+    stl_ord['skillTimeline']['rows'][0]['t'] = [65.20, 65.20]
+    cases.append(('REJECTS two skillTimeline stamps at the same instant', stl_ord, 1))
+
+    stl_cells = _fixture()
+    stl_cells['skillTimeline'] = _skilltl_fixture()
+    stl_cells['skillTimeline']['rows'][0]['cells'] = 2
+    cases.append(('REJECTS a skillTimeline cell count above its merged tally', stl_cells, 1))
+
+    stl_orphan = _fixture()
+    stl_orphan['skillTimeline'] = _skilltl_fixture()
+    stl_orphan['skillTimeline']['attemptRows'][0]['skill'] = '別のスキル'
+    cases.append(('REJECTS a skillTimeline attempt row with no row to attach to', stl_orphan, 1))
+
+    stl_tries = _fixture()
+    stl_tries['skillTimeline'] = _skilltl_fixture()
+    stl_tries['skillTimeline']['rows'][1]['tries'] = 5
+    cases.append(('REJECTS a skillTimeline row whose tries disagree with its attempt row', stl_tries, 1))
+
+    stl_desc = _fixture()
+    stl_desc['skillTimeline'] = _skilltl_fixture()
+    stl_desc['skillTimeline']['rows'][0]['desc'] = 'あ' * 200
+    cases.append(('REJECTS a skillTimeline description longer than the writer cut', stl_desc, 1))
+
+    stl_kind = _fixture()
+    stl_kind['skillTimeline'] = _skilltl_fixture()
+    stl_kind['skillTimeline']['rows'][0]['kind'] = '自動1'
+    cases.append(('REJECTS a skillTimeline kind label that contradicts its type', stl_kind, 1))
 
     c_actor = _fixture()
     c_actor['contribution'] = _contrib_fixture()

@@ -339,6 +339,16 @@ public static partial class OverlayUGUI
 		return !string.IsNullOrEmpty(e.Comp) && (e.Comp.Contains("回复反噬") || e.Comp.Contains("反转治疗"));
 	}
 
+	/// <summary>R103: one entry of the merged 承伤明细 timeline. Only the field matching <see cref="Kind"/> is
+	/// set: <see cref="Ev"/> for Dmg/Heal, <see cref="Ch"/> for MaxHp.</summary>
+	private struct TimelineItem
+	{
+		public double T;
+		public DetailPerspective.TimelineKind Kind;
+		public BattleEvent Ev;
+		public HpChange Ch;
+	}
+
 	/// <summary>
 	/// Add a possibly very long composition line as one or more rows, breaking at "·" / "、" so
 	/// nothing is hidden behind the panel edge.
@@ -961,10 +971,15 @@ public static partial class OverlayUGUI
 			// same-named units with INDEPENDENT barriers (measured 2026-10-10: two ポポロット draining 12879
 			// and ~35k separately). Only 承伤明细 shows it: a shield is something the unit TOOK.
 			ShieldTrace shield = null;
-			if (taken && (Plugin.CfgShowShield == null || Plugin.CfgShowShield.Value))
+			HpTrace hpTrace = null;
 			{
 				ActorStats whoActor = FindActor(ds, whoName, whoTeam);
-				if (whoActor != null) ShieldTraceRegistry.TryGet(whoActor.Key, out shield);
+				if (taken && (Plugin.CfgShowShield == null || Plugin.CfgShowShield.Value) && whoActor != null)
+					ShieldTraceRegistry.TryGet(whoActor.Key, out shield);
+				// R103: the selected unit's max-HP (耐久) timeline, or null when it never changed. 承伤明细
+				// only -- the merged timeline is the taken page's (see DetailPerspective.TimelineShowsExtras).
+				if (DetailPerspective.TimelineShowsExtras(taken) && whoActor != null)
+					HpTraceRegistry.TryGet(whoActor.Key, out hpTrace);
 			}
 
 			// ---- 0) counterparty filter (F7 / Shift+F7) ----
@@ -1117,16 +1132,37 @@ public static partial class OverlayUGUI
 			// The list used to stop after 60 entries ("其余 N 条已省略"), which silently hid everything
 			// after the first minute of a long fight. Now every entry of the selected window is shown and
 			// ← / → move the window, so no record is dropped.
-			double maxT = 0.0;
-			int listTotal = 0;
+			// R103: in 承伤明细 the list is a MERGED timeline -- the damage the unit TOOK, the heals it
+			// RECEIVED, and the changes of its max HP (耐久) -- ordered by (time, kind). 输出明细 keeps the
+			// plain damage list; TimelineShowsExtras gates the two extras in (see Ui/DetailPerspective.cs).
+			// The F7 filter narrows the DAMAGE rows only: a heal and a max-HP change have no damage source,
+			// so they stay visible whatever the filter says.
+			List<TimelineItem> merged = new List<TimelineItem>();
 			foreach (var e in ds.Events)
 			{
-				if (!DetailPerspective.SubjectMatches(e, whoName, whoTeam, taken)) continue;
-				if (!DetailPerspective.CounterpartyMatches(e, _victimFilter, taken)) continue;   // F7 filter
-				if (IsHealLike(e)) continue;
-				listTotal++;
-				if (e.T > maxT) maxT = e.T;
+				if (e.Type == "dmg" && !IsHealLike(e))
+				{
+					if (!DetailPerspective.SubjectMatches(e, whoName, whoTeam, taken)) continue;
+					if (!DetailPerspective.CounterpartyMatches(e, _victimFilter, taken)) continue;   // F7 filter
+					merged.Add(new TimelineItem { T = e.T, Kind = DetailPerspective.TimelineKind.Dmg, Ev = e });
+				}
+				else if (e.Type == "heal" && DetailPerspective.TimelineShowsExtras(taken))
+				{
+					if (e.Victim != whoName) continue;
+					if (e.VictimTeam != 0 && e.VictimTeam != whoTeam) continue;
+					merged.Add(new TimelineItem { T = e.T, Kind = DetailPerspective.TimelineKind.Heal, Ev = e });
+				}
 			}
+			if (DetailPerspective.TimelineShowsExtras(taken) && hpTrace != null)
+			{
+				var chs = hpTrace.Changes;
+				for (int i = 0; i < chs.Count; i++)
+					merged.Add(new TimelineItem { T = chs[i].T, Kind = DetailPerspective.TimelineKind.MaxHp, Ch = chs[i] });
+			}
+			merged.Sort((a, b) => a.T != b.T ? a.T.CompareTo(b.T) : ((int)a.Kind).CompareTo((int)b.Kind));
+			double maxT = 0.0;
+			for (int i = 0; i < merged.Count; i++) if (merged[i].T > maxT) maxT = merged[i].T;
+			int listTotal = merged.Count;
 			int pages = (int)(maxT / DetailPageSeconds) + 1;
 			if (pages < 1) pages = 1;
 			if (_detailPage < 0) _detailPage = 0;
@@ -1134,14 +1170,7 @@ public static partial class OverlayUGUI
 			double pageLo = _detailPage * DetailPageSeconds;
 			double pageHi = pageLo + DetailPageSeconds;
 			int pageN = 0;
-			foreach (var e in ds.Events)
-			{
-				if (!DetailPerspective.SubjectMatches(e, whoName, whoTeam, taken)) continue;
-				if (!DetailPerspective.CounterpartyMatches(e, _victimFilter, taken)) continue;   // F7 filter
-				if (IsHealLike(e)) continue;
-				if (e.T < pageLo || e.T >= pageHi) continue;
-				pageN++;
-			}
+			for (int i = 0; i < merged.Count; i++) if (merged[i].T >= pageLo && merged[i].T < pageHi) pageN++;
 			// ---- target selector ----
 			// The selectable targets, with their own counts, so the filter is discoverable without
 			// documentation: the marked entry is the active one (F7 = next, Shift+F7 = previous).
@@ -1159,7 +1188,7 @@ public static partial class OverlayUGUI
 			AddWrapped(rows, selSb.ToString(), filtered ? HeaderColor : DimColor, 16f, 118);
 			rows.Add(new RowDef
 			{
-				Text = "—— 逐条" + DetailPerspective.AmountWord(taken) + "(每页 20 秒;←/→ 翻页,滚轮/PgUp·PgDn 滚动)——",
+				Text = DetailPerspective.TimelineHeader(taken),
 				Color = DimColor, Height = 16f
 			});
 			// R82: the detail view's own keys, clickable. They used to be the pinned bar's tail (see the
@@ -1187,13 +1216,32 @@ public static partial class OverlayUGUI
 					Color = WarnColor, Height = 16f
 				});
 			int shown = 0;
-			foreach (var e in ds.Events)
+			for (int ti = 0; ti < merged.Count; ti++)
 			{
-				if (!DetailPerspective.SubjectMatches(e, whoName, whoTeam, taken)) continue;
-				if (!DetailPerspective.CounterpartyMatches(e, _victimFilter, taken)) continue;   // F7 filter
-				if (IsHealLike(e)) continue;
-				if (e.T < pageLo || e.T >= pageHi) continue;
+				TimelineItem it = merged[ti];
+				if (it.T < pageLo || it.T >= pageHi) continue;
 				shown++;
+				if (it.Kind == DetailPerspective.TimelineKind.MaxHp)
+				{
+					rows.Add(new RowDef
+					{
+						Text = DetailPerspective.MaxHpLine(shown, BattleTime.Hit(it.T), it.Ch.OldMax, it.Ch.NewMax),
+						Color = NeutralColor, Height = 16f
+					});
+					continue;
+				}
+				if (it.Kind == DetailPerspective.TimelineKind.Heal)
+				{
+					BattleEvent he = it.Ev;
+					rows.Add(new RowDef
+					{
+						Text = DetailPerspective.HealLine(shown, BattleTime.Hit(he.T), he.Attacker, he.Amount,
+							string.IsNullOrEmpty(he.Attacker) || he.Attacker == "?"),
+						Color = HealColor, Height = 16f
+					});
+					continue;
+				}
+				BattleEvent e = it.Ev;
 				string stTag = StatusDeltaProbe.Tag(e);
 				bool stOwn = StatusDeltaProbe.IsOwnInfliction(e);
 				string stApp = StatusDeltaProbe.Appliers(e);
