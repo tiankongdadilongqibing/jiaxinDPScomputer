@@ -18,7 +18,10 @@ import argparse, io, os, re, sys, tempfile
 FILES = [
 	r'D:\dmmplayer\rlyehshoujotaix_cl\_dpsm_work\SESSION-STATE.md',
 	r'D:\dmmplayer\rlyehshoujotaix_cl\_dpsm_work\ARCHITECTURE.md',
+	r'D:\dmmplayer\rlyehshoujotaix_cl\_dpsm_work\POWER-FORMULA.md',
 	r'D:\dmmplayer\rlyehshoujotaix_cl\_dpsm_work\HANDOFF.md',
+	# 2026-11-01:上一会话上下文卡死后的接续交接(R111 未收尾)
+	r'D:\dmmplayer\rlyehshoujotaix_cl\_dpsm_work\HANDOFF-2026-11-01-NEXT-SESSION.md',
 	r'D:\dmmplayer\rlyehshoujotaix_cl\DpsMeter-文档索引.md',
 	r'D:\dmmplayer\rlyehshoujotaix_cl\DpsMeter-使用说明-完整版.txt',
 

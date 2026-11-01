@@ -1,93 +1,97 @@
 ====================================================================================================
-FILE battle_401001_20261011_101851__B-20261011-021851-E77824D7AF9D4126-001.json   version=1.7.50
+FILE battle_9999_20261031_214106__B-20261031-133149-48BA56C5A3D840CA-006.json   version=1.7.60
   missing required : none
-  type problems    : contribution.actors[key=8] identity broken: base+self+received(256732) != direct(257047)
+  type problems    : none
   coverage         :
-      calc.absorbed                15
-      calc.applied                 2528
-      calc.atkAdd                  2424
-      calc.attackPower             2528
-      calc.attrMult                2528
-      calc.base                    2528
-      calc.critDamageRate          2441
-      calc.critRate                2233
-      calc.dealtMult               2528
-      calc.defense                 553
-      calc.defenseKind             553
-      calc.effectId                2528
-      calc.effectiveDefense        553
-      calc.fold                    2291
-      calc.givenFoldOn             2528
-      calc.hitType                 2528
-      calc.knownMult               2528
-      calc.madnessOn               1125
-      calc.madnessRatio            1125
-      calc.minRule                 22
-      calc.pair                    2528
-      calc.pairCorroborated        2528
-      calc.pairTrusted             2528
-      calc.penetration             1683
-      calc.power                   2528
-      calc.ratio                   2528
-      calc.residual                2528
-      calc.takenMult               2528
-      calc.theory                  2528
-      calc.valueMatches            2528
-      calc.vicBlockCount           2528
-      calc.vicBlocking             2528
-      calc.vicBuffs                2528
-      calc.vicExtra                2528
-      calc.vicExtraText            17
-      calc.vicGive                 2528
-      calc.vicGiveApplied          1130
-      calc.vicGiveText             1130
-      calc.vicUnitBlocking         2528
-      calc.victimMadnessOn         7
-      calc.victimStatuses          17
-      contribution.actors          10
-      contribution.analysisDamageCoverage 0.9985
-      contribution.attributedDamage 116509336.5444
-      contribution.creditedShare   0.999959
+      calc.absorbed                2
+      calc.applied                 108
+      calc.atkAdd                  100
+      calc.attackPower             108
+      calc.attrMult                108
+      calc.base                    108
+      calc.critDamageRate          108
+      calc.critRate                70
+      calc.dealtMult               108
+      calc.defense                 98
+      calc.defenseKind             98
+      calc.effectId                108
+      calc.effectiveDefense        98
+      calc.fold                    98
+      calc.givenFoldOn             108
+      calc.hitType                 108
+      calc.knownMult               108
+      calc.pair                    108
+      calc.pairCorroborated        108
+      calc.pairTrusted             108
+      calc.penetration             42
+      calc.power                   108
+      calc.ratio                   108
+      calc.residual                108
+      calc.takenMult               108
+      calc.theory                  108
+      calc.valueMatches            108
+      calc.vicBlockCount           108
+      calc.vicBlocking             108
+      calc.vicBuffs                108
+      calc.vicExtra                108
+      calc.vicExtraText            99
+      calc.vicGive                 108
+      calc.vicGiveApplied          9
+      calc.vicGiveText             9
+      calc.vicUnitBlocking         108
+      calc.victimStatuses          71
+      contribution.actors          9
+      contribution.analysisDamageCoverage 0.3294
+      contribution.attributedDamage 576112.8547
+      contribution.creditedShare   0.76887
       contribution.damageLedger.gap 0.0
       contribution.ledgerDelta     0.0
       contribution.ledgerVsGameTaken 0.0
-      contribution.links           30
-      contribution.rules           50
+      contribution.links           6
+      contribution.rules           12
       contribution.schemaVersion   1.2
-      contribution.totalDamage     116514171.0
-      contribution.unattributedDamage 4834.4556
-      ev.atkKey                    2567
-      ev.calc                      2528
+      contribution.totalDamage     749298.0
+      contribution.unattributedDamage 173185.1453
+      ev.atkKey                    122
+      ev.calc                      108
       ev.critObserved              0
-      ev.factId                    2528
-      ev.hitMatch                  2528
-      ev.vicKey                    2647
-      events                       2647
-      factCoverage.dmg             2529
-      factCoverage.withFact        2528
-      factCoverage.withLiveState   2528
-      facts.classes                123
-      facts.hitsSum                2528
-      facts.liveClasses            123
-      hitDetail.matchExact         79
-      hitDetail.matchNone          1
-      hitDetail.matchPair          2447
-      hitDetail.matchRejected      2
-      hitDetail.produced           2794
-      shieldTrace.absorbs          69
-      shieldTrace.blindUnits       0
-      shieldTrace.schemaVersion    1.0
-      shieldTrace.units            7
-      takenBreakdown.actors        260
+      ev.factId                    108
+      ev.hitMatch                  101
+      ev.vicKey                    122
+      events                       122
+      factCoverage.dmg             109
+      factCoverage.withFact        108
+      factCoverage.withLiveState   108
+      facts.classes                87
+      facts.hitsSum                108
+      facts.liveClasses            87
+      giveTalentRaw.schemaVersion  1.0
+      giveTalentRaw.shareTimeline  2
+      giveTalentRaw.shares         4
+      giveTalentRaw.units          6
+      hitDetail.matchExact         1
+      hitDetail.matchNone          8
+      hitDetail.matchPair          100
+      hitDetail.matchRejected      0
+      hitDetail.produced           133
+      hpTrace.changes              12
+      hpTrace.schemaVersion        1.0
+      hpTrace.units                11
+      shieldTrace.absorbs          6
+      shieldTrace.blindUnits       3
+      shieldTrace.schemaVersion    1.1
+      shieldTrace.units            8
+      skillTimeline                absent (pre-R101 export)
+      takenBreakdown.actors        6
       takenBreakdown.friendlyHits  0
-      takenBreakdown.hits          2529
-      takenBreakdown.nominal       122587137
+      takenBreakdown.hits          109
+      takenBreakdown.nominal       2346647
       takenBreakdown.schemaVersion 1.1
       takenBreakdown.unknownHits   0
-      timeline.resistChanges       4
-      timeline.rowCount            5
-      timeline.statusChanges       1
-      version                      1.7.50
-  VERDICT          : 1 PROBLEM(S)
+      timeline.resistChanges       0
+      timeline.rowCount            9
+      timeline.statusChanges       9
+      version                      1.7.60
+  VERDICT          : OK
 ====================================================================================================
-TOTAL PROBLEMS: 1
+TOTAL PROBLEMS: 0

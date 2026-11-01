@@ -12,8 +12,31 @@ PASS REJECTS a contribution section missing method        caught=1  [contributio
 PASS REJECTS a non-numeric actor credit                   caught=1  [contribution.actors[].totalCredit type=str]
 PASS REJECTS a broken attributed+unattributed=total identity caught=1  [contribution identity broken: attributed(2900)+unattributed(0) != total(3000)]
 PASS accepts a 1-unit rounding gap in the totals identity caught=0
+PASS accepts a well-formed giveTalentRaw section          caught=0
+PASS REJECTS a giveTalentRaw entry missing its trigger-timing column caught=1  [giveTalentRaw.units[0].variants[0].entries[0] missing tt]
+PASS REJECTS a giveTalentRaw victims/units mismatch       caught=1  [giveTalentRaw.victims(2) != len(units)(1): the header count and the array disagree]
+PASS REJECTS a giveTalentRaw variant seen more times than the list was read caught=1  [giveTalentRaw.units[0]: sum(variant.n)(6) > captures(1) -- a variant cannot have been seen more times than its list was read]
+PASS REJECTS a giveTalentRaw count where a flag belongs   caught=1  [giveTalentRaw.units[0].variants[0].entries[0].give type=int want=bool]
+PASS accepts a giveTalentRaw entry/variant without the optional R102e/f columns caught=0
+PASS REJECTS a giveTalentRaw condition-operator column of the wrong type caught=1  [giveTalentRaw.units[0].variants[0].entries[0].craw type=int want=str]
+PASS REJECTS a giveTalentRaw game-verdict column of the wrong type caught=1  [giveTalentRaw.units[0].variants[0].entries[0].chk type=int want=bool]
+PASS REJECTS a giveTalentRaw raw list count of the wrong type caught=1  [giveTalentRaw.units[0].variants[0].raw type=str want=int]
+PASS REJECTS a giveTalentRaw giver column of the wrong type caught=1  [giveTalentRaw.units[0].variants[0].entries[0].own type=int want=str]
+PASS REJECTS a giveTalentRaw share entry of the wrong type caught=1  [giveTalentRaw.shares[0].p type=str want=int]
+PASS REJECTS a giveTalentRaw share-timeline signature of the wrong type caught=1  [giveTalentRaw.shareTimeline[0].sig type=int want=str]
+PASS accepts a well-formed hpTrace section                caught=0
+PASS REJECTS an hpTrace change whose delta contradicts from/to caught=1  [hpTrace.units[0].changes[0] delta(999) != to-from(400)]
+PASS accepts a well-formed skillTimeline section          caught=0
+PASS REJECTS a skillTimeline row whose n disagrees with its stamp list caught=2  [skillTimeline.rows[0].n=3 but t has 2 stamps; skillTimeline.rows[0] 3 stamps + 1 folded != 3 events: an activation went missing between the counter and the stamps]
+PASS REJECTS a skillTimeline row where stamps+merged != events caught=2  [skillTimeline.rows[0] 2 stamps + 0 folded != 3 events: an activation went missing between the counter and the stamps; skillTimeline.rows[0].cells=1 > merged(0): a cell claims a fold that the tally says never happened]
+PASS REJECTS two skillTimeline stamps at the same instant caught=1  [skillTimeline.rows[0].t[1]=65.2 is not after 65.2: the fold must keep consecutive stamps at least one cooldown apart]
+PASS REJECTS a skillTimeline cell count above its merged tally caught=1  [skillTimeline.rows[0].cells=2 > merged(1): a cell claims a fold that the tally says never happened]
+PASS REJECTS a skillTimeline attempt row with no row to attach to caught=1  [skillTimeline.attemptRows[0] ('ルナリス', '別のスキル', 3) has no row: an attempt tally must be attached to the row it belongs to]
+PASS REJECTS a skillTimeline row whose tries disagree with its attempt row caught=1  [skillTimeline.attemptRows[0] count=25 but rows[1].tries=5]
+PASS REJECTS a skillTimeline description longer than the writer cut caught=1  [skillTimeline.rows[0].desc is 200 chars (the writer cuts at 160)]
+PASS REJECTS a skillTimeline kind label that contradicts its type caught=1  [skillTimeline.rows[0].kind='自動1' but type=2 means '奥义']
 PASS REJECTS a broken per-actor base+self+assist=total identity caught=1  [contribution.actors[key=2] identity broken: base+self+assist(1) != total(1000)]
-PASS REJECTS a broken per-actor base+self+received=direct identity (1.2) caught=1  [contribution.actors[key=1] identity broken: base+self+received(1800) != direct(400)]
+PASS REJECTS a broken per-actor base+self+received=direct identity (1.2) caught=1  [contribution.actors[key=1] credits exceed the damage: base+self+received(1800) > direct(400)]
 PASS REJECTS an actor without receivedAssist              caught=1  [contribution.actors[] entry missing receivedAssist]
 PASS REJECTS a broken credited+unattributed share identity caught=1  [contribution share identity broken: credited+unattributed = 1.200000000]
 PASS REJECTS a degraded contribution error stub           caught=8  [contribution reported an internal error (the export itself is intact): NullReferenceException: boom; contribution.totalDamage missing; contribution.attributedDamage missing]
@@ -76,8 +99,8 @@ PASS accepts a 1.7.12 export stating filterFriendlyFire   caught=0
 PASS REJECTS a 1.7.12 export without its config block     caught=1  [root.config (since 1.7.12)]
 PASS REJECTS a non-boolean filterFriendlyFire             caught=1  [config.filterFriendlyFire type=str want=bool]
 PASS accepts a well-formed 1.2 section (selfTeam bucket in the ledger) caught=0
-PASS REJECTS a 1.2 ledger without the selfTeam bucket     caught=1  [contribution.damageLedger.selfTeamDealt missing [schema 1.2]]
-PASS REJECTS a 1.2 ledger whose buckets do not reach totalsDealt caught=1  [contribution ledger identity broken: analyzable(400)+outsideTeam(400)+selfTeam(10) != totalsDealt(1000)]
+PASS REJECTS a 1.2 ledger without the selfTeam bucket     caught=2  [contribution.damageLedger.selfTeamDealt missing [schema 1.2]; totals identity broken: taken(1400) != dealt(800)+unattributedDamage(400)]
+PASS REJECTS a 1.2 ledger whose buckets do not reach totalsDealt caught=1  [totals identity broken: taken(1400) != dealt(800)+unattributedDamage(400)+selfTeam(10)]
 PASS REJECTS a 1.2 ledger whose hit buckets do not reach events caught=1  [contribution ledger hit identity broken: events(10) != analyzable(4)+outsideTeam(3)+unknown(2)+selfTeam(7)]
 PASS REJECTS a 1.2 actor without the excluded same-team amount caught=1  [contribution.actors[] entry missing friendly]
 PASS accepts a 1.7.14 export carrying hitDetail.matchRejected caught=0
@@ -89,5 +112,5 @@ PASS accepts a 1.7.13 calc with the pre-R62 bucketing     caught=0
 PASS accepts a 1.2 actor with more same-team hits than in-pool hits caught=0
 PASS REJECTS a 1.1 actor whose friendlyHits exceed its hits caught=1  [contribution.actors[key=1] friendlyHits(9) > hits(5)]
 PASS REJECTS a 1.2 section whose actor hits do not sum to the ledger caught=1  [contribution actor hits sum(9) != damageLedger.analyzableHits(4) [schema 1.2]]
-PASS REJECTS a 1.2 section whose directDamage does not sum to analyzableDealt caught=1  [contribution.actors[key=1] identity broken: base+self+received(400) != direct(999)]
+PASS REJECTS a 1.2 section whose directDamage does not sum to analyzableDealt caught=1  [contribution actor directDamage sum(999) != coverage.analyzableDealt(400) [schema 1.2]]
 PASS accepts a 1.1 actor whose directDamage the old formula cannot close caught=0
