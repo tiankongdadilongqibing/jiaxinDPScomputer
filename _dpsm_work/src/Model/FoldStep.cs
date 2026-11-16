@@ -69,6 +69,31 @@ public sealed class FoldStep
 	/// </summary>
 	public string ByUnit;
 
+	/// <summary>
+	/// R113 probe (2026-11-16): for a granted ("given") step only, the entry's own copy index
+	/// (`Talent.GetGiveIndex()`), the verbatim trigger-condition text that let it through
+	/// (`GiveTalent(1)`, …) and the Talent/TalentData pointers.
+	///
+	/// WHY. The weekly arena rule arrives on EVERY unit as the SAME 被伤害-50% entry twice -- one with
+	/// condition `GiveTalent(1)` / give index 1, one with `GiveTalent(2)` / give index 2, both passing the
+	/// game's own `Check`. The fold multiplies both (0.5 x 0.5 = 0.25) while the game's damage uses one
+	/// (measured: residual is exactly 2.000 on 1,852 hits of 12 battles, and dropping one copy returns 832
+	/// of them to 1.000). The fix needs a dedupe KEY, and the key has to be decided from data: these
+	/// fields are what next session's export carries. They are written only on kind=="given" steps and
+	/// only when read; no published number depends on them.
+	/// </summary>
+	public int GiveIndex = -1;
+
+	/// <summary>R113 probe: the granted entry's trigger-condition text, e.g. "GiveTalent(1)". Empty when
+	/// unreadable or not a given step.</summary>
+	public string Cond;
+
+	/// <summary>R113 probe: `Talent.Pointer` (the grant instance) and `TalentData.Pointer` (the master
+	/// row) as decimal strings -- the only per-run identity that says whether two list entries are two
+	/// copies of ONE row or two different rules that happen to carry the same value. 0 = unreadable.</summary>
+	public long TalentPtr;
+	public long TalentDataPtr;
+
 	/// <summary>Compact JSON, built by hand like the rest of the export.</summary>
 	public void AppendJson(System.Text.StringBuilder sb)
 	{
@@ -88,6 +113,13 @@ public sealed class FoldStep
 		// 1.5.4: conditional on purpose -- a byUnit on every text fold would be dead weight.
 		if (!string.IsNullOrEmpty(ByUnit))
 			sb.Append(",\"byUnit\":\"").Append(DpsMeter.JsonText.Str(ByUnit)).Append('"');
+		// R113 probe: only on granted steps, and only when read. `gi` is the copy index, `cond` the
+		// verbatim condition, `tptr`/`tdptr` the two object identities. Nothing reads them back in-game.
+		if (GiveIndex >= 0) sb.Append(",\"gi\":").Append(GiveIndex);
+		if (!string.IsNullOrEmpty(Cond))
+			sb.Append(",\"cond\":\"").Append(DpsMeter.JsonText.Str(Cond)).Append('"');
+		if (TalentPtr != 0) sb.Append(",\"tptr\":").Append(TalentPtr);
+		if (TalentDataPtr != 0) sb.Append(",\"tdptr\":").Append(TalentDataPtr);
 		sb.Append('}');
 	}
 }
@@ -212,7 +244,8 @@ public sealed class FoldContext
 	/// <summary>Record one folded factor. <paramref name="origin"/> must be a stable id.
 	/// 1.5.4: <paramref name="byUnit"/> optionally names the unit the factor traces to (giver of a
 	/// granted modifier, applier of 狂気); null when the channel has no unit or the read failed.</summary>
-	public void Add(string side, string kind, string origin, double factor, string label, string byUnit = null)
+	public void Add(string side, string kind, string origin, double factor, string label, string byUnit = null,
+		int giveIndex = -1, string cond = null, long talentPtr = 0, long talentDataPtr = 0)
 	{
 		if (Steps.Count >= MaxSteps) { StepsDropped++; return; }
 		Steps.Add(new FoldStep
@@ -222,7 +255,13 @@ public sealed class FoldContext
 			Origin = origin,
 			Factor = factor,
 			Label = label,
-			ByUnit = byUnit
+			ByUnit = byUnit,
+			// R113 probe: the granted-entry identity, for the duplicate-copy decision. Passed as
+			// optionals so every existing call site keeps its arithmetic and its JSON unchanged.
+			GiveIndex = giveIndex,
+			Cond = cond,
+			TalentPtr = talentPtr,
+			TalentDataPtr = talentDataPtr
 		});
 	}
 

@@ -438,6 +438,9 @@ public static partial class CompositionProbe
 		text = null;
 		double mult = 1.0;
 		var sb = new StringBuilder(64);
+		// R113 probe: (type/value -> first give index) for THIS hit, plus "this hit folded a duplicate".
+		var appliedCopies = new System.Collections.Generic.Dictionary<string, int>(4);
+		bool dupThisHit = false;
 		// R102 (步骤 C): the switch lives in the config so a regression can be isolated without a rebuild.
 		GivenConditionOn = Plugin.CfgGivenCondition == null || Plugin.CfgGivenCondition.Value;
 		try
@@ -568,8 +571,38 @@ public static partial class CompositionProbe
 						mult *= f;
 						applied++;
 						if (measure) GivenApplied++;
+						// R113 probe: the granted entry's own identity, carried on the fold step so the next
+						// session's export can decide the dedupe key from DATA instead of from this comment.
+						// Read in its own guards: a failed read leaves the key at "unreadable" (-1 / 0), it
+						// never changes the arithmetic above.
+						int gi = -1;
+						string gcond = null;
+						long gtptr = 0, gtdptr = 0;
+						if (measure || ctx != null)
+						{
+							try { gi = t.GetGiveIndex(); } catch { }
+							try { gtptr = t.Pointer.ToInt64(); } catch { }
+						}
 						if (ctx != null)
-							ctx.Add("vic", "given", grantedOrigin, f, grantedLabel, byUnit);
+						{
+							try { if (td != null) gtdptr = td.Pointer.ToInt64(); } catch { }
+							gcond = GivenCondText(t, gtptr);
+							ctx.Add("vic", "given", grantedOrigin, f, grantedLabel, byUnit,
+								gi, gcond, gtptr, gtdptr);
+						}
+						if (measure)
+						{
+							// Same (type, value) applied twice in ONE hit: the shape the arena rule produces.
+							int firstGi;
+							if (appliedCopies.TryGetValue(tkey, out firstGi))
+							{
+								dupThisHit = true;
+								if (gi < 0 || firstGi < 0) GivenDupUnreadGi++;
+								else if (gi == firstGi) GivenDupSameGi++;
+								else GivenDupDiffGi++;
+							}
+							else appliedCopies[tkey] = gi;
+						}
 					}
 					if (sb.Length > 0) sb.Append('、');
 					if (wantType == 1006)
@@ -579,6 +612,9 @@ public static partial class CompositionProbe
 				}
 				catch { if (measure) GivenErrors++; }
 			}
+			// R113 probe: one increment per HIT that folded the same (type, value) twice, so the counter
+			// and the per-hit fold rows agree on the unit (hits, not entries).
+			if (measure && dupThisHit) GivenDupHits++;
 			// R102 (步骤 C): the -30%/-60% tiers are NOT 1006 entries on the victim -- MEASURED they are a
 			// same-team `1060 伤害代偿` substituted by an ally (`T.O.W.E.R.typeR`), selected by that ally's
 			// `IsOverSkillActivated`. Fold the tier the ally currently selects (cached per team; the scan is
@@ -606,6 +642,25 @@ public static partial class CompositionProbe
 		}
 		catch { if (measure) GivenErrors++; }
 		return mult;
+	}
+
+	/// <summary>
+	/// R113 probe: the granted entry's trigger-condition text ("GiveTalent(1)", …), cached per Talent
+	/// pointer. `AbilityRoster.CondText` builds a string; the condition object is fixed per talent, so one
+	/// read per talent per battle is enough. Bounded like every other probe cache, and a failed read is an
+	/// empty string, never an exception into the fold.
+	/// </summary>
+	private static readonly System.Collections.Generic.Dictionary<long, string> _givenCondCache =
+		new System.Collections.Generic.Dictionary<long, string>(32);
+
+	private static string GivenCondText(Talent t, long ptr)
+	{
+		string s;
+		if (ptr != 0 && _givenCondCache.TryGetValue(ptr, out s)) return s;
+		try { s = AbilityRoster.CondText(t.m_triggerCondition); } catch { s = ""; }
+		if (s == null) s = "";
+		if (ptr != 0 && _givenCondCache.Count < 256) _givenCondCache[ptr] = s;
+		return s;
 	}
 
 	// ---- self-report: every read either succeeds or is counted, never swallowed ----
@@ -637,6 +692,24 @@ public static partial class CompositionProbe
 	internal static int GivenPassive;
 	/// <summary>Attacker-side clauses parked on the granted-talent channel (see JudgeClause).</summary>
 	internal static int GivenClauseDeferred;
+
+	/// <summary>
+	/// R113 probe (2026-11-16): HITS on which the SAME (被伤害 type, value) entry folded TWICE, split by
+	/// whether the two entries carried the same give index or different ones.
+	///
+	/// WHY. The weekly arena rule registers 被伤害-50% on every unit twice -- give index 1 with condition
+	/// `GiveTalent(1)`, give index 2 with `GiveTalent(2)` -- and the game's damage uses ONE of them
+	/// (measured: residual exactly 2.000; see FoldStep.GiveIndex). The fix has to know whether the
+	/// duplicate shape is "same copy index" (which in the older 1006/-10 case DID stack: 1.1^2) or
+	/// "different copy index" (which does not). These counters answer the scale; the per-hit fold rows
+	/// carry the key material (gi / cond / tptr / tdptr).
+	/// </summary>
+	internal static int GivenDupHits;
+	internal static int GivenDupSameGi;
+	internal static int GivenDupDiffGi;
+	/// <summary>Duplicate hits where at least one give index could not be read (0 = unreadable).</summary>
+	internal static int GivenDupUnreadGi;
+
 
 	/// <summary>1.3.6: granted entries dropped because this hit's global-rule path already counted them.</summary>
 	internal static int GivenCancelled;
@@ -746,6 +819,12 @@ public static partial class CompositionProbe
 		GivenCondSkipped = 0;
 		GivenCondErrors = 0;
 		GivenSubFolded = 0;
+		// R113 probe: the duplicate-shape counters and the condition cache are per battle.
+		GivenDupHits = 0;
+		GivenDupSameGi = 0;
+		GivenDupDiffGi = 0;
+		GivenDupUnreadGi = 0;
+		_givenCondCache.Clear();
 		GivenShareRegistry.Reset();
 		GiverResolved = 0;
 		GiverNull = 0;

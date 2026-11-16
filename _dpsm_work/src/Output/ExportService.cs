@@ -551,6 +551,14 @@ public static class ExportService
 		// R102 diagnostic: the raw granted-talent entries (the 城塞 -60% investigation). Always written as a
 		// complete object, so "ran and saw nothing" and "did not run" never look alike.
 		GiveTalentRawProbe.AppendJson(sb);
+		// R113 probe: how often ONE hit folded the same (被伤害 type, value) twice, split by the copy-index
+		// shape. Counters only -- the key material (gi / cond / tptr / tdptr) rides on each `given` fold
+		// step, so the dedupe key can be decided from the hits themselves rather than from this summary.
+		sb.Append(",\"givenCopies\":{\"hits\":").Append(CompositionProbe.GivenDupHits)
+		  .Append(",\"sameGi\":").Append(CompositionProbe.GivenDupSameGi)
+		  .Append(",\"diffGi\":").Append(CompositionProbe.GivenDupDiffGi)
+		  .Append(",\"unreadGi\":").Append(CompositionProbe.GivenDupUnreadGi)
+		  .Append('}');
 		// 1.5.0 (B1): the deduplicated fact table every hit points into, plus its measured coverage.
 		FactStore.AppendJson(sb);
 		int covFact, covLive, covDmg;
@@ -867,6 +875,11 @@ public static class ExportService
 			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
 			  .Append("\"}");
 		}
+		// R114: the overflow census -- for every damage call, what the published amount, the game's nominal
+		// and the landed part (`nominal - overflow`) were, with the Life movement that corroborates them.
+		// AUDIT ONLY: it publishes no damage and moves no number; it exists so the "should the meter book
+		// the overflow or the landed part" decision (R76/R78's undecided C step) can be made from data.
+		OverflowCensus.AppendJson(sb);
 		// R101: the 技能时间表 page as data. The activation stamps lived only in an in-memory list and in the
 		// human-readable `[SKILLTL]` text, and RuntimeLog.Init() deletes that log at every launch -- MEASURED
 		// 2026-11-01 on quest 401002: a 2,462-hit export with `atkAddProbe`, `hpTrace`, `shieldTrace` and not

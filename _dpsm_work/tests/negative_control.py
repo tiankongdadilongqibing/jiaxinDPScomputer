@@ -1630,6 +1630,27 @@ MUTATIONS = [
          find="\t\t\tif (string.IsNullOrEmpty(g.Desc) && !string.IsNullOrEmpty(e.Desc)) g.Desc = e.Desc;",
          repl="\t\t\tif (false) g.Desc = e.Desc;",
          expect="policy/skill-timeline-export/a-later-reading-fills-a-description-the-first-call-could-not-give"),
+    # ---- R114 (2026-11-16): the three amounts a hit can carry, and the probe fields the duplicate-copy
+    # decision is read from. The published amount is what every total books, so each of these three
+    # definitions must be pinned by a case that fails when it is replaced by a neighbouring one.
+    dict(name="overflow-landed-is-the-overflow", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\tlong d = (long)nominal - result;",
+         repl="\t\tlong d = (long)result;",
+         expect="policy/overflow-accounting/an-oversized-hit-settles-for-nominal-minus-the-overflow"),
+    dict(name="overflow-withheld-never-fires", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\treturn nominal > 0 && result >= nominal;",
+         repl="\t\treturn false;",
+         expect="policy/overflow-accounting/a-return-at-or-above-the-nominal-is-withheld"),
+    dict(name="overflow-published-ignores-the-overflow", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\treturn result > 0 ? result : nominal;",
+         repl="\t\treturn nominal;",
+         expect="policy/overflow-accounting/today-the-published-amount-is-the-overflow"),
+    # R113: the granted step's probe keys are the ONLY place the duplicate 被伤害-50% key can come from, so
+    # deleting them has to redden the case that pins the bytes rather than silently shipping a shapeless row.
+    dict(name="giventstep-without-its-copy-identity", file="Model/FoldStep.cs",
+         find="\t\tif (GiveIndex >= 0) sb.Append(\",\\\"gi\\\":\").Append(GiveIndex);",
+         repl="\t\tif (false) sb.Append(\",\\\"gi\\\":\").Append(GiveIndex);",
+         expect="model/fold-step/a-given-step-carries-its-copy-index-condition-and-identity"),
 ]
 
 def build_and_run(srcroot):

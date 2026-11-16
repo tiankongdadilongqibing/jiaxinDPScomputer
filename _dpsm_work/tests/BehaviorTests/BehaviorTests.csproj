@@ -141,6 +141,11 @@
          (no IL2CPP): it takes the numbers and the verdict and returns the string, which is the only way the
          suite can hold a sentence to the arithmetic it claims. -->
     <Compile Include="$(SrcRoot)\Policy\AbsorbWording.cs" />
+    <!-- R114: the three amounts one hit can carry (published / nominal / landed) and the Life corroboration
+         of each. Pure by construction, and it has to be, because the amount it hands back is what the
+         meter BOOKS as a hit's damage: the fix of the overflow accounting changes exactly this definition,
+         so the suite pins today's answer before the change. -->
+    <Compile Include="$(SrcRoot)\Policy\OverflowAccountingPolicy.cs" />
     <!-- R79: 受击来源拆分. The three DamageSource / eDamageCalcType label maps moved out of
          CompositionProbe.Text.cs (that file touches BattleObject/GameRef and cannot be compiled here), and
          the projection itself is pure, so the bucket invariants and every printed row are executed rather

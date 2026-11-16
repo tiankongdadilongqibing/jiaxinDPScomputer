@@ -85,6 +85,12 @@ ROOT_REQUIRED = [
     # unanswerable for a finished battle. REQUIRED from 1.7.61 on; every earlier export stays valid (the
     # section is optional when absent). The row identities are checked below.
     ('skillTimeline', dict, '1.7.61'),
+    # R114 (1.7.62): the overflow census -- every damage call's published amount, the game's nominal and
+    # the landed part (`nominal - overflow`), with the Life movement that corroborates them. It moves no
+    # published number, but it is the ONLY durable record of the three definitions being comparable, and
+    # the decision R76/R78 deferred is made from these sums. REQUIRED from 1.7.62 on; every earlier export
+    # stays valid (optional when absent).
+    ('overflowCensus', dict, '1.7.62'),
 ]
 
 # 1.7.12: the config block. Version-gated by ROOT_REQUIRED, so every older export stays valid.
@@ -1074,6 +1080,125 @@ SKILLTL_KIND = {0: '技能', 1: '特殊', 2: '奥义', 3: '自动1', 4: '自动2
 SKILLTL_DESC_CHARS = 160
 
 
+# ---------------------------------------------------------------------------------------------
+# R114 (1.7.62): the overflow census.
+#
+# WHY IT IS A FILE CONTRACT AND NOT A LOG LINE. The question it exists for ("should a hit's damage be
+# the overflow, the nominal, or the landed part?") is decided from SUMS, and the sums are the only place
+# the three definitions can be compared. A writer that mislabels one of them, or that counts a call twice,
+# would produce a file that agrees with itself and disagrees with every battle. So the identities below are
+# asserted, not eyeballed:
+#   * `oversized <= calls`, `withheld <= oversized` -- a bucket can never exceed its parent;
+#   * `landedCorroborated`/`nominalCorroborated` <= `lifeReadable` -- the corroboration counts a subset;
+#   * `lifeMismatch <= oversized` -- only oversized calls can mismatch;
+#   * the total `landed <= nominal` (landed is `nominal - result`, floored at 0, per call);
+#   * every row's `landed` equals `max(0, nominal - result)`, and a row that carries both Life readings
+#     must have `lifeDrop == lifeBefore - lifeAfter` (the row is the spot-check of the sums).
+# ---------------------------------------------------------------------------------------------
+OVZ_REQUIRED = [('schemaVersion', str), ('method', str), ('enabled', bool), ('calls', int),
+                ('oversized', int), ('withheld', int), ('published', int), ('nominal', int),
+                ('result', int), ('landed', int), ('lifeReadable', int), ('lifeDrop', int),
+                ('landedCorroborated', int), ('nominalCorroborated', int), ('lifeMismatch', int),
+                ('rowsDropped', int), ('maxRows', int), ('rows', list)]
+OVZ_METHOD = 'published-vs-landed/1'
+OVZ_ROW_REQUIRED = [('t', (int, float)), ('victim', str), ('nominal', int), ('result', int),
+                    ('landed', int)]
+OVZ_ROW_OPTIONAL = [('lifeBefore', (int, type(None))), ('lifeAfter', (int, type(None))),
+                    ('lifeDrop', int)]
+
+
+def _check_overflow_census(d, problems, cov):
+    sec = d.get('overflowCensus')
+    if sec is None:
+        cov['overflowCensus'] = 'absent (pre-R114 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('overflowCensus is not an object')
+        return
+    if 'error' in sec:
+        problems.append('overflowCensus reported an internal error (the export itself is intact): %s'
+                        % str(sec.get('error'))[:200])
+    for name, typ in OVZ_REQUIRED:
+        if name not in sec:
+            problems.append('overflowCensus.%s missing' % name)
+        elif not _typ_ok(sec[name], typ):
+            problems.append('overflowCensus.%s type=%s want=%s'
+                            % (name, type(sec[name]).__name__, _tname(typ)))
+    if sec.get('method') != OVZ_METHOD:
+        problems.append('overflowCensus.method=%r (want %s)' % (sec.get('method'), OVZ_METHOD))
+    cov['overflowCensus.schemaVersion'] = sec.get('schemaVersion')
+    for k in ('calls', 'oversized', 'withheld', 'published', 'nominal', 'result', 'landed',
+              'lifeReadable', 'lifeDrop', 'landedCorroborated', 'nominalCorroborated',
+              'lifeMismatch', 'rowsDropped', 'maxRows'):
+        v = sec.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            problems.append('overflowCensus.%s=%d is negative' % (k, v))
+    def _n(k):
+        v = sec.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    calls, over = _n('calls'), _n('oversized')
+    if None not in (calls, over) and over > calls:
+        problems.append('overflowCensus.oversized=%d > calls=%d' % (over, calls))
+    if None not in (over, _n('withheld')) and _n('withheld') > over:
+        problems.append('overflowCensus.withheld=%d > oversized=%d' % (_n('withheld'), over))
+    if None not in (over, _n('lifeMismatch')) and _n('lifeMismatch') > over:
+        problems.append('overflowCensus.lifeMismatch=%d > oversized=%d' % (_n('lifeMismatch'), over))
+    for k in ('landedCorroborated', 'nominalCorroborated'):
+        if None not in (_n(k), _n('lifeReadable')) and _n(k) > _n('lifeReadable'):
+            problems.append('overflowCensus.%s=%d > lifeReadable=%d' % (k, _n(k), _n('lifeReadable')))
+    if None not in (_n('landed'), _n('nominal')) and _n('landed') > _n('nominal'):
+        problems.append('overflowCensus.landed=%d > nominal=%d (landed is a floor of nominal-result)'
+                        % (_n('landed'), _n('nominal')))
+
+    rows = sec.get('rows')
+    if not isinstance(rows, list):
+        problems.append('overflowCensus.rows is not a list')
+        rows = []
+    cov['overflowCensus.rows'] = len(rows)
+    mx = _n('maxRows')
+    if mx is not None and len(rows) > mx:
+        problems.append('overflowCensus has %d rows but maxRows=%d' % (len(rows), mx))
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict):
+            problems.append('overflowCensus.rows[%d] is not an object' % i)
+            continue
+        for k, t in OVZ_ROW_REQUIRED:
+            if k not in r:
+                problems.append('overflowCensus.rows[%d] missing %s' % (i, k))
+            elif not _typ_ok(r[k], t):
+                problems.append('overflowCensus.rows[%d].%s type=%s want=%s'
+                                % (i, k, type(r[k]).__name__, _tname(t)))
+        for k, t in OVZ_ROW_OPTIONAL:
+            if k in r and not _typ_ok(r[k], t):
+                problems.append('overflowCensus.rows[%d].%s type=%s want=%s'
+                                % (i, k, type(r[k]).__name__, _tname(t)))
+        nom, res, landed = r.get('nominal'), r.get('result'), r.get('landed')
+        if all(isinstance(x, int) and not isinstance(x, bool) for x in (nom, res, landed)):
+            want = nom - res if nom - res > 0 else 0
+            if landed != want:
+                problems.append('overflowCensus.rows[%d].landed=%d but max(0, nominal-result)=%d'
+                                % (i, landed, want))
+        lb, la = r.get('lifeBefore'), r.get('lifeAfter')
+        if isinstance(lb, int) and isinstance(la, int) and isinstance(r.get('lifeDrop'), int):
+            if r['lifeDrop'] != lb - la:
+                problems.append('overflowCensus.rows[%d].lifeDrop=%d but lifeBefore-lifeAfter=%d'
+                                % (i, r['lifeDrop'], lb - la))
+
+
+def _ovz_fixture():
+    """One oversized hit (the measured ショゴス one) plus one call that fits."""
+    return {
+        'schemaVersion': '1.0', 'method': OVZ_METHOD, 'enabled': True,
+        'calls': 2, 'oversized': 1, 'withheld': 0,
+        'published': 76015 + 397575, 'nominal': 576015 + 397575, 'result': 76015,
+        'landed': 500000 + 397575, 'lifeReadable': 2, 'lifeDrop': 500000 + 397575,
+        'landedCorroborated': 2, 'nominalCorroborated': 1, 'lifeMismatch': 0,
+        'rowsDropped': 0, 'maxRows': 256,
+        'rows': [{'t': 27.57, 'victim': 'ショゴス', 'nominal': 576015, 'result': 76015,
+                  'lifeBefore': 500000, 'lifeAfter': 500000, 'landed': 500000, 'lifeDrop': 0}],
+    }
+
+
 def _check_skill_timeline(d, problems, cov):
     """Optional-section validation for the R101 技能时间表 (skill activation) section."""
     sec = d.get('skillTimeline')
@@ -1753,6 +1878,22 @@ def check_export(d, name='<mem>'):
                     for st2 in lst2:
                         if isinstance(st2, dict) and 'byUnit' in st2 and not isinstance(st2['byUnit'], str):
                             problems.append('calc.%s[].byUnit type=%s' % (lk2, type(st2['byUnit']).__name__))
+            # R113 probe (1.7.62): the granted step's own copy identity (give index / condition text /
+            # two object pointers). OPTIONAL, but when written they must have the right shape: the
+            # duplicate-copy decision is read from exactly these bytes, so a string where an int belongs
+            # would make the decision look made from data while it was not.
+            fl3 = c.get('fold')
+            if isinstance(fl3, list):
+                for st3 in fl3:
+                    if not isinstance(st3, dict):
+                        continue
+                    if 'gi' in st3 and not (isinstance(st3['gi'], int) and not isinstance(st3['gi'], bool)):
+                        problems.append('calc.fold[].gi type=%s' % type(st3['gi']).__name__)
+                    if 'cond' in st3 and not isinstance(st3['cond'], str):
+                        problems.append('calc.fold[].cond type=%s' % type(st3['cond']).__name__)
+                    for k3 in ('tptr', 'tdptr'):
+                        if k3 in st3 and not (isinstance(st3[k3], int) and not isinstance(st3[k3], bool)):
+                            problems.append('calc.fold[].%s type=%s' % (k3, type(st3[k3]).__name__))
         for k in sorted(calc_seen):
             cov['calc.' + k] = calc_seen[k]
 
@@ -1803,6 +1944,8 @@ def check_export(d, name='<mem>'):
     _check_hp(d, problems, cov)
     # R101: the 技能时间表 (skill activation) timeline (validated whenever present)
     _check_skill_timeline(d, problems, cov)
+    # R114: the overflow census (published / nominal / landed per damage call)
+    _check_overflow_census(d, problems, cov)
 
     # R102: the raw granted-talent dump (validated whenever present)
     _check_give_raw(d, problems, cov)
@@ -2344,6 +2487,20 @@ def selftest():
     stl_kind['skillTimeline'] = _skilltl_fixture()
     stl_kind['skillTimeline']['rows'][0]['kind'] = '自動1'
     cases.append(('REJECTS a skillTimeline kind label that contradicts its type', stl_kind, 1))
+
+    ovz_ok = _fixture()
+    ovz_ok['overflowCensus'] = _ovz_fixture()
+    cases.append(('accepts a well-formed overflowCensus section', ovz_ok, 0))
+
+    ovz_landed = _fixture()
+    ovz_landed['overflowCensus'] = _ovz_fixture()
+    ovz_landed['overflowCensus']['rows'][0]['landed'] = 76015
+    cases.append(('REJECTS an overflowCensus row whose landed is the overflow', ovz_landed, 1))
+
+    ovz_calls = _fixture()
+    ovz_calls['overflowCensus'] = _ovz_fixture()
+    ovz_calls['overflowCensus']['oversized'] = 3
+    cases.append(('REJECTS an overflowCensus whose oversized exceeds its calls', ovz_calls, 1))
 
     c_actor = _fixture()
     c_actor['contribution'] = _contrib_fixture()

@@ -35,6 +35,9 @@ PASS REJECTS a skillTimeline attempt row with no row to attach to caught=1  [ski
 PASS REJECTS a skillTimeline row whose tries disagree with its attempt row caught=1  [skillTimeline.attemptRows[0] count=25 but rows[1].tries=5]
 PASS REJECTS a skillTimeline description longer than the writer cut caught=1  [skillTimeline.rows[0].desc is 200 chars (the writer cuts at 160)]
 PASS REJECTS a skillTimeline kind label that contradicts its type caught=1  [skillTimeline.rows[0].kind='自動1' but type=2 means '奥义']
+PASS accepts a well-formed overflowCensus section         caught=0
+PASS REJECTS an overflowCensus row whose landed is the overflow caught=1  [overflowCensus.rows[0].landed=76015 but max(0, nominal-result)=500000]
+PASS REJECTS an overflowCensus whose oversized exceeds its calls caught=1  [overflowCensus.oversized=3 > calls=2]
 PASS REJECTS a broken per-actor base+self+assist=total identity caught=1  [contribution.actors[key=2] identity broken: base+self+assist(1) != total(1000)]
 PASS REJECTS a broken per-actor base+self+received=direct identity (1.2) caught=1  [contribution.actors[key=1] credits exceed the damage: base+self+received(1800) > direct(400)]
 PASS REJECTS an actor without receivedAssist              caught=1  [contribution.actors[] entry missing receivedAssist]

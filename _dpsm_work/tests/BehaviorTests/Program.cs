@@ -165,7 +165,7 @@ internal static class Program
 	/// so `directDamage == base+self+received+unattributedCredit`. Measured 2026-10-20: 131 of 647 rows
 	/// failed the three-term form, and the per-file sum of the gaps equalled unattributedDamage exactly).
 	/// </summary>
-	public const int ExpectedCases = 1875;
+	public const int ExpectedCases = 1891;
 
 	private static int Main(string[] args)
 	{
@@ -255,6 +255,9 @@ internal static class Program
 		// the printed residual read from the game's own value instead of from the overflow, and the
 		// `[ABSPROBE] note` sentences that say what a deciding verdict means).
 		Cases.AbsorbWordingCases(r);
+		// R114: the three amounts one hit can carry (published / nominal / landed) and which one the meter
+		// books today -- the definition the overflow probe measures and the pending fix will switch.
+		Cases.OverflowAccountingCases(r);
 		// R79 受击来源拆分: the per-unit INCOMING damage projection (five dimensions partitioning one nominal,
 		// the two amounts that belong to no attacker bucket, the fold that keeps the sum, the position
 		// snapshot taken on a unit's first damage).

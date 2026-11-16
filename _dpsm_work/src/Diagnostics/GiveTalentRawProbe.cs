@@ -63,6 +63,10 @@ internal static class GiveTalentRawProbe
 		internal int Timing;
 		internal int Range;
 		internal int TalentId;
+		// R113 probe: the grant instance and its master row, as raw pointers (0 = unreadable). They are
+		// what distinguishes "two copies of one rule" from "two rules with the same value".
+		internal long TalentPtr;
+		internal long TalentDataPtr;
 		internal int Act;
 		internal bool IsGiven;
 		internal int GiveIndex;
@@ -247,6 +251,10 @@ internal static class GiveTalentRawProbe
 				}
 			}
 			catch { EntryReadErrors++; }
+			// R113 probe: the identities the duplicate-copy decision needs. One guard each so a throwing
+			// getter costs a zero, never the row.
+			try { e.TalentPtr = t.Pointer.ToInt64(); } catch { EntryReadErrors++; }
+			try { if (td != null) e.TalentDataPtr = td.Pointer.ToInt64(); } catch { EntryReadErrors++; }
 			// R102b: the structured trigger condition (same decoder the ability roster uses).
 			try { e.Cond = AbilityRoster.CondText(t.m_triggerCondition); } catch { EntryReadErrors++; }
 			// R102e: the SAME clauses WITH the comparison operator + distinction number, which CondText
@@ -536,6 +544,13 @@ internal static class GiveTalentRawProbe
 					  .Append(",\"tid\":").Append(e.TalentId).Append(",\"act\":").Append(e.Act)
 					  .Append(",\"giv\":").Append(e.IsGiven ? "true" : "false")
 					  .Append(",\"gidx\":").Append(e.GiveIndex)
+					  .Append(",\"tid\":").Append(e.TalentId)
+					  // R113 probe: the two object identities. `tptr` is the grant INSTANCE, `tdptr` the
+					  // master row; "two entries are two copies of one rule" is only decidable with them
+					  // (the `craw` text is the CONDITION, and the same condition text says nothing about
+					  // which talent row the grant points at). Decimal, 0 = unreadable.
+					  .Append(",\"tptr\":").Append(e.TalentPtr)
+					  .Append(",\"tdptr\":").Append(e.TalentDataPtr)
 					  .Append(",\"cond\":\"").Append(JsonText.Str(e.Cond)).Append('"')
 					  .Append(",\"craw\":\"").Append(JsonText.Str(e.Conds)).Append('"')
 					  .Append(",\"chk\":").Append(e.Chk ? "true" : "false")

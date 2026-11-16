@@ -45,6 +45,13 @@ public static class DamageHook
 			AbsorbProbe.NoteBefore(__instance);
 		}
 		catch { }
+		// R114: the overflow census's own before-state (its own dictionary, so it does not depend on the
+		// absorb probe's switches and cannot be silenced by it). Read-only.
+		try
+		{
+			OverflowCensus.NoteBefore(__instance);
+		}
+		catch { }
 	}
 
 	public static void Postfix(BattleObject __instance, int __0, BattleObject __1, BattleObject __2, int __result)
@@ -63,6 +70,13 @@ public static class DamageHook
 		try
 		{
 			AbsorbProbe.NoteHit(__instance, __0, __result);
+		}
+		catch { }
+		// R114: the overflow census, after the same accounting and in its own guard. It reads the same
+		// (nominal, return) pair and the victim's Life around the call; it books nothing.
+		try
+		{
+			OverflowCensus.Note(__instance, __0, __result);
 		}
 		catch { }
 	}
