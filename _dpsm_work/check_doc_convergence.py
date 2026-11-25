@@ -286,6 +286,12 @@ def audit(docs, truth):
     if acc:
         for n, t in docs.items():
             for i, l in enumerate(lines_of(t)):
+                # A line that explicitly names an OLDER archive (e.g. `acceptance_r111` when the newest
+                # archive is `acceptance_r116`) is quoting that historical archive's own counts, not the
+                # current pipeline's. Unqualified claims and claims naming the current archive are checked.
+                named_arcs = re.findall(r"acceptance_[A-Za-z0-9_.-]+", l)
+                if named_arcs and all(a != acc["dir"] for a in named_arcs):
+                    continue
                 for m in re.finditer("([0-9]+)\\s*\\u6761\\u547d\\u4ee4", l):
                     if int(m.group(1)) != acc["runs"]:
                         bad.append("%s:%d claims %s commands, %s has %d" % (n, i + 1, m.group(1), acc["dir"], acc["runs"]))

@@ -12,6 +12,54 @@
 
 ---
 
+## 1.7.64 — 2026-11-26
+
+**R116（审查收口：溢出普查 v2、图表终局/缩放重绘、代偿扫描自证、全字段守卫与并行负控去抖动）**：
+
+- **`overflowCensus` 升级 `schemaVersion 1.1` / `method: published-vs-landed/2`**：
+  - R114 切换 `Published = Landed` 后旧 `published` 与 `landed` 恒等；新增 `OverflowAccountingPolicy.LegacyPublished(nominal, result)` 并导出 `legacyPublished`（pre-R114 溢出记账反事实值），恢复三口径（`legacyPublished` / `nominal` / `landed`）独立可比。
+  - 实测 1.7.63 导出 210 条溢出命中 `landed == lifeBefore` 210/210 精确成立，但受击后瞬时回血/复活（`lifeAfter > lifeBefore`，132 条）曾被误记为 `lifeMismatch`；新增 `OverflowAccountingPolicy.LifeHealedAfter` 与 `CorroboratesOversized`（瞬时回血时按 `landed == lifeBefore` 佐证、固定血池 `lifeAfter == lifeBefore` 仍按 `lifeDrop` 判定）并导出 `lifeHealed`。
+- **`OverlayUGUI` 图表脏标记补全**：`inBattle` 状态切换（含战末 `true→false` 终局帧）与窗口尺寸变更（`Screen.width/height`）时置位 `_chartDirty`，避免图表停留在战末前 0.5 s 旧帧或旧尺寸。
+- **`GivenShareRegistry` 扫描路径自证**：新增只读计数 `TrackedScans` / `FallbackScans`（`Reset()` 清零），随 `giveTalentRaw.shareTrackedScans` / `shareFallbackScans` 导出，可核验会话追踪单位优化与全局兜底触发次数。
+- **离线守卫与工具链收口**：
+  - `check_export_schema.py` 补全 `givenCopies.skipped`、`actors[].survival`、`actors[].profile`（含 `base`/`live`/`equips`/`skills`）、`skillTimeline.enemyRows`、`overflowCensus` v2（`legacyPublished`/`lifeHealed`）与 `giveTalentRaw.share*Scans` 校验及「未采到不得写出空壳」负例，`--selftest` **119 → 134**；对全量 97 份 1.7.62/1.7.63 实机导出 0 问题。
+  - `tests/negative_control.py` 并行 worker 为 `dotnet build` 增加 `-nr:false -p:UseSharedCompilation=false` 消除 Windows MSBuild/VBCSCompiler 共享服务并发锁抖动，区分 `[BUILD-ERR]` 与 `[FAIL]`，构建错误自动重跑一次并落盘日志。
+  - `battle_model.py` 新增 `--backtest` 回测模式（对比 L2 仿真期望直伤/时长与实测战报，输出全队偏差%、分角色 WAPE/MAE 与 P10–P90 命中数，`--selftest` 9→10）。
+  - `n0_acceptance.py` 接入 `battle_digest`/`battle_model`/`deploy` 自检（44→**47** 条命令 / 76→**79** 条检查），同步 `tool_registry.json`（`in_pipeline=28`）与 `baseline-manifest.json`。
+- **用例与负控**：`BehaviorTests` 1913 → **1920**（+7 `policy/overflow-accounting`），`negative_control.py` 351 → **354**（+3 `OverflowAccountingPolicy` 变异）。
+- **部署**：`619,520 B` / SHA256 `66264B694720C6DD4E8EE76A703E672F12BA3EF2D77E6946E1D72F3182736F89`；回退锚 `_dpsm_work/deploy-backup/pre-r116-E9FDD125/DpsMeter.dll`。
+
+## 1.7.63 — 2026-11-24
+
+**R113 + R114 记账修复 + 三批工程与性能优化 + R115b 技能组与敌方技能轴补齐**（基于 70 份实机 1.7.62 导出确证）：
+
+- **R113（异 `gi` 重复赋予去重）**：70 场 `1.7.62` 导出根计数 `givenCopies` 为 **hits 35,473 / sameGi 25,330 / diffGi 11,608 / unreadGi 0**（同一击可同时命中两桶，故 `sameGi+diffGi > hits`；其中带 `calc` 事件子集 `sameGi 23,890 / diffGi 11,579`）：同 `gi` 重复（如两位队友各挂 `被伤害+10%`）确实叠加，而异 `gi` 副本（如每周竞技场 `被伤害-50%` `gi=1/2`）游戏只认一份（去重后拟合由 33 击升至 3,895 击）。新增纯判据 `Policy/GivenConditionPolicy.IsDuplicateCopy(firstGi, gi)`（`gi < 0` 时 fail-open 保留），在 `CompositionProbe.Talents.cs` 授予者查询前跳过异 `gi` 副本并计入 `givenCopies.skipped`（注：27 份 `1.7.63` 实机导出因周常词条轮换暂未再次触发，`diffGi=0/skipped=0`，验证依据仍为上述 70 份 `1.7.62` 导出）。
+- **R114（溢出命中改记落地值 `nominal - overflow`）**：70 场 632 次溢出实测证实，不论 `411001`（ショゴス）还是 `9999`（城塞/ネオン/T.O.W.E.R.typeR），`nominal - result == lifeBefore` 逐击精确成立。`OverflowAccountingPolicy.Published` 与 `Hooks/BattleObjectHooks.cs` 切换为发布 `Landed(nominal, result) = max(0, nominal - result)`；同步修正 `Policy/AbsorbWording.DamageTail` 与 `[OVERFLOW]` 日志文案。**口径注意**：自 1.7.63 起，`totals.dealt` / `actors[].dealt` / `events[].amount` 比游戏战报小一个溢出总量，游戏原生口径请读 `totals.dealtWithAbsorbed` / `events[].nominal`。
+- **用例与负控**：R115 `BehaviorTests` 1891 → 1909、`negative_control.py` 343 → 349；R115b 补齐 `actors[].profile.skills[]` 与 `skillTimeline.enemyRows[]` 后增至 **1913 用例 / 351 变异**。
+- **AI 战后评价与配装/配队支持（P1 + P2，手动开启）**：
+  - **P1 离线战报简报（`_dpsm_work/battle_digest.py`）**：将 6–33 MB 原始导出与 `masterdata/` 压缩为 ~15 KB 面向 AI 的结构化 Markdown 简报（含多波次 `run` 合并、贡献与拐链矩阵、乘区/暴击/防减/溢出瓶颈检测、0 触发死词条告警、技能轴与 5 秒峰值爆发窗口对齐、同关 A/B 换装/换人 Diff、`--clip` 一键复制剪贴板）；默认零网络调用，仅在用户手动传入 `--eval` 且配置本地 gitignored `BepInEx/config/dpsmeter_ai.local.json` 时发起单次 AI 评价。
+  - **P2 战前面板/白值装备/生存与主数据补采**：新增零新 Hook 的纯只读采集 `Model/ActorProfile.cs` + `Diagnostics/ActorProfileProbe.cs`，为 `actors[]` 增量导出 `survival`（最低/终局 HP%、阵亡时刻与次数）与 `profile`（基础/实战初始面板、职业/属性/站位与 `PlayerData.m_equipmentData` 白值装备）；`MasterDataDump.cs` 增补 `quest`、`quest_chapter`、`boss_quest`、`tower_quest`、`over_skill` 五张主表。
+- **结算主线程去重与流式哈希**：`Aggregator.Finalize` + `EvidenceExtractor` 复用当场刚写出的 `exportPath` 与 `ContributionResult`，消除战斗结束时对 ~33 MB 导出的二次全量序列化与重复贡献重算；`ExportService.WriteAtomic` 改为 64 KB 分块流式 UTF-8 编码并同步增量计算 SHA256，消除写后回读与 LOH 字节数组拷贝。
+- **悬浮窗空闲刷新与深拷贝优化**：`OverlayUGUI.SessionForView` 按 `BattleSummary` 引用缓存 `FromSummary` 视图对象（消除战斗外每秒 4 次深拷贝数千条事件）；`Tick` 增加脏标记门控，`Refresh` 原地更新活跃行文本，避免全池 `SetActive(false/true)` 抖动；并拆出 `OverlayUGUI.Rows.Detail.cs`。
+- **战斗中去全局扫描**：`GivenShareRegistry.Rescan` 优先遍历活跃会话已追踪单位，仅在无活体引用时兜底 `Resources.FindObjectsOfTypeAll`。
+- **R112 离线口径对齐**：`contrib/crosscheck.py`、`contrib/report_json.py`、`comparison_eligibility.py` 按版本（≥1.7.42）识别 `log-share/2`，1.7.62 实机导出交叉校验恢复 0 mismatch。
+- **工程工具链升级**：`negative_control.py` 支持独立沙箱多进程并行与增量构建（`--workers` / `--changed`）；消除 `DpsMeter.csproj` / `check_docs_123.py` / `n0_acceptance.py` 硬编码绝对路径；新增 `_dpsm_work/deploy.py`、`build_release.py`、`status_snapshot.py` 与玩家日常预设配置 `_dpsm_work/dev.dpsmeter.player.cfg`。
+- **磁盘清理**：清除 6 个旧 `deploy-backup` 目录中误拷的 `exports/`/`extract/`（保留全部 DLL 锚点与崩溃 `.bak`）及 792 个临时脚本，释放 **8.49 GB**。
+
+## 1.7.40 – 1.7.62 里程碑摘要 — 2026-10-10 ~ 2026-11-16
+
+> 详细逐轮记录与实测数据见 `_dpsm_work/PROJECT-STATUS.md` 与 `_dpsm_work/HANDOFF.md`。
+
+- **1.7.62（R113+R114 探针）**：`calc.fold[]` 补充 `gi`/`cond`/`tptr`/`tdptr` 与根键 `givenCopies`；新增只读段 `overflowCensus`（`published-vs-landed/1`）。
+- **1.7.61（R111）**：新增导出段 `skillTimeline`（含发动时刻、冷却合并、试触发计数与游戏内技能描述）。
+- **1.7.60（R110）**：`contribution.actors[]` 补齐 `unattributedCredit`，四项恒等式闭合。
+- **1.7.59（R108）**：`Policy/CalcRatePolicy.cs` 修复脱手持续伤害系数漂移并确保 `attackPower × ratio == power` 闭合。
+- **1.7.58（R107）**：`Contribution.ReconciliationGap` 修正同队/回復反転口径不再产生假缺口。
+- **1.7.56 – 1.7.57（R103/R105）**：F6 承伤明细合并治疗与耐久上限变化时间线（`hpTrace`），护盾行时间左置。
+- **1.7.54 – 1.7.55（R102p/R102q）**：受击方 1006 赋予按 `InvokingCondition.Check` 逐击门控，同队 1060 伤害代偿限定城塞（kind `C`）。
+- **1.7.50 – 1.7.53（R99–R101）**：护盾时间线自适应 50 ms 采样与导出段 `shieldTrace`（含盲区 `blindUnits`）、授予/静止段显示、`PairTrusted` 采信值佐证 `live-age`。
+- **1.7.42 – 1.7.49（R92–R98）**：多键 `atkAdd` 授予拆分（`method: log-share/2`）、F6 明细增益逐条标明实算攻击力数值、护盾面板接入。
+
 ## 1.7.39 — 2026-10-10
 
 **攻击力加算的归属 + 引用值实算（方案 B，转移口径）**：让那条素質的贡献真正落到施加者头上。

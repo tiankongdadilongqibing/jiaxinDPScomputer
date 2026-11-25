@@ -26,7 +26,7 @@ ASCII-only stdout (this console is GBK). Child stdout goes to FILES, never throu
 Usage: python n0_acceptance.py [--exports DIR] [--out DIR] [--log PATH] [--skip-heavy] [--quick]
 """
 from __future__ import print_function
-import argparse, hashlib, io, json, os, re, subprocess, sys, time
+import argparse, concurrent.futures, hashlib, io, json, os, re, shutil, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -39,7 +39,20 @@ DEF_INPUTS = os.path.join(HERE, "batch_inputs", "rf0")
 DEF_DLL = os.path.join(ROOT, "BepInEx", "plugins", "DpsMeter", "DpsMeter.dll")
 DEF_CFG = os.path.join(ROOT, "BepInEx", "config", "dev.dpsmeter.cfg")
 DEF_LOG = os.path.join(ROOT, "BepInEx", "LogOutput.log")
-DOTNET = r"D:\dmmplayer\dotnet-sdk6\dotnet.exe"
+
+
+def _find_dotnet():
+    cands = [os.environ.get("DPSM_DOTNET"), r"D:\dmmplayer\dotnet-sdk6\dotnet.exe", shutil.which("dotnet")]
+    for c in cands:
+        if c and os.path.isfile(c) and os.path.isdir(os.path.join(os.path.dirname(c), "sdk")):
+            return c
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return r"D:\dmmplayer\dotnet-sdk6\dotnet.exe"
+
+
+DOTNET = _find_dotnet()
 
 # The snapshot the previous round recorded over 29 files (SESSION-STATE 7.2.99 / TABLE-REPORT 9.9.4).
 # N0 is only meaningful if the 30-file run can be PREDICTED from it plus the one new file. A mismatch is
@@ -270,6 +283,7 @@ class Runner(object):
     def __init__(self, outdir):
         self.outdir = outdir
         self.runs = []
+        self._lock = threading.Lock()
         self.logdir = os.path.join(outdir, "runs")
         if not os.path.isdir(self.logdir):
             os.makedirs(self.logdir)
@@ -289,11 +303,34 @@ class Runner(object):
         dt = time.time() - t0
         text = io.open(outp, encoding="utf-8", errors="replace").read()
         tail = "\n".join([l for l in text.splitlines()[-6:]])
+        try:
+            log_rel = os.path.relpath(outp, ROOT).replace("\\", "/")
+        except ValueError:
+            log_rel = outp.replace("\\", "/")
         rec = {"name": name, "argv": argv, "cwd": cwd or os.getcwd(), "exit": rc,
-               "seconds": round(dt, 2), "log": os.path.relpath(outp, ROOT).replace("\\", "/"), "tail": tail}
-        self.runs.append(rec)
-        print("[%s] exit=%s  %s" % (name, rc, ("(%.1fs)" % dt)))
+               "seconds": round(dt, 2), "log": log_rel, "tail": tail}
+        with self._lock:
+            self.runs.append(rec)
+            print("[%s] exit=%s  %s" % (name, rc, ("(%.1fs)" % dt)), flush=True)
         return rec, text
+
+    def run_chains(self, chains, order_names, workers=1):
+        """Execute independent chains of (name, argv, cwd) steps concurrently, then sort self.runs
+        into canonical order_names order so runs.json / RESULTS.md are 100% deterministic."""
+        def _exec_chain(chain):
+            for nm, argv, cwd in chain:
+                self.run(nm, argv, cwd=cwd)
+        n_w = max(1, min(workers, len(chains)))
+        if n_w == 1:
+            for ch in chains:
+                _exec_chain(ch)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as pool:
+                futs = [pool.submit(_exec_chain, ch) for ch in chains]
+                for f in futs:
+                    f.result()
+        rank = {nm: i for i, nm in enumerate(order_names)}
+        self.runs.sort(key=lambda r: rank.get(r["name"], 10**9))
 
 
 def main():
@@ -309,10 +346,41 @@ def main():
                     help="batch snapshot manifest = the frozen input list (default batch-inputs-rf0.json)")
     ap.add_argument("--skip-heavy", action="store_true", help="skip recon_probe and the batch crosscheck")
     ap.add_argument("--quick", action="store_true", help="corpus + build hashes only (no guard runs)")
+    ap.add_argument("--fast", action="store_true",
+                    help="fast developer gate (~20s): core schema, tool selftests, BehaviorTests, and --changed negctl")
+    ap.add_argument("--workers", type=int, default=max(1, min(os.cpu_count() or 4, 6)),
+                    help="parallel worker threads for independent guards (default: min(cpu, 6); 1 = serial)")
     ap.add_argument("--selftest", action="store_true", help="negative control for the run_exit checks only")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
+    if args.fast:
+        import tempfile
+        t0 = time.time()
+        tmp = tempfile.mkdtemp(prefix="dpsm_fastgate_")
+        try:
+            runner = Runner(tmp)
+            fast_chains = [
+                [("selftest/schema", [PY, os.path.join(HERE, "check_export_schema.py"), "--selftest"], HERE)],
+                [("selftest/battle_digest", [PY, os.path.join(HERE, "battle_digest.py"), "--selftest"], HERE)],
+                [("selftest/battle_model", [PY, os.path.join(HERE, "battle_model.py"), "--selftest"], HERE)],
+                [("selftest/deploy", [PY, os.path.join(HERE, "deploy.py"), "--selftest"], HERE)],
+                [("tool_registry", [PY, os.path.join(HERE, "check_tool_registry.py")], HERE)],
+            ]
+            if os.path.isfile(DOTNET):
+                fast_chains.append([
+                    ("csharp_behavior", [DOTNET, "run", "--project",
+                                         os.path.join(HERE, "tests", "BehaviorTests", "BehaviorTests.csproj"),
+                                         "-c", "Release", "-v", "quiet", "--", "--quiet"], HERE),
+                    ("negctl_changed", [PY, os.path.join(HERE, "tests", "negative_control.py"), "--changed"], HERE),
+                ])
+            order = [nm for ch in fast_chains for nm, _, _ in ch]
+            runner.run_chains(fast_chains, order, workers=args.workers)
+            failed = [r for r in runner.runs if r["exit"] != 0]
+            print("fast gate: %d ok, %d failed (%.1fs)" % (len(runner.runs) - len(failed), len(failed), time.time() - t0))
+            return 1 if failed else 0
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     if not os.path.isdir(args.out):
         os.makedirs(args.out)
     exports_dir = os.path.abspath(args.exports)
@@ -368,31 +436,37 @@ def main():
     names = [e["file"] for e in corpus]
     paths = [os.path.join(exports_dir, n) for n in names]
 
+    t_wall = time.time()
     app_json = os.path.join(args.out, "applicability.json")
-    runner.run("applicability(all)", [PY, os.path.join(HERE, "contribution_applicability.py"),
-                                      "--exports", exports_dir, "--json", app_json], cwd=HERE)
     cc_dir = os.path.join(args.out, "crosscheck")
+
+    # Canonical command order (preserved in runs.json / RESULTS.md regardless of --workers).
+    ordered_steps = []
+    def _add(nm, argv):
+        ordered_steps.append((nm, argv, HERE))
+
+    _add("applicability(all)", [PY, os.path.join(HERE, "contribution_applicability.py"),
+                                "--exports", exports_dir, "--json", app_json])
     if not args.skip_heavy:
         # An ABSOLUTE glob: contrib/crosscheck.py resolves a bare pattern against the LIVE export dir,
         # which grows while the game runs.
-        runner.run("crosscheck(batch)", [PY, "-m", "contrib.crosscheck",
-                                         "--batch", os.path.join(exports_dir, "battle_*.json"),
-                                         "--outdir", cc_dir], cwd=HERE)
-    runner.run("pairtrusted(all)", [PY, os.path.join(HERE, "pairtrusted_impact.py"), "--files"] + names +
-               ["--out-json", os.path.join(args.out, "pairtrusted_impact_report.json"),
-                "--out-txt", os.path.join(args.out, "pairtrusted_impact_report.txt")], cwd=HERE)
+        _add("crosscheck(batch)", [PY, "-m", "contrib.crosscheck",
+                                   "--batch", os.path.join(exports_dir, "battle_*.json"),
+                                   "--outdir", cc_dir])
+    _add("pairtrusted(all)", [PY, os.path.join(HERE, "pairtrusted_impact.py"), "--files"] + names +
+         ["--out-json", os.path.join(args.out, "pairtrusted_impact_report.json"),
+          "--out-txt", os.path.join(args.out, "pairtrusted_impact_report.txt")])
     # Output isolation (RF0 section 5.4). Both of these guards default to a FIXED report path inside
     # _dpsm_work, so a batch run would rewrite files outside --out and the previous archive could be
     # confused with the new one. Both accept a destination, so the batch writes its own copy and the
     # fixed path is left to standalone use.
-    runner.run("export_schema(all)", [PY, os.path.join(HERE, "check_export_schema.py"),
-                                      "--report", os.path.join(args.out, "export_schema_report.txt")] + paths,
-               cwd=HERE)
-    runner.run("layout(all)", [PY, os.path.join(HERE, "check_contribution_layout.py"), "--dir", exports_dir], cwd=HERE)
+    _add("export_schema(all)", [PY, os.path.join(HERE, "check_export_schema.py"),
+                                "--report", os.path.join(args.out, "export_schema_report.txt")] + paths)
+    _add("layout(all)", [PY, os.path.join(HERE, "check_contribution_layout.py"), "--dir", exports_dir])
     if os.path.isfile(args.log):
-        runner.run("live_log", [PY, os.path.join(HERE, "check_live_log.py"), "--log", args.log], cwd=HERE)
+        _add("live_log", [PY, os.path.join(HERE, "check_live_log.py"), "--log", args.log])
     else:
-        runner.run("live_log(missing)", [PY, "-c", "print('no log at %s')" % args.log], cwd=HERE)
+        _add("live_log(missing)", [PY, "-c", "print('no log at %s')" % args.log])
     for nm, argv in [
             ("selftest/layout", [PY, os.path.join(HERE, "check_contribution_layout.py"), "--selftest"]),
             ("selftest/schema", [PY, os.path.join(HERE, "check_export_schema.py"), "--selftest"]),
@@ -414,64 +488,87 @@ def main():
             ("factsig", [PY, os.path.join(HERE, "check_fact_signature.py"), "--outdir", args.out]),
             ("selftest/applicability", [PY, os.path.join(HERE, "contribution_applicability.py"), "--selftest"]),
             ("selftest/pairtrusted", [PY, os.path.join(HERE, "pairtrusted_impact.py"), "--selftest"]),
-            # R52: the two offline halves of the evidence-extraction flow. Both are self-contained (temp
-            # fixtures only) and each has a --selftest that must be able to say NO: attribution_census.py
-            # recomputes an export's unattributed split and diffs it against the plugin's own statement;
-            # extract_verify.py checks a bundle's manifest checksums and cross-diffs its census against an
-            # independent recomputation of the bundle's own battle.json.
+            # R52: the two offline halves of the evidence-extraction flow.
             ("selftest/attribution_census", [PY, os.path.join(HERE, "attribution_census.py"), "--selftest"]),
             ("selftest/extract_verify", [PY, os.path.join(HERE, "extract_verify.py"), "--selftest"]),
-            # R52: the negative-control DRIVER's own selftest. It has to be in the pipeline because the
-            # driver's counter was the defect it now checks: a mutation that applied, compiled and changed
-            # nothing used to be counted as a pass (see negative_control.py one()).
+            # R52: the negative-control DRIVER's own selftest.
             ("selftest/negctl_driver", [PY, os.path.join(HERE, "tests", "negative_control.py"), "--selftest"]),
             # R52 follow-up: the bundle's WRITER (EvidenceExtractor.cs) and its CHECKER (extract_verify.py)
-            # must still agree on the schema constants, the file names and every key the verifier reads.
-            # Without this the pair could drift silently until somebody produces a real bundle (needs the game).
             ("extract_contract", [PY, os.path.join(HERE, "check_extract_contract.py")]),
             ("selftest/extract_contract", [PY, os.path.join(HERE, "check_extract_contract.py"), "--selftest"]),
-            # R56: the battle-reference SELECTION layer. The list run executes it against the frozen batch
-            # (proving it reads real exports and stays ASCII/exit-0), the selftest exercises every refusal
-            # path on synthetic files in a temp dir: missing, ambiguous, name/body conflict, changed hash,
-            # unfinished sample.
+            # R56: the battle-reference SELECTION layer.
             ("battle_select", [PY, os.path.join(HERE, "battle_select.py"), "list", "--exports", exports_dir]),
             ("selftest/battle_select", [PY, os.path.join(HERE, "battle_select.py"), "--selftest"]),
             ("refactor_final_check", [PY, os.path.join(HERE, "refactor_final_check.py")]),
             ("selftest/refactor", [PY, os.path.join(HERE, "refactor_final_check.py"), "--selftest"]),
-            # RF7: the tool registry. The verify run is the drift check (a script the pipeline runs but the
-            # registry does not call active, or an unclassified script added without a pin update, is red);
-            # the selftest tampers a temp copy for each of the six checks A-F.
+            # RF7: the tool registry.
             ("tool_registry", [PY, os.path.join(HERE, "check_tool_registry.py")]),
             ("selftest/tool_registry", [PY, os.path.join(HERE, "check_tool_registry.py"), "--selftest"]),
-    # RF7d: the evidence hash index. It verifies the 56 recorded evidence files; its selftest tampering is on
-    # TEMP copies, so it cannot touch the real trees and is safe to run inside the pipeline.
-    ("archive_index", [PY, os.path.join(HERE, "archive_index.py")]),
-    ("selftest/archive_index", [PY, os.path.join(HERE, "archive_index.py"), "--selftest"]),
+            # RF7d: the evidence hash index.
+            ("archive_index", [PY, os.path.join(HERE, "archive_index.py")]),
+            ("selftest/archive_index", [PY, os.path.join(HERE, "archive_index.py"), "--selftest"]),
             ("v150_validate", [PY, os.path.join(HERE, "v150_validate.py"), "--exports", exports_dir]),
             ("selftest/v150", [PY, os.path.join(HERE, "v150_validate.py"), "--selftest"]),
             ("selftest/eligibility", [PY, os.path.join(HERE, "comparison_eligibility.py"), "--selftest"]),
             ("selftest/eligibility_e2e", [PY, os.path.join(HERE, "comparison_eligibility.py"), "--selftest-e2e"]),
             ("selftest/compare", [PY, "-m", "contrib.compare", "--selftest"]),
             ("selftest/decision", [PY, os.path.join(HERE, "decision_report.py"), "--selftest"]),
-            # Both read the export directory themselves: without --exports they would take the newest
-            # file from a directory the running game appends to (measured 2026-10-04: a 19:59 battle made
-            # v150_validate exit 1 and budget_census's real-file control fail). The batch judges its INPUT.
             ("selftest/budget", [PY, os.path.join(HERE, "budget_census.py"), "--selftest",
                                  "--exports", exports_dir]),
+            # R116: wire offline digest, battle modeler (L1+L2+backtest), and safe deploy helper into acceptance.
+            ("selftest/battle_digest", [PY, os.path.join(HERE, "battle_digest.py"), "--selftest"]),
+            ("selftest/battle_model", [PY, os.path.join(HERE, "battle_model.py"), "--selftest"]),
+            ("selftest/deploy", [PY, os.path.join(HERE, "deploy.py"), "--selftest"]),
             ("repo_manifest_verify", [PY, os.path.join(HERE, "repo_manifest.py"), "--verify",
                                       "--exports", exports_dir])]:
-        runner.run(nm, argv, cwd=HERE)
+        _add(nm, argv)
     if not args.skip_heavy and os.path.isfile(DOTNET):
-        runner.run("recon_probe", [DOTNET, "run", "--project", os.path.join(HERE, "recon_probe", "ReconProbe.csproj"),
-                                   "-c", "Release", "-v", "quiet", "--", os.path.join(args.out, "recon_probe_out.json")], cwd=HERE)
+        _add("recon_probe", [DOTNET, "run", "--project", os.path.join(HERE, "recon_probe", "ReconProbe.csproj"),
+                             "-c", "Release", "-v", "quiet", "--", os.path.join(args.out, "recon_probe_out.json")])
         # RF1: the normalised behaviour suite, then a two-mutation negative control that has to make it
         # go RED. Both execute the real production sources; the control proves the suite can say no.
-        runner.run("csharp_behavior", [DOTNET, "run", "--project",
-                                       os.path.join(HERE, "tests", "BehaviorTests", "BehaviorTests.csproj"),
-                                       "-c", "Release", "-v", "quiet", "--", "--quiet"], cwd=HERE)
-        runner.run("csharp_behavior_negctl", [PY, os.path.join(HERE, "tests", "negative_control.py"),
-                                              "--only", "window-constant-0.45",
-                                              "--only", "comment-only-control"], cwd=HERE)
+        _add("csharp_behavior", [DOTNET, "run", "--project",
+                                 os.path.join(HERE, "tests", "BehaviorTests", "BehaviorTests.csproj"),
+                                 "-c", "Release", "-v", "quiet", "--", "--quiet"])
+        _add("csharp_behavior_negctl", [PY, os.path.join(HERE, "tests", "negative_control.py"),
+                                        "--only", "window-constant-0.45",
+                                        "--only", "comment-only-control"])
+
+    # Build dependency-safe execution chains:
+    #   * doc_convergence + selftest/doc_convergence depend on applicability(all)'s applicability.json
+    #   * v150_validate + selftest/v150 share a fixed-path output
+    #   * dotnet / negctl commands serialize in one chain to avoid MSBuild bin/obj contention
+    #   * all remaining guards are read-only or write to disjoint paths/temp dirs -> run in parallel!
+    by_name = {nm: (nm, argv, cwd) for nm, argv, cwd in ordered_steps}
+    grouped = set()
+    chains = []
+    def _chain(*nms):
+        ch = [by_name[n] for n in nms if n in by_name]
+        if ch:
+            chains.append(ch)
+            grouped.update(n for n, _, _ in ch)
+
+    # Place heaviest independent chains first (longest-processing-time-first) so all workers stay saturated.
+    _chain("pairtrusted(all)")
+    _chain("applicability(all)", "doc_convergence", "selftest/doc_convergence")
+    _chain("selftest/decision")
+    _chain("recon_probe", "csharp_behavior", "selftest/negctl_driver", "csharp_behavior_negctl")
+    _chain("p2a")
+    _chain("v150_validate", "selftest/v150")
+    _chain("selftest/compare")
+    _chain("crosscheck(batch)")
+    _chain("selftest/layout")
+    _chain("selftest/pairtrusted")
+    _chain("export_schema(all)")
+    _chain("selftest/refactor")
+    _chain("repo_manifest_verify")
+    _chain("test_gate")
+    for nm, argv, cwd in ordered_steps:
+        if nm not in grouped:
+            chains.append([(nm, argv, cwd)])
+    print("running %d guard(s) across %d worker(s)..." % (len(ordered_steps), max(1, args.workers)), flush=True)
+    runner.run_chains(chains, [nm for nm, _, _ in ordered_steps], workers=args.workers)
+    print("guards finished in %.1fs wall time" % (time.time() - t_wall), flush=True)
 
     # per-file verdicts from the applicability run
     verdicts = {}

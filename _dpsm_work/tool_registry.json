@@ -38,28 +38,12 @@
    "in_pipeline": true,
    "input_versions": "a battle export with a contribution section (BepInEx/plugins/DpsMeter/exports/battle_*.json)",
    "kind": "cli",
-   "lines": 491,
+   "lines": 533,
    "outputs": [
     "attribution_census_report.txt",
     "--json <path> (reasons, unresolved groups, carrier verdicts)"
    ],
    "purpose": "R52: recompute an export's unattributed split with the pinned offline core, diff it field by field against the plugin's own contribution section, and report every unresolved fold group (reason/kind/origin/label/factor/victim) with the loadout-side carrier verdict for the granted channel.",
-   "status": "active"
-  },
-  "_dpsm_work/battle_select.py": {
-   "evidence": "R56: wired into n0_acceptance (--selftest, synthetic exports in a temp dir); it is the offline half of the battle-reference feature",
-   "expected_exit": "0 resolved / 2 missing / 3 ambiguous-or-conflict / 4 content changed / 5 unfinished sample / 6 usage",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "battle exports under BepInEx/plugins/DpsMeter/exports (battle_*.json); a selection file written by this tool",
-   "kind": "cli",
-   "lines": 596,
-   "outputs": [
-    "selection.json (--out; id/revision/hash/path/quest/state/order)",
-    "compare reports via contrib.compare"
-   ],
-   "purpose": "R56 (plan section 7): turn a copied battle reference (full id, launch+sequence, or legacy:<sha256>) into an EXPLICIT list of files, refuse missing/ambiguous/conflicting inputs instead of comparing a partial set, and re-check every content hash before handing the absolute paths to contrib.compare.",
    "status": "active"
   },
   "_dpsm_work/batch_snapshot.py": {
@@ -77,6 +61,55 @@
    "purpose": "RF0 section 5.5: freeze ONE batch input list as a hard-linked snapshot, independent of a live game session.",
    "status": "active"
   },
+  "_dpsm_work/battle_digest.py": {
+   "evidence": "P1 AI battle digest & manual evaluation CLI with --selftest",
+   "expected_exit": "0 ok / 1 error / 2 manual --eval blocked by missing AI config",
+   "has_selftest": true,
+   "imports_local": [
+    "_dpsm_work/battle_model.py"
+   ],
+   "in_pipeline": true,
+   "input_versions": "exports/battle_*.json + masterdata/*.json",
+   "kind": "cli",
+   "lines": 1785,
+   "outputs": [
+    "BepInEx/plugins/DpsMeter/digests/digest_*.md (optional *_review.md on manual --eval)"
+   ],
+   "purpose": "Compress full battle exports + masterdata into compact AI-ready Markdown digests with dead-talent/multiplier/survival/A-B diff diagnostics and strictly manual --eval.",
+   "status": "active"
+  },
+  "_dpsm_work/battle_model.py": {
+   "evidence": "L1 counterfactual gear/engraving optimizer + L2 30fps Monte Carlo simulator with --selftest",
+   "expected_exit": "0 ok / 1 error",
+   "has_selftest": true,
+   "imports_local": [],
+   "in_pipeline": true,
+   "input_versions": "exports/battle_*.json + masterdata/*.json (optional inventory/whatif JSON)",
+   "kind": "cli",
+   "lines": 3060,
+   "outputs": [
+    "BepInEx/plugins/DpsMeter/models/model_*.md",
+    "BepInEx/plugins/DpsMeter/models/model_*.json"
+   ],
+   "purpose": "DpsMeter Offline Battle Modeler: L1 Counterfactual Optimizer + L2 Monte Carlo Simulator.",
+   "status": "active"
+  },
+  "_dpsm_work/battle_select.py": {
+   "evidence": "R56: wired into n0_acceptance (--selftest, synthetic exports in a temp dir); it is the offline half of the battle-reference feature",
+   "expected_exit": "0 resolved / 2 missing / 3 ambiguous-or-conflict / 4 content changed / 5 unfinished sample / 6 usage",
+   "has_selftest": true,
+   "imports_local": [],
+   "in_pipeline": true,
+   "input_versions": "battle exports under BepInEx/plugins/DpsMeter/exports (battle_*.json); a selection file written by this tool",
+   "kind": "cli",
+   "lines": 590,
+   "outputs": [
+    "selection.json (--out; id/revision/hash/path/quest/state/order)",
+    "compare reports via contrib.compare"
+   ],
+   "purpose": "R56 (plan section 7): turn a copied battle reference (full id, launch+sequence, or legacy:<sha256>) into an EXPLICIT list of files, refuse missing/ambiguous/conflicting inputs instead of comparing a partial set, and re-check every content hash before handing the absolute paths to contrib.compare.",
+   "status": "active"
+  },
   "_dpsm_work/budget_census.py": {
    "evidence": "第 4 轮把自测夹具从活目录改为 --exports",
    "expected_exit": "0 = 普查/自测通过;1 = 自测红或有预算异常",
@@ -92,6 +125,21 @@
    "purpose": "N6 budget & residual census (read-only over the export corpus).",
    "status": "active"
   },
+  "_dpsm_work/build_release.py": {
+   "evidence": "Batch 2 optimization: reproducible Release zip packaging with SHA256SUMS and --selftest",
+   "expected_exit": "0 ok / 1 build or version mismatch",
+   "has_selftest": true,
+   "imports_local": [],
+   "in_pipeline": false,
+   "input_versions": "src/BuildInfo.cs, src/DpsMeter.csproj, bin/Release/DpsMeter.dll",
+   "kind": "cli",
+   "lines": 151,
+   "outputs": [
+    "releases/DpsMeter-v<ver>.zip"
+   ],
+   "purpose": "Build, test and package a clean DpsMeter release zip with SHA256SUMS and player-preset config.",
+   "status": "active"
+  },
   "_dpsm_work/check_contribution_layout.py": {
    "evidence": "PROJECT-STATUS §4;RF1 起进入验收流水线",
    "expected_exit": "0 = 布局合规;1 = 有布局回归",
@@ -100,7 +148,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料(冻结快照)",
    "kind": "guard",
-   "lines": 446,
+   "lines": 450,
    "outputs": [
     "none (read-only over exports)"
    ],
@@ -130,7 +178,7 @@
    "in_pipeline": true,
    "input_versions": "当前 41 份文档",
    "kind": "guard",
-   "lines": 199,
+   "lines": 270,
    "outputs": [
     "none (read-only)"
    ],
@@ -145,7 +193,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "guard",
-   "lines": 1172,
+   "lines": 2968,
    "outputs": [
     "none (read-only)"
    ],
@@ -190,7 +238,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "guard",
-   "lines": 254,
+   "lines": 293,
    "outputs": [
     "none (read-only)"
    ],
@@ -207,7 +255,7 @@
    "in_pipeline": true,
    "input_versions": "BepInEx/config/dpsmeter_runtime.log + 导出",
    "kind": "guard",
-   "lines": 455,
+   "lines": 523,
    "outputs": [
     "none (read-only)"
    ],
@@ -222,7 +270,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "guard",
-   "lines": 189,
+   "lines": 194,
    "outputs": [
     "none (read-only)"
    ],
@@ -267,7 +315,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料 + 版本/口径规则",
    "kind": "census",
-   "lines": 641,
+   "lines": 664,
    "outputs": [
     "--out 指定的报告"
    ],
@@ -295,7 +343,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 273,
+   "lines": 332,
    "outputs": [],
    "purpose": "Log-share split and aggregation. Implements dictionary sections 2 and 4.",
    "status": "indexed"
@@ -308,7 +356,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 99,
+   "lines": 130,
    "outputs": [],
    "purpose": "fold -> rule owner. Implements the ladder of dictionary section 4.",
    "status": "indexed"
@@ -324,7 +372,7 @@
    "in_pipeline": true,
    "input_versions": "两份导出/基线",
    "kind": "census",
-   "lines": 652,
+   "lines": 655,
    "outputs": [
     "--out 报告"
    ],
@@ -341,7 +389,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "gate",
-   "lines": 509,
+   "lines": 543,
    "outputs": [
     "none (read-only)"
    ],
@@ -382,7 +430,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 160,
+   "lines": 205,
    "outputs": [],
    "purpose": "Data model for the contribution core. Pure data, no I/O, no business logic.",
    "status": "indexed"
@@ -410,7 +458,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 181,
+   "lines": 206,
    "outputs": [],
    "purpose": "Contribution JSON draft (schemaVersion 0.1-draft). Not part of the plugin export.",
    "status": "indexed"
@@ -426,7 +474,7 @@
     "_dpsm_work/check_docs_123.py"
    ],
    "kind": "input",
-   "lines": 208,
+   "lines": 211,
    "outputs": [],
    "purpose": "Text reports: the full v1 report and the legacy (Stage 0) compatible table.",
    "status": "referenced-input"
@@ -439,7 +487,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 155,
+   "lines": 166,
    "outputs": [],
    "purpose": "Phase G item 1 (offline, GO per REVIEW-phaseG-recon): the 1.15 census.",
    "status": "indexed"
@@ -482,7 +530,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料(跳过 quest 9999)",
    "kind": "gate",
-   "lines": 480,
+   "lines": 483,
    "outputs": [
     "none (read-only)"
    ],
@@ -512,7 +560,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 195,
+   "lines": 217,
    "outputs": [],
    "purpose": "Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6).",
    "status": "indexed"
@@ -527,7 +575,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "indexed",
-   "lines": 236,
+   "lines": 256,
    "outputs": [],
    "purpose": "Identity, accounting and coverage checks (dictionary section 9).",
    "status": "indexed"
@@ -605,7 +653,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "census",
-   "lines": 816,
+   "lines": 832,
    "outputs": [
     "applicability.json(--out)"
    ],
@@ -637,11 +685,26 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "report",
-   "lines": 548,
+   "lines": 551,
    "outputs": [
     "--out 报告(MD/JSON)"
    ],
    "purpose": "N5 decision report: from the audited comparison layer to a decision (roadmap N5).",
+   "status": "active"
+  },
+  "_dpsm_work/deploy.py": {
+   "evidence": "Batch 2 optimization: safe deploy helper enforcing AGENTS.md section 5 without copying exports/",
+   "expected_exit": "0 deployed or dry-run ok / 1 blocked",
+   "has_selftest": true,
+   "imports_local": [],
+   "in_pipeline": true,
+   "input_versions": "src/bin/Release/DpsMeter.dll, BepInEx/plugins/DpsMeter/DpsMeter.dll",
+   "kind": "cli",
+   "lines": 268,
+   "outputs": [
+    "deploy-backup/pre-<tag>-<sha8>/ (DLL + cfg only)"
+   ],
+   "purpose": "Safely deploy DpsMeter.dll: check game not running, back up only DLL+cfg, verify SHA256 and crash anchors.",
    "status": "active"
   },
   "_dpsm_work/evidence_1152_probe_151.py": {
@@ -1083,7 +1146,7 @@
    "in_pipeline": true,
    "input_versions": "one evidence bundle written by the plugin under BepInEx/plugins/DpsMeter/extract/extract_*/",
    "kind": "cli",
-   "lines": 394,
+   "lines": 411,
    "outputs": [
     "extract_verify_report.txt"
    ],
@@ -1126,7 +1189,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "cli",
-   "lines": 735,
+   "lines": 754,
    "outputs": [
     "acceptance archive under --out (RESULTS.md, runs.json, corpus_manifest.json)"
    ],
@@ -1141,7 +1204,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料",
    "kind": "report",
-   "lines": 1043,
+   "lines": 1137,
    "outputs": [
     "pairtrusted_impact_report.json/.txt(已在 .gitignore 声明为派生)"
    ],
@@ -1210,7 +1273,7 @@
    "in_pipeline": true,
    "input_versions": "仓库文件 + 冻结导出清单",
    "kind": "guard",
-   "lines": 318,
+   "lines": 320,
    "outputs": [
     "baseline-manifest.json(--write)"
    ],
@@ -1256,6 +1319,21 @@
    "purpose": "Probe the two newest exports (round 6 intake). Read-only; prints ASCII facts.",
    "status": "indexed"
   },
+  "_dpsm_work/status_snapshot.py": {
+   "evidence": "Batch 3 optimization: single-source status snapshot generator with --selftest",
+   "expected_exit": "0 ok / 1 error",
+   "has_selftest": true,
+   "imports_local": [],
+   "in_pipeline": false,
+   "input_versions": "BuildInfo.cs, DpsMeter.csproj, Contribution.cs, deployed DLL, BehaviorTests, negative_control, exports/",
+   "kind": "cli",
+   "lines": 153,
+   "outputs": [
+    "STATUS-SNAPSHOT.json"
+   ],
+   "purpose": "Generate a single-source machine-readable status snapshot and compact Markdown table directly from repo artifacts.",
+   "status": "active"
+  },
   "_dpsm_work/tests/il_equiv.py": {
    "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
    "expected_exit": "",
@@ -1277,7 +1355,7 @@
    "in_pipeline": false,
    "input_versions": "",
    "kind": "cli",
-   "lines": 638,
+   "lines": 1935,
    "outputs": [
     "stdout mutation report (no files written)"
    ],
@@ -1305,7 +1383,7 @@
    "in_pipeline": false,
    "input_versions": "仓库源码(不含 obj/bin/acceptance)",
    "kind": "census",
-   "lines": 227,
+   "lines": 236,
    "outputs": [
     "tool_registry.json(--seed)"
    ],
@@ -1333,7 +1411,7 @@
    "in_pipeline": true,
    "input_versions": "导出语料(批次须 --exports 指向冻结快照)",
    "kind": "guard",
-   "lines": 500,
+   "lines": 504,
    "outputs": [
     "--out 报告"
    ],

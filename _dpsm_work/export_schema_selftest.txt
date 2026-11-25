@@ -38,6 +38,21 @@ PASS REJECTS a skillTimeline kind label that contradicts its type caught=1  [ski
 PASS accepts a well-formed overflowCensus section         caught=0
 PASS REJECTS an overflowCensus row whose landed is the overflow caught=1  [overflowCensus.rows[0].landed=76015 but max(0, nominal-result)=500000]
 PASS REJECTS an overflowCensus whose oversized exceeds its calls caught=1  [overflowCensus.oversized=3 > calls=2]
+PASS accepts a well-formed published-vs-landed/2 overflowCensus caught=0
+PASS REJECTS published-vs-landed/2 without legacyPublished/lifeHealed caught=2  [overflowCensus.legacyPublished missing (required in published-vs-landed/2 / >=1.7.64); overflowCensus.lifeHealed missing (required in published-vs-landed/2 / >=1.7.64)]
+PASS REJECTS overflowCensus.lifeHealed exceeding lifeReadable caught=1  [overflowCensus.lifeHealed=5 > lifeReadable=2]
+PASS accepts well-formed givenCopies with skipped <= diffGi caught=0
+PASS REJECTS givenCopies.skipped exceeding diffGi         caught=1  [givenCopies.skipped=2 > diffGi=1 (only diff-gi copies can be skipped)]
+PASS REJECTS boolean givenCopies.skipped                  caught=1  [givenCopies.skipped type=bool want=int]
+PASS accepts well-formed actors[].survival and actors[].profile caught=0
+PASS REJECTS empty actors[].survival (unobserved must be omitted) caught=5  [actors[0].survival is empty (unobserved survival must be omitted); actors[0].survival.minHpPct missing; actors[0].survival.endHpPct missing]
+PASS REJECTS actors[].survival.deathTime when deathCount is 0 caught=1  [actors[0].survival.deathTime present but deathCount=0]
+PASS REJECTS empty actors[].profile (uncaptured must be omitted) caught=10  [actors[0].profile is empty (uncaptured profile must be omitted); actors[0].profile.unitId missing; actors[0].profile.level missing]
+PASS REJECTS empty actors[].profile.skills (must be omitted when empty) caught=1  [actors[0].profile.skills is empty (writer omits skills when none captured)]
+PASS accepts well-formed skillTimeline.enemyRows          caught=0
+PASS REJECTS empty skillTimeline.enemyRows (must be omitted when empty) caught=1  [skillTimeline.enemyRows is empty (writer omits enemyRows when no enemy cast was recorded)]
+PASS REJECTS skillTimeline.enemyRows row whose n disagrees with stamps caught=2  [skillTimeline.enemyRows[0].n=9 but t has 2 stamps; skillTimeline.enemyRows[0] 9 stamps + 1 folded != 3 events: an activation went missing between the counter and the stamps]
+PASS REJECTS negative giveTalentRaw.shareTrackedScans     caught=1  [giveTalentRaw.shareTrackedScans=-1 is negative]
 PASS REJECTS a broken per-actor base+self+assist=total identity caught=1  [contribution.actors[key=2] identity broken: base+self+assist(1) != total(1000)]
 PASS REJECTS a broken per-actor base+self+received=direct identity (1.2) caught=1  [contribution.actors[key=1] credits exceed the damage: base+self+received(1800) > direct(400)]
 PASS REJECTS an actor without receivedAssist              caught=1  [contribution.actors[] entry missing receivedAssist]

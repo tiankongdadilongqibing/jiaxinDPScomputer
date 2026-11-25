@@ -3,9 +3,9 @@
 BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 / 归属贡献 / 未归因伤害,
 并把每一场战斗导出为 JSON(供离线核对与回归)。
 
-- 当前版本:**1.7.11**(重构后的构建)
+- 当前版本:**1.7.64**(单源实时快照见 `python _dpsm_work/status_snapshot.py --markdown`)
 - 依赖:Unity 6000.3.5f2 + BepInEx(IL2CPP)
-- 构建:dotnet SDK 6
+- 构建:dotnet SDK 6(`DpsMeter.csproj` 使用相对 `$(GameDir)` 路径,无硬编码盘符)
 - 验证纪律:每次改动都要过"构建 + 行为测试 + 变异负控 + 离线验收 + 文档守卫"(见下)
 
 ---
@@ -40,29 +40,32 @@ BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 
 
 产出:_dpsm_work/src/bin/Release/DpsMeter.dll。要求 0 警告 0 错误。
 
-## 4. 部署与回退(请先关闭游戏)
+## 4. 部署、打包与回退(请先关闭游戏)
 
-替换运行中的 DLL 前必须:
+推荐使用一键安全部署脚本(自动检查游戏进程未运行、仅备份 DLL+配置而不误拷 `exports/`、校验前后 SHA256 与 1.0.48/1.0.49 崩溃锚点):
 
-1. 确认游戏进程未运行,且部署文件未被占用;
-2. 备份 BepInEx/plugins/DpsMeter 整个目录;
-3. 记录替换前后的 SHA256;
-4. 替换后复核"永不改动"的历史文件哈希未变。
+    python _dpsm_work/deploy.py --dry-run --tag r116
+    python _dpsm_work/deploy.py --tag r116
+
+打包发布 zip(自动构建 + 跑行为测试 + 打包玩家精简配置模板 `dev.dpsmeter.player.cfg` 与 `SHA256SUMS.txt`):
+
+    python _dpsm_work/build_release.py
 
 回退(一条命令,游戏关闭时执行):
 
-    Copy-Item _dpsm_work/deploy-backup/baseline-1.7.11/DpsMeter.dll BepInEx/plugins/DpsMeter/DpsMeter.dll -Force
+    Copy-Item _dpsm_work/deploy-backup/pre-r116-E9FDD125/DpsMeter.dll BepInEx/plugins/DpsMeter/DpsMeter.dll -Force
 
-当前部署 = 433,664 字节 / SHA256 C1DBBD8F…(含战斗编号 battle-ref/1 与精确选场);上一版 = 433,664 字节 / F6948470…(备份在 _dpsm_work/deploy-backup/pre-r57-F6948470/);基线 = 387,072 字节 / 36EC96D4…(备份在 _dpsm_work/deploy-backup/baseline-1.7.11/)。
+当前部署信息与实时计数以单源脚本输出为准:`python _dpsm_work/status_snapshot.py --markdown`(产物 `_dpsm_work/STATUS-SNAPSHOT.json`)。
 
 ## 5. 验证(改完必须跑的)
 
 | 层 | 命令 | 规模 |
 |---|---|---|
-| 行为测试 | dotnet run --project _dpsm_work/tests/BehaviorTests/BehaviorTests.csproj -c Release -- --quiet | 950 用例 / 98 组 |
-| 变异负控 | python _dpsm_work/tests/negative_control.py | 131 例,每例必须让具名用例变红 |
-| 离线验收 | python _dpsm_work/n0_acceptance.py(--out 指定输出目录) | 44 条命令 / 76 条检查 |
+| 行为测试 | dotnet run --project _dpsm_work/tests/BehaviorTests/BehaviorTests.csproj -c Release -- --quiet | 1920 用例 / 147 组 |
+| 变异负控 | python _dpsm_work/tests/negative_control.py (支持 `--workers N` 并行与 `--changed` 增量) | 354 例,每例必须让具名用例变红 |
+| 离线验收 | python _dpsm_work/n0_acceptance.py(--out 指定相对 `_dpsm_work` 的目录名) | 47 条命令 / 79 条检查 |
 | 文档收敛 | python _dpsm_work/check_doc_convergence.py(12 条规则 R1–R12) | 数字、版本、部署哈希、"未做"措辞 |
+| 状态快照 | python _dpsm_work/status_snapshot.py --write --markdown | 单源同步版本/哈希/用例/语料计数 |
 | 其他守卫 | check_docs_123.py / refactor_final_check.py / check_tool_registry.py / check_contribution_layout.py / repo_manifest.py --verify / archive_index.py | — |
 
 **核心纪律**:每一道闸门都必须有"篡改 ⇒ 变红"的对照;改了流水线的命令/检查数、或部署哈希,
@@ -85,6 +88,14 @@ BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 
    训练场 9999 与未终局会被 `compare` 拒绝(这是设计)。详见 `_dpsm_work/REPORT-精确选场-R56.md` §7。
 2. **取证**:战斗结束默认写出自包含证据包(`BepInEx/plugins/DpsMeter/extract/`,由 `ExtractOnBattleEnd`
    控制,默认开),用 `python _dpsm_work/extract_verify.py` 校验 manifest 与未归因普查。
+3. **AI 战后评价与配装/配队简报(手动开启)**:
+   - 生成简报(零网络,自动做同关 A/B 对比、0 触发词条与乘区瓶颈检测,并可一键复制到剪贴板):
+     `python _dpsm_work/battle_digest.py --latest --compare-prev --clip`
+   - 离线战斗建模与 L2 回测(L1 反事实全词条池寻优 + L2 蒙特卡洛胜率仿真 + `--backtest` 实测回测误差):
+     `python _dpsm_work/battle_model.py --latest --runs 2000` / `python _dpsm_work/battle_model.py --latest --backtest --runs 400`
+   - 如需手动调用 OpenAI 兼容接口出评(默认关闭,绝不自动发请求):先初始化本地配置
+     `python _dpsm_work/battle_digest.py --init-ai-config`(写入 gitignored `BepInEx/config/dpsmeter_ai.local.json`),填好后手动运行
+     `python _dpsm_work/battle_digest.py --latest --compare-prev --eval`。
    详见 `_dpsm_work/EXTRACTION-FLOW.md`。
 3. **复算**(一手证据永远是导出文件):在 `_dpsm_work` 下跑
    `python -m contrib.crosscheck <导出>`(文件里的 `contribution` 段 ↔ 离线核心逐字段)与

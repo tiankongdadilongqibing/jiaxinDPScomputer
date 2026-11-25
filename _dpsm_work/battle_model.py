@@ -1,0 +1,3204 @@
+# -*- coding: utf-8 -*-
+"""
+DpsMeter Offline Battle Modeler: L1 Counterfactual Optimizer + L2 Monte Carlo Simulator.
+
+Combines deterministic reverse-engineered damage/healing formulas, dumped masterdata
+(artifact / engraving / engraving_ability / engraving_mutate / equipment / battle_define),
+and live v1.7.63 telemetry (events[].calc, actors[].profile, hpTrace, shieldTrace,
+skillTimeline) into two offline modeling engines:
+  - L1 (Counterfactual Replay & Full-Pool Gear Optimizer): holds a battle's observed
+    hit/heal timeline fixed, strips equipped gear from live stats to recover the exact
+    unit chassis, and evaluates candidate Artifact + Main Engraving + Mutate Substat
+    loadouts (enforcing isUnique, non-stacking clauses, and vanguard restrictions).
+  - L2 (Discrete-Event Monte Carlo Simulator): runs N stochastic trials at 0.1s (3-frame)
+    or 1/30s resolution with per-unit Common Random Number (CRN) streams over skill CDs,
+    evasion, blindness, crit, freeze, time-stop, instant-death, revives, comeback timers,
+    damage substitution (1060), and arena heal-reversal windows.
+
+Strictly offline (ZERO network I/O, ZERO game process interaction).
+Stdout is ASCII-only (Windows GBK safe); Markdown and JSON reports are UTF-8.
+
+USAGE:
+    python _dpsm_work/battle_model.py --latest --runs 2000
+    python _dpsm_work/battle_model.py --latest --unit "ヒメリナ・ラリッサ" --runs 3000
+    python _dpsm_work/battle_model.py --latest --unit "T.O.W.E.R.typeR" --lock-artifacts
+    python _dpsm_work/battle_model.py --battle <path_or_id> --whatif recipe.json --runs 5000
+    python _dpsm_work/battle_model.py --selftest
+"""
+
+import argparse
+import collections
+import copy
+import glob
+import json
+import math
+import os
+import random
+import re
+import statistics
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(ROOT)
+EXPORTS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "exports")
+MASTERDATA_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "masterdata")
+MODELS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "models")
+DEFAULT_INVENTORY_PATH = os.path.join(REPO, "BepInEx", "config", "dpsmeter_inventory.local.json")
+
+
+def _fmt_num(v):
+    if v is None:
+        return "-"
+    av = abs(v)
+    if av >= 100_000_000:
+        return f"{v / 100_000_000:.2f}亿"
+    if av >= 10_000:
+        return f"{v / 10_000:.1f}万"
+    return f"{int(round(v)):,}"
+
+
+def _fmt_signed(v):
+    if v is None:
+        return "-"
+    av = abs(v)
+    sign = "+" if v >= 0 else "-"
+    if av >= 100_000_000:
+        return f"{sign}{av / 100_000_000:.2f}亿"
+    if av >= 10_000:
+        return f"{sign}{av / 10_000:.1f}万"
+    return f"{sign}{int(round(av)):,}"
+
+
+def _wilson_ci95(wins, n):
+    if n <= 0:
+        return (0.0, 0.0)
+    z = 1.959964
+    p = wins / float(n)
+    denom = 1.0 + z * z / n
+    center = (p + z * z / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+# ---------------------------------------------------------------------------
+# 1. Effect Specification & Masterdata Catalog
+# ---------------------------------------------------------------------------
+
+def _empty_effect():
+    return {
+        "hp_pct": 0.0,
+        "atk_pct": 0.0,
+        "def_pct": 0.0,
+        "mdef_pct": 0.0,
+        "aspd_pct": 0.0,
+        "aspd_nostack": {},       # key -> pct (non-stacking duplicates ignored)
+        "move_pct": 0.0,
+        "crit_rate": 0.0,
+        "crit_dmg": 0.0,
+        "pen": 0.0,
+        "heal_rate": 0.0,
+        "evasion": 0.0,
+        "os_first_cd_pct": 0.0,
+        "os_atk_pct": 0.0,
+        "low50_def_pct": 0.0,
+        "def_to_atk_pct": 0.0,
+        "mdef_to_atk_pct": 0.0,
+        "hp_to_atk_pct": 0.0,
+        "as1_crit_3s": 0.0,
+        "os_crit_3s": 0.0,
+        "os_aspd_5s": 0.0,
+        "os_team_aspd_10s": 0.0,
+        "dealt_all": [],          # list of multiplicative percentages e.g. [20, 5] -> *1.20*1.05
+        "dealt_phys": [],
+        "dealt_mag": [],
+        "dealt_hp80_van": [],
+        "dealt_status": [],       # list of (status_name, pct)
+        "block_enemy_vuln": [],
+        "onhit_pdef_shred": 0.0,
+        "onhit_mdef_shred": 0.0,
+        "bonus_pen_atk_pct": 0.0, # #16: +10% per copy
+        "as1_bonus_phys_pct": 0.0,
+        "as1_bonus_mag_pct": 0.0,
+        "onhit_stun": 0.0,
+        "taken_all_red": [],      # list of reduction % e.g. [9] -> *0.91
+        "taken_phys_red": [],
+        "taken_mag_red": [],
+        "taken_hp50_van_red": [],
+        "taken_hp20_van_red": [],
+        "os_invuln_3s": False,
+        "revives": [],            # list of revive hp%
+        "comeback_short_pct": 0.0,
+        "periodic_heals": [],     # list of (interval_s, maxhp_pct)
+        "os_regen_3s_pct": 0.0,
+        "start_barrier_nostack": {},
+        "resist_all_9": 0.0,
+        "resist_burn": 0.0,
+    }
+
+
+def _merge_effects(eff_list):
+    out = _empty_effect()
+    for e in eff_list:
+        if not e:
+            continue
+        for k in (
+            "hp_pct", "atk_pct", "def_pct", "mdef_pct", "aspd_pct", "move_pct",
+            "crit_rate", "crit_dmg", "pen", "heal_rate", "evasion",
+            "os_first_cd_pct", "os_atk_pct", "low50_def_pct",
+            "def_to_atk_pct", "mdef_to_atk_pct", "hp_to_atk_pct",
+            "as1_crit_3s", "os_crit_3s", "os_aspd_5s", "os_team_aspd_10s",
+            "onhit_pdef_shred", "onhit_mdef_shred",
+            "bonus_pen_atk_pct", "as1_bonus_phys_pct", "as1_bonus_mag_pct",
+            "onhit_stun", "comeback_short_pct", "os_regen_3s_pct",
+            "resist_all_9", "resist_burn",
+        ):
+            out[k] += e[k]
+        for nk, nv in e["aspd_nostack"].items():
+            out["aspd_nostack"][nk] = max(out["aspd_nostack"].get(nk, 0.0), nv)
+        for nk, nv in e["start_barrier_nostack"].items():
+            out["start_barrier_nostack"][nk] = max(out["start_barrier_nostack"].get(nk, 0.0), nv)
+        for lk in (
+            "dealt_all", "dealt_phys", "dealt_mag", "dealt_hp80_van",
+            "dealt_status", "block_enemy_vuln",
+            "taken_all_red", "taken_phys_red", "taken_mag_red",
+            "taken_hp50_van_red", "taken_hp20_van_red",
+            "revives", "periodic_heals",
+        ):
+            out[lk].extend(e[lk])
+        if e["os_invuln_3s"]:
+            out["os_invuln_3s"] = True
+    return out
+
+
+def _total_aspd_pct(eff):
+    return eff["aspd_pct"] + sum(eff["aspd_nostack"].values())
+
+
+def _total_start_barrier_pct(eff):
+    return sum(eff["start_barrier_nostack"].values())
+
+
+class ModelCatalog:
+    def __init__(self, master_dir):
+        self.master_dir = master_dir
+        self.artifacts_by_id = {}
+        self.artifacts_by_name = {}
+        self.top_artifacts = []       # max-grade per seriesId
+        self.engravings = {}          # id -> row
+        self.engravings_by_name = {}
+        self.engraving_abilities = {} # id -> row
+        self.mutates = {}             # id -> row
+        self.mutates_by_text = {}
+        self.quests = {}
+        self.crit_limit_default = 50
+        self._load()
+
+    def _read_rows(self, name):
+        if not self.master_dir:
+            return []
+        path = os.path.join(self.master_dir, name + ".json")
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            return obj.get("rows") or []
+        except Exception:
+            return []
+
+    def _load(self):
+        for r in self._read_rows("battle_define"):
+            if r.get("define") == "Parameter_CriticalRateLimit":
+                try:
+                    self.crit_limit_default = int(r.get("value") or 50)
+                except ValueError:
+                    pass
+        for r in self._read_rows("quest"):
+            if isinstance(r.get("id"), int):
+                self.quests[r["id"]] = r
+        by_series = collections.defaultdict(list)
+        for r in self._read_rows("artifact"):
+            aid = r.get("id")
+            if isinstance(aid, int):
+                self.artifacts_by_id[aid] = r
+                sid = r.get("seriesId", aid)
+                by_series[sid].append(r)
+        for sid, group in sorted(by_series.items()):
+            best = max(group, key=lambda x: (x.get("grade", 0), x.get("id", 0)))
+            self.top_artifacts.append(best)
+            nm = (best.get("name") or "").strip()
+            if nm:
+                self.artifacts_by_name[nm] = best
+        for r in self.artifacts_by_id.values():
+            nm = (r.get("name") or "").strip()
+            if nm and nm not in self.artifacts_by_name:
+                self.artifacts_by_name[nm] = r
+
+        for r in self._read_rows("engraving"):
+            ab_id = r.get("abilityId") or r.get("id")
+            if isinstance(ab_id, int):
+                self.engravings[ab_id] = r
+                nm = (r.get("name") or "").strip()
+                if nm:
+                    self.engravings_by_name[nm] = ab_id
+        for r in self._read_rows("engraving_ability"):
+            if isinstance(r.get("id"), int):
+                self.engraving_abilities[r["id"]] = r
+        for r in self._read_rows("engraving_mutate"):
+            mid = r.get("id")
+            if isinstance(mid, int):
+                self.mutates[mid] = r
+                txt = " ".join(str(r.get("text") or "").split())
+                if txt:
+                    self.mutates_by_text[txt] = mid
+
+    def is_main_engraving_ab(self, ab):
+        if not isinstance(ab, dict):
+            return False
+        name = (ab.get("name") or "").strip()
+        ab_id = ab.get("id")
+        if name.endswith("の刻印"):
+            return True
+        if ab_id in self.engravings and name and name == (self.engravings[ab_id].get("name") or "").strip():
+            return True
+        norm = " ".join(name.split())
+        if norm in self.mutates_by_text:
+            return False
+        tals = ab.get("talents") or []
+        if tals and all(str(t.get("timing") or "") in ("Status", "26") for t in tals):
+            return True
+        return False
+
+    def infer_main_engraving_level(self, ab):
+        ab_id = ab.get("id")
+        raw_lv = ab.get("level") or 1
+        tals = ab.get("talents") or []
+        p0 = None
+        if tals and isinstance(tals[0].get("p"), list) and tals[0]["p"]:
+            p0 = tals[0]["p"][0]
+        ea = self.engraving_abilities.get(ab_id)
+        if ea and ea.get("entries"):
+            if p0 is not None:
+                for idx, ent in enumerate(ea["entries"]):
+                    et = ent.get("talents") or []
+                    if et and et[0].get("param") and et[0]["param"][0][0] == p0:
+                        return ent.get("level") or (idx + 1)
+            idx = max(0, min(len(ea["entries"]) - 1, raw_lv - 1))
+            return ea["entries"][idx].get("level") or (idx + 1)
+        return raw_lv
+
+    def main_engraving_effect(self, eng_id, level, unit_ctx=None):
+        eff = _empty_effect()
+        ea = self.engraving_abilities.get(eng_id)
+        if not ea or not ea.get("entries"):
+            return eff
+        entries = ea["entries"]
+        idx = max(0, min(len(entries) - 1, (level or 5) - 1))
+        ent = entries[idx]
+        txt = str(ent.get("text") or "")
+        nostack = "重複しない" in txt
+        for t in ent.get("talents") or []:
+            tid = t.get("talentId")
+            val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+            if tid == 1:
+                eff["hp_pct"] += val
+            elif tid == 6:
+                eff["atk_pct"] += val
+            elif tid == 11:
+                eff["def_pct"] += val
+            elif tid == 16:
+                eff["mdef_pct"] += val
+            elif tid == 21:
+                eff["move_pct"] += val
+            elif tid == 26:
+                if nostack:
+                    eff["aspd_nostack"][f"eng_{eng_id}"] = val
+                else:
+                    eff["aspd_pct"] += val
+            elif tid == 78:
+                eff["crit_rate"] += val
+            elif tid == 80:
+                eff["crit_dmg"] += val
+            elif tid == 86:
+                eff["pen"] += val
+            elif tid == 88:
+                eff["heal_rate"] += val
+            elif tid == 90:
+                eff["evasion"] += val
+        return eff
+
+    def mutate_effect(self, mut_id, unit_ctx=None):
+        eff = _empty_effect()
+        r = self.mutates.get(mut_id)
+        if not r:
+            return eff
+        is_van = (unit_ctx or {}).get("position", 1) == 1
+        if r.get("conditionCategory") == 1 and not is_van:
+            return eff
+        if mut_id == 1:
+            eff["dealt_mag"].append(10.0)
+        elif mut_id == 2:
+            eff["dealt_phys"].append(10.0)
+        elif mut_id == 3:
+            eff["taken_mag_red"].append(15.0)
+        elif mut_id == 4:
+            eff["taken_phys_red"].append(15.0)
+        elif mut_id == 5:
+            eff["taken_hp20_van_red"].append(40.0)
+        elif mut_id == 6:
+            eff["dealt_hp80_van"].append(20.0)
+        elif mut_id == 7:
+            eff["os_invuln_3s"] = True
+        elif mut_id == 8:
+            eff["os_team_aspd_10s"] += 5.0
+        elif mut_id == 9:
+            eff["move_pct"] += 10.0
+        elif mut_id == 10:
+            eff["as1_bonus_phys_pct"] += 20.0
+        elif mut_id == 11:
+            eff["as1_bonus_mag_pct"] += 20.0
+        elif mut_id == 12:
+            eff["as1_crit_3s"] += 50.0
+        elif mut_id == 13:
+            eff["os_crit_3s"] += 50.0
+        elif mut_id == 14:
+            eff["os_aspd_5s"] += 30.0
+        elif mut_id == 15:
+            eff["onhit_stun"] += 3.0
+        elif mut_id == 16:
+            eff["bonus_pen_atk_pct"] += 10.0
+        elif mut_id == 17:
+            eff["os_first_cd_pct"] += 10.0
+        elif mut_id == 18:
+            eff["onhit_pdef_shred"] += 5.0
+        elif mut_id == 19:
+            eff["onhit_mdef_shred"] += 5.0
+        elif mut_id == 20:
+            eff["os_regen_3s_pct"] += 2.0
+        elif mut_id == 21:
+            eff["comeback_short_pct"] += 50.0
+        elif mut_id == 23:
+            eff["def_to_atk_pct"] += 50.0
+        elif mut_id == 24:
+            eff["mdef_to_atk_pct"] += 50.0
+        elif mut_id == 25:
+            eff["hp_to_atk_pct"] += 2.0
+        elif mut_id == 26:
+            eff["block_enemy_vuln"].append(10.0)
+        elif mut_id == 28:
+            eff["revives"].append(30.0)
+        else:
+            # Generic fallback for synthetic/future mutates
+            txt = str(r.get("text") or "")
+            for t in r.get("talents") or []:
+                tid = t.get("talentId")
+                val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+                if tid == 1005:
+                    eff["dealt_all"].append(val)
+                elif tid == 1006:
+                    eff["taken_all_red"].append(val)
+        return eff
+
+    def artifact_effect(self, art_id, unit_ctx=None, runtime_ab=None):
+        eff = _empty_effect()
+        r = self.artifacts_by_id.get(art_id)
+        pos = (unit_ctx or {}).get("position", 1)
+        is_van = (pos == 1)
+        tribe_id = (unit_ctx or {}).get("tribeId", 0)
+        attr_id = (unit_ctx or {}).get("attrId", 0)
+
+        if not r:
+            # Fallback to runtime ability talents (e.g. synthetic selftest fixtures)
+            if runtime_ab:
+                for t in runtime_ab.get("talents") or []:
+                    tid = t.get("type")
+                    pv = (t.get("p") or [0])[0]
+                    cond = str(t.get("cond") or "")
+                    if tid == 1005:
+                        if "Frozen" in cond:
+                            eff["dealt_status"].append(("凍結", float(pv)))
+                        else:
+                            eff["dealt_all"].append(float(pv))
+                    elif tid == 1006:
+                        eff["taken_all_red"].append(float(pv))
+                    elif tid == 6:
+                        eff["atk_pct"] += float(pv)
+                    elif tid == 1:
+                        eff["hp_pct"] += float(pv)
+                    elif tid == 86:
+                        eff["pen"] += float(pv)
+            return eff
+
+        txt = " ".join(str(r.get("text") or "").split())
+        series = r.get("seriesId", art_id)
+        nostack = "重複しない" in txt
+
+        # Series-exact handling for multi-clause conditional artifacts, backed by talent params
+        tals = r.get("talents") or []
+        p_by_tid = collections.defaultdict(list)
+        for t in tals:
+            val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+            p_by_tid[t.get("talentId")].append((val, t))
+
+        # Status conditions in text (poison / burn / freeze)
+        if "凍結状態の敵" in txt:
+            for v, _ in p_by_tid.get(1005, []):
+                eff["dealt_status"].append(("凍結", v))
+            return eff
+        if "火傷状態の敵" in txt and "毒" not in txt:
+            for v, _ in p_by_tid.get(6, []):
+                eff["atk_pct"] += v
+            for v, _ in p_by_tid.get(1005, []):
+                eff["dealt_status"].append(("火傷", v))
+            eff["resist_burn"] += sum(v for v, _ in p_by_tid.get(414, []))
+            return eff
+        if "毒と火傷状態の敵" in txt:
+            for v, _ in p_by_tid.get(26, []):
+                eff["aspd_nostack"][f"art_s{series}"] = v
+            vals = [v for v, _ in p_by_tid.get(1005, [])]
+            if len(vals) >= 2:
+                eff["dealt_status"].append(("毒", vals[0]))
+                eff["dealt_status"].append(("火傷", vals[1]))
+            return eff
+        if "毒状態の敵" in txt:
+            for v, _ in p_by_tid.get(6, []):
+                eff["atk_pct"] += v
+            for v, _ in p_by_tid.get(1005, []):
+                eff["dealt_status"].append(("毒", v))
+            return eff
+
+        # Specific conditional series
+        if "オーバースキル発動中" in txt:
+            vals = [v for v, _ in p_by_tid.get(6, [])]
+            if len(vals) == 2:
+                eff["atk_pct"] += vals[0]
+                eff["os_atk_pct"] += vals[1]
+            elif len(vals) == 1:
+                eff["os_atk_pct"] += vals[0]
+            return eff
+
+        if "腐食の毒薬" in (r.get("name") or "") or ("回復率-" in txt and "80%以上" in txt):
+            for v, _ in p_by_tid.get(89, []):
+                eff["heal_rate"] -= v
+            dvals = [v for v, _ in p_by_tid.get(1005, [])]
+            if is_van:
+                if len(dvals) >= 1:
+                    eff["dealt_all"].append(dvals[0])
+                if len(dvals) >= 2:
+                    eff["dealt_hp80_van"].append(dvals[1])
+            return eff
+
+        if "夢のクリスタライザー" in (r.get("name") or "") or ("即復活" in txt and "50%以下" in txt):
+            if is_van:
+                for v, _ in p_by_tid.get(1041, []):
+                    eff["revives"].append(v)
+                for v, _ in p_by_tid.get(1006, []):
+                    eff["taken_hp50_van_red"].append(v)
+            return eff
+
+        if "バルザイの偃月刀" in (r.get("name") or ""):
+            for v, _ in p_by_tid.get(78, []):
+                eff["crit_rate"] += v
+            cvals = [v for v, _ in p_by_tid.get(80, [])]
+            if cvals:
+                eff["crit_dmg"] += cvals[0]
+                if len(cvals) > 1:
+                    eff["crit_dmg"] += cvals[1] * 0.5  # 1s on-crit proc average uptime
+            return eff
+
+        if "水神クタアト" in (r.get("name") or ""):
+            if attr_id == 3:
+                for v, _ in p_by_tid.get(1, []):
+                    eff["hp_pct"] += v
+                for v, _ in p_by_tid.get(6, []):
+                    eff["atk_pct"] += v
+            return eff
+
+        if "クトゥルフの邪神像" in (r.get("name") or ""):
+            # Self +20% + team all +10% = +30% on carrier
+            for v, _ in p_by_tid.get(6, []):
+                eff["atk_pct"] += v
+            return eff
+
+        if "ダゴンの邪神像" in (r.get("name") or ""):
+            for v, _ in p_by_tid.get(78, []):
+                eff["crit_rate"] += v
+            if tribe_id == 1:
+                for v, _ in p_by_tid.get(1005, []):
+                    eff["dealt_all"].append(v)
+            return eff
+
+        if "帝国騎士の鎧" in (r.get("name") or ""):
+            dvals = [v for v, _ in p_by_tid.get(11, [])]
+            if dvals:
+                eff["def_pct"] += dvals[0]
+                if len(dvals) > 1 and is_van:
+                    eff["low50_def_pct"] += dvals[1]
+            return eff
+
+        if "時蝕者の塵" in (r.get("name") or ""):
+            for v, _ in p_by_tid.get(1021, []):
+                eff["periodic_heals"].append((5.0, v))
+            if is_van:
+                for v, _ in p_by_tid.get(1006, []):
+                    eff["taken_all_red"].append(v)
+            return eff
+
+        if "色あせた光輪" in (r.get("name") or ""):
+            for v, _ in p_by_tid.get(1, []):
+                eff["hp_pct"] += v
+            hvals = [v for v, _ in p_by_tid.get(1021, [])]
+            if hvals:
+                eff["periodic_heals"].append((5.0, hvals[0]))
+                if len(hvals) > 1 and is_van:
+                    eff["periodic_heals"].append((10.0, hvals[1]))
+            return eff
+
+        if "水晶玉" in (r.get("name") or ""):
+            if is_van and tals and len(tals[0].get("param") or []) >= 2:
+                eff["start_barrier_nostack"][f"art_s{series}"] = float(tals[0]["param"][1][0])
+            return eff
+
+        # General talent loop for standard passive/combat artifacts
+        van_only_1006 = ("前衛のみ" in txt)
+        mag_1005 = ("魔法攻撃の与ダメージ" in txt)
+        mag_1006 = ("魔法被ダメージ" in txt or "魔法攻撃の被ダメージ" in txt)
+        for t in tals:
+            tid = t.get("talentId")
+            timing = t.get("timing")
+            val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+            if timing == 18:
+                continue  # on-kill stacking skipped in 1v1/PvP baseline unless triggered
+            if tid == 1:
+                eff["hp_pct"] += val
+            elif tid == 6:
+                eff["atk_pct"] += val
+            elif tid == 11:
+                eff["def_pct"] += val
+            elif tid == 16:
+                eff["mdef_pct"] += val
+            elif tid == 17:
+                eff["onhit_mdef_shred"] += val * 0.35
+            elif tid == 21:
+                eff["move_pct"] += val
+            elif tid == 26:
+                if nostack:
+                    eff["aspd_nostack"][f"art_s{series}"] = val
+                else:
+                    eff["aspd_pct"] += val
+            elif tid == 78:
+                eff["crit_rate"] += val
+            elif tid == 80:
+                eff["crit_dmg"] += val
+            elif tid == 86:
+                eff["pen"] += val
+            elif tid == 88:
+                eff["heal_rate"] += val
+            elif tid == 89:
+                eff["heal_rate"] -= val
+            elif tid == 90:
+                eff["evasion"] += val
+            elif tid == 400:
+                eff["resist_all_9"] += val
+            elif tid == 1005:
+                if mag_1005:
+                    eff["dealt_mag"].append(val)
+                else:
+                    eff["dealt_all"].append(val)
+            elif tid == 1006:
+                if van_only_1006 and not is_van:
+                    continue
+                if mag_1006:
+                    eff["taken_mag_red"].append(val)
+                else:
+                    eff["taken_all_red"].append(val)
+        return eff
+
+
+# ---------------------------------------------------------------------------
+# 2. Loadout Representation & Differential Stat Rebuilder
+# ---------------------------------------------------------------------------
+
+def _merge_main_engravings_max(main_effs):
+    """Between two equipped main engravings, overlapping stat bonuses take the higher value (max), not sum."""
+    out = _empty_effect()
+    for e in main_effs:
+        if not e:
+            continue
+        for k in (
+            "hp_pct", "atk_pct", "def_pct", "mdef_pct", "aspd_pct", "move_pct",
+            "crit_rate", "crit_dmg", "pen", "heal_rate", "evasion",
+        ):
+            if e[k] > out[k]:
+                out[k] = e[k]
+        for _, nv in e["aspd_nostack"].items():
+            out["aspd_nostack"]["main_eng_aspd"] = max(out["aspd_nostack"].get("main_eng_aspd", 0.0), nv)
+    return out
+
+
+class Loadout:
+    """Represents 0..2 artifacts + 0..2 main engravings (with Lv1..5 & 0..2 mutates each)."""
+    def __init__(self, artifacts=None, engravings=None, runtime_art_objs=None):
+        self.artifacts = list(artifacts or [])       # list of int artifact IDs
+        self.engravings = list(engravings or [])     # list of {"id": int, "level": int, "mutates": [int, ...]}
+        self.runtime_art_objs = runtime_art_objs or {}
+
+    def combined_effect(self, catalog, unit_ctx):
+        parts = []
+        for aid in self.artifacts:
+            parts.append(catalog.artifact_effect(aid, unit_ctx, self.runtime_art_objs.get(aid)))
+        main_effs = []
+        for eg in self.engravings:
+            main_effs.append(catalog.main_engraving_effect(eg["id"], eg.get("level", 5), unit_ctx))
+            for mid in eg.get("mutates") or []:
+                parts.append(catalog.mutate_effect(mid, unit_ctx))
+        if main_effs:
+            parts.append(_merge_main_engravings_max(main_effs))
+        return _merge_effects(parts)
+
+    def format_label(self, catalog, compact=False):
+        art_names = []
+        for aid in self.artifacts:
+            r = catalog.artifacts_by_id.get(aid) or self.runtime_art_objs.get(aid) or {}
+            art_names.append(r.get("name") or f"神器#{aid}")
+        eng_strs = []
+        for eg in self.engravings:
+            eid = eg["id"]
+            lv = eg.get("level", 5)
+            ename = ((catalog.engravings.get(eid) or {}).get("name") or f"刻印#{eid}").strip()
+            if compact:
+                ename = ename.replace("の刻印", "")
+            mut_names = []
+            for mid in eg.get("mutates") or []:
+                mr = catalog.mutates.get(mid) or {}
+                mt = " ".join(str(mr.get("text") or f"变异#{mid}").split())
+                if compact:
+                    mt = mt.replace("（前衛のみ）", "(前)")
+                mut_names.append(mt)
+            if mut_names:
+                sep = "/" if compact else "; "
+                eng_strs.append(f"{ename}Lv{lv}[{sep.join(mut_names)}]")
+            else:
+                eng_strs.append(f"{ename}Lv{lv}")
+        a_txt = " + ".join(art_names) if art_names else "无"
+        e_txt = " / ".join(eng_strs) if eng_strs else "无"
+        return f"神器[{a_txt}] | 刻印[{e_txt}]"
+
+    def to_dict(self, catalog):
+        arts = []
+        for aid in self.artifacts:
+            r = catalog.artifacts_by_id.get(aid) or self.runtime_art_objs.get(aid) or {}
+            arts.append({"id": aid, "name": r.get("name") or f"#{aid}"})
+        engs = []
+        for eg in self.engravings:
+            eid = eg["id"]
+            ename = ((catalog.engravings.get(eid) or {}).get("name") or f"#{eid}").strip()
+            muts = []
+            for mid in eg.get("mutates") or []:
+                mr = catalog.mutates.get(mid) or {}
+                muts.append({"id": mid, "text": " ".join(str(mr.get("text") or "").split())})
+            engs.append({"id": eid, "name": ename, "level": eg.get("level", 5), "mutates": muts})
+        return {"artifacts": arts, "engravings": engs}
+
+
+def extract_actor_loadout(actor, catalog):
+    arts = []
+    rt_arts = {}
+    engs = []
+    for ab in actor.get("abilities") or []:
+        sn = ab.get("slotName") or ""
+        slot = ab.get("slot")
+        if sn == "神器" or slot == 9:
+            aid = ab.get("id")
+            if isinstance(aid, int):
+                arts.append(aid)
+                rt_arts[aid] = ab
+        elif sn == "刻印" or slot == 10:
+            aid = ab.get("id")
+            if catalog.is_main_engraving_ab(ab):
+                lv = catalog.infer_main_engraving_level(ab)
+                engs.append({"id": aid, "level": lv, "mutates": []})
+            else:
+                # Match mutate ID by ID or text
+                mid = aid
+                if mid not in catalog.mutates:
+                    norm = " ".join(str(ab.get("name") or "").split())
+                    mid = catalog.mutates_by_text.get(norm, aid)
+                if engs:
+                    engs[-1]["mutates"].append(mid)
+                else:
+                    engs.append({"id": 0, "level": 1, "mutates": [mid]})
+    return Loadout(artifacts=arts, engravings=engs, runtime_art_objs=rt_arts)
+
+
+def _extract_passive_pcts(actor):
+    """Sum unconditional passive % bonuses from non-gear slots (class/passive/potential)."""
+    pcts = {"hp": 0.0, "atk": 0.0, "def": 0.0, "mdef": 0.0, "aspd": 0.0}
+    for ab in actor.get("abilities") or []:
+        sn = ab.get("slotName") or ""
+        slot = ab.get("slot")
+        if sn in ("神器", "刻印") or slot in (9, 10):
+            continue
+        for t in ab.get("talents") or []:
+            if t.get("cond"):
+                continue
+            tm = str(t.get("timing") or "")
+            if tm not in ("Status", "Passive", "1", "26"):
+                continue
+            tid = t.get("type")
+            pv = float((t.get("p") or [0])[0])
+            if tid == 1:
+                pcts["hp"] += pv
+            elif tid == 6:
+                pcts["atk"] += pv
+            elif tid == 11:
+                pcts["def"] += pv
+            elif tid == 16:
+                pcts["mdef"] += pv
+            elif tid == 26:
+                pcts["aspd"] += pv
+    return pcts
+
+
+def extract_unit_chassis(actor, catalog, cur_loadout):
+    """Recover exact pre-gear chassis so rebuild_stats(cur_loadout) == live stats (0.00% error)."""
+    prof = actor.get("profile") or {}
+    base = prof.get("base") or {}
+    live = prof.get("live") or {}
+    pos = prof.get("position") or (1 if (actor.get("taken") or 0) > 0 else 2)
+    unit_ctx = {
+        "position": pos,
+        "tribeId": prof.get("tribeId", 0),
+        "attrId": prof.get("attrId", 0),
+        "hitType": prof.get("hitType", 1),
+    }
+    passives = _extract_passive_pcts(actor)
+    eff0 = cur_loadout.combined_effect(catalog, unit_ctx)
+
+    live_hp = float(live.get("maxLife") or base.get("life") or 100000)
+    live_atk = float(live.get("power") or base.get("power") or 10000)
+    live_def = float(live.get("def") or base.get("def") or 300)
+    live_mdef = float(live.get("mdef") or base.get("mdef") or 300)
+    live_aspd = float(live.get("atkSpeed") or base.get("atkSpeed") or 100)
+    crit_limit = int(live.get("critRateLimit") or catalog.crit_limit_default or 50)
+    live_crit_nocap = float(live.get("critRateNoCap", live.get("critRate", base.get("critRate", 0))))
+    live_crit_dmg = float(live.get("critDmg") or base.get("critDmg") or 150)
+    live_pen = float(live.get("penetration") or base.get("penetration") or 0)
+    live_heal = float(live.get("healRate") if live.get("healRate") is not None else 100)
+    live_eva = float(live.get("evasion") or 0)
+
+    hp_mult0 = max(0.1, 1.0 + (passives["hp"] + eff0["hp_pct"]) / 100.0)
+    def_mult0 = max(0.1, 1.0 + (passives["def"] + eff0["def_pct"]) / 100.0)
+    mdef_mult0 = max(0.1, 1.0 + (passives["mdef"] + eff0["mdef_pct"]) / 100.0)
+    aspd_mult0 = max(0.1, 1.0 + (passives["aspd"] + _total_aspd_pct(eff0)) / 100.0)
+
+    conv0 = (
+        live_def * (eff0["def_to_atk_pct"] / 100.0)
+        + live_mdef * (eff0["mdef_to_atk_pct"] / 100.0)
+        + live_hp * (eff0["hp_to_atk_pct"] / 100.0)
+    )
+    atk_pre_conv0 = max(1.0, live_atk - conv0)
+    atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
+
+    return {
+        "unit_ctx": unit_ctx,
+        "passives": passives,
+        "eff0": eff0,
+        "live0": {
+            "maxLife": live_hp,
+            "power": live_atk,
+            "def": live_def,
+            "mdef": live_mdef,
+            "atkSpeed": live_aspd,
+            "critRate": min(float(crit_limit), max(0.0, live_crit_nocap)),
+            "critRateNoCap": live_crit_nocap,
+            "critLimit": crit_limit,
+            "critDmg": live_crit_dmg,
+            "penetration": live_pen,
+            "healRate": live_heal,
+            "evasion": live_eva,
+        },
+        "hp_chassis": live_hp / hp_mult0,
+        "atk_chassis": atk_pre_conv0 / atk_mult0,
+        "def_chassis": live_def / def_mult0,
+        "mdef_chassis": live_mdef / mdef_mult0,
+        "aspd_chassis": live_aspd / aspd_mult0,
+        "base_crit_nocap": live_crit_nocap - eff0["crit_rate"],
+        "base_crit_dmg": live_crit_dmg - eff0["crit_dmg"],
+        "base_pen": live_pen - eff0["pen"],
+        "base_heal_rate": live_heal - eff0["heal_rate"],
+        "base_eva": live_eva - eff0["evasion"],
+    }
+
+
+def rebuild_stats(chassis, catalog, new_loadout):
+    eff = new_loadout.combined_effect(catalog, chassis["unit_ctx"])
+    pas = chassis["passives"]
+    hp = chassis["hp_chassis"] * max(0.1, 1.0 + (pas["hp"] + eff["hp_pct"]) / 100.0)
+    df = chassis["def_chassis"] * max(0.1, 1.0 + (pas["def"] + eff["def_pct"]) / 100.0)
+    mdf = chassis["mdef_chassis"] * max(0.1, 1.0 + (pas["mdef"] + eff["mdef_pct"]) / 100.0)
+    aspd = chassis["aspd_chassis"] * max(0.1, 1.0 + (pas["aspd"] + _total_aspd_pct(eff)) / 100.0)
+    atk_base = chassis["atk_chassis"] * max(0.1, 1.0 + (pas["atk"] + eff["atk_pct"]) / 100.0)
+    conv = (
+        df * (eff["def_to_atk_pct"] / 100.0)
+        + mdf * (eff["mdef_to_atk_pct"] / 100.0)
+        + hp * (eff["hp_to_atk_pct"] / 100.0)
+    )
+    atk = max(1.0, atk_base + conv)
+    crit_nc = chassis["base_crit_nocap"] + eff["crit_rate"]
+    climit = chassis["live0"]["critLimit"]
+    crit = min(float(climit), max(0.0, crit_nc))
+    cdmg = max(100.0, chassis["base_crit_dmg"] + eff["crit_dmg"])
+    pen = min(100.0, max(0.0, chassis["base_pen"] + eff["pen"]))
+    hrate = max(0.0, chassis["base_heal_rate"] + eff["heal_rate"])
+    eva = min(99.0, max(0.0, chassis["base_eva"] + eff["evasion"]))
+    return {
+        "maxLife": hp,
+        "power": atk,
+        "def": df,
+        "mdef": mdf,
+        "atkSpeed": aspd,
+        "critRate": crit,
+        "critRateNoCap": crit_nc,
+        "critLimit": climit,
+        "critDmg": cdmg,
+        "penetration": pen,
+        "healRate": hrate,
+        "evasion": eva,
+        "eff": eff,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Battle Context & Global Environment Calibration
+# ---------------------------------------------------------------------------
+
+def _extract_skill_windows(data, unit_name, team):
+    tl = data.get("skillTimeline") or {}
+    rows = tl.get("rows") if team == 1 else tl.get("enemyRows")
+    os_stamps = []
+    as1_stamps = []
+    os_dur = 12.0
+    as1_dur = 5.0
+    for a in data.get("actors") or []:
+        if a.get("name") == unit_name and a.get("team") == team:
+            prof = a.get("profile") or {}
+            for sk in prof.get("skills") or []:
+                if sk.get("kind") == "奥义" and (sk.get("duration") or 0) > 0:
+                    os_dur = float(sk["duration"])
+                elif sk.get("kind") == "自动1" and (sk.get("duration") or 0) > 0:
+                    as1_dur = float(sk["duration"])
+    for sr in rows or []:
+        if sr.get("unit") != unit_name:
+            continue
+        if sr.get("kind") == "奥义":
+            os_stamps.extend(float(t) for t in (sr.get("t") or []))
+        elif sr.get("kind") == "自动1":
+            as1_stamps.extend(float(t) for t in (sr.get("t") or []))
+    return os_stamps, os_dur, as1_stamps, as1_dur
+
+
+def detect_battle_environment(data):
+    events = data.get("events") or []
+    quest = data.get("quest")
+    actors = data.get("actors") or []
+    is_pvp = (quest == 9999) or any(a.get("team") == 2 and a.get("kind") == "P" for a in actors)
+
+    rev_times = []
+    rev_ratios = []
+    heals_by_vic = collections.defaultdict(list)
+    for ev in events:
+        if ev.get("type") == "heal":
+            heals_by_vic[ev.get("vicKey")].append(ev)
+    for ev in events:
+        if ev.get("type") == "dmg" and (ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or "")):
+            t = float(ev.get("t") or 0.0)
+            rev_times.append(t)
+            vk = ev.get("vicKey")
+            amt = float(ev.get("nominal") or ev.get("amount") or 0)
+            # Match closest same-frame/nearby heal to infer exact reversal multiplier
+            near = [h for h in heals_by_vic.get(vk, []) if abs(float(h.get("t") or 0.0) - t) <= 0.12]
+            if near and amt > 0:
+                best_h = min(near, key=lambda h: abs(float(h.get("t") or 0.0) - t))
+                hamt = float(best_h.get("nominal") or best_h.get("amount") or 0)
+                if hamt > 0 and 0.5 <= (amt / hamt) <= 2.5:
+                    rev_ratios.append(round(amt / hamt, 2))
+
+    rev_windows = []
+    if rev_times:
+        rev_times.sort()
+        ws, we = rev_times[0], rev_times[0]
+        for t in rev_times[1:]:
+            if t - we <= 4.5:
+                we = t
+            else:
+                rev_windows.append((max(0.0, ws - 0.2), we + 0.5))
+                ws, we = t, t
+        rev_windows.append((max(0.0, ws - 0.2), we + 0.5))
+
+    rev_ratio = statistics.median(rev_ratios) if rev_ratios else (1.2 if rev_times else 0.0)
+
+    # Arena/global damage factor estimation from median non-crit residual
+    non_crit_res = []
+    for ev in events:
+        if ev.get("type") == "dmg" and not ev.get("friendly") and ev.get("critObserved") == 1:
+            calc = ev.get("calc") or {}
+            res = calc.get("residual")
+            if isinstance(res, (int, float)) and 0.15 <= res <= 2.0:
+                non_crit_res.append(float(res))
+    global_res = statistics.median(non_crit_res) if len(non_crit_res) >= 6 else 1.0
+
+    # Pre-scan per-actor empirical cadence & mitigation once (avoids re-scanning 30MB events[] per L2 run)
+    first_act = {}
+    dmg_count = collections.Counter()
+    heal_count = collections.Counter()
+    emp_skill_mult = collections.defaultdict(list)
+    emp_vic_taken_mult = collections.defaultdict(list)
+    for ev in events:
+        ak = ev.get("atkKey")
+        vk = ev.get("vicKey")
+        t = float(ev.get("t") or 0.0)
+        if ak is not None and ak not in first_act and t >= 0.5:
+            first_act[ak] = t
+        if ev.get("type") == "dmg" and not ev.get("friendly"):
+            if ak is not None:
+                dmg_count[ak] += 1
+            calc = ev.get("calc") or {}
+            if ak is not None and (calc.get("attackPower") or 0) > 0 and (calc.get("power") or 0) > 0:
+                r = float(calc["power"]) / float(calc["attackPower"])
+                if 0.4 <= r <= 4.0:
+                    emp_skill_mult[ak].append(r)
+            if vk is not None and isinstance(calc.get("takenMult"), (int, float)) and 0.1 <= calc["takenMult"] <= 2.0:
+                emp_vic_taken_mult[vk].append(float(calc["takenMult"]))
+        elif ev.get("type") == "heal" and ak is not None:
+            heal_count[ak] += 1
+
+    return {
+        "isPvp": is_pvp,
+        "mode": "pvp" if is_pvp else "pve",
+        "healReversalActive": bool(rev_times),
+        "healReversalRatio": rev_ratio,
+        "healReversalHits": len(rev_times),
+        "healReversalWindows": rev_windows,
+        "medianNonCritResidual": round(global_res, 3),
+        "_eventStats": {
+            "firstAct": first_act,
+            "dmgCount": dict(dmg_count),
+            "healCount": dict(heal_count),
+            "empSkillMult": {k: statistics.median(v) for k, v in emp_skill_mult.items() if v},
+            "empVicTakenMult": {k: statistics.median(v) for k, v in emp_vic_taken_mult.items() if v},
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. L1 Counterfactual Replay Engine & Two-Stage Optimizer
+# ---------------------------------------------------------------------------
+
+def _in_any_window(t, stamps, length):
+    return any(s <= t <= s + length for s in stamps)
+
+
+def _dealt_factor(eff, hit_type, hp_pct, vic_statuses, vic_blocking):
+    m = 1.0
+    for p in eff["dealt_all"]:
+        m *= (1.0 + p / 100.0)
+    if hit_type in (1, 5):
+        for p in eff["dealt_phys"]:
+            m *= (1.0 + p / 100.0)
+    elif hit_type == 2:
+        for p in eff["dealt_mag"]:
+            m *= (1.0 + p / 100.0)
+    if hp_pct >= 80.0:
+        for p in eff["dealt_hp80_van"]:
+            m *= (1.0 + p / 100.0)
+    if vic_statuses:
+        vset = set(vic_statuses)
+        for st_name, p in eff["dealt_status"]:
+            if st_name in vset:
+                m *= (1.0 + p / 100.0)
+    if vic_blocking:
+        for p in eff["block_enemy_vuln"]:
+            m *= (1.0 + p / 100.0)
+    return m
+
+
+def _taken_factor(eff, hit_type, hp_pct, in_os_3s):
+    if in_os_3s and eff["os_invuln_3s"]:
+        return 0.0
+    m = 1.0
+    for p in eff["taken_all_red"]:
+        m *= max(0.0, 1.0 - p / 100.0)
+    if hit_type in (1, 5):
+        for p in eff["taken_phys_red"]:
+            m *= max(0.0, 1.0 - p / 100.0)
+    elif hit_type == 2:
+        for p in eff["taken_mag_red"]:
+            m *= max(0.0, 1.0 - p / 100.0)
+    if hp_pct <= 50.0:
+        for p in eff["taken_hp50_van_red"]:
+            m *= max(0.0, 1.0 - p / 100.0)
+    if hp_pct <= 20.0:
+        for p in eff["taken_hp20_van_red"]:
+            m *= max(0.0, 1.0 - p / 100.0)
+    return m
+
+
+def prepare_unit_l1_cache(data, actor, catalog):
+    key = actor.get("key")
+    name = actor.get("name") or f"#{key}"
+    team = actor.get("team", 1)
+    loadout0 = extract_actor_loadout(actor, catalog)
+    chassis = extract_unit_chassis(actor, catalog, loadout0)
+    os_stamps, os_dur, as1_stamps, as1_dur = _extract_skill_windows(data, name, team)
+    hp_arr = actor.get("hpPct") or []
+
+    def hp_pct_at(t):
+        if not hp_arr:
+            return 100.0
+        idx = max(0, min(len(hp_arr) - 1, int(t)))
+        return hp_arr[idx] / 10.0
+
+    events = data.get("events") or []
+    out_hits = []
+    normal_hit_samples = []
+    for ev in events:
+        if ev.get("type") != "dmg" or ev.get("friendly"):
+            continue
+        if ev.get("atkKey") != key:
+            continue
+        t = float(ev.get("t") or 0.0)
+        amt = float(ev.get("amount") or 0.0)
+        nom = float(ev.get("nominal") or amt)
+        calc = ev.get("calc") or {}
+        ht = int(calc.get("hitType") if calc.get("hitType") is not None else (ev.get("calcHitType") or chassis["unit_ctx"]["hitType"] or 1))
+        atk0 = float(calc.get("attackPower") or chassis["live0"]["power"] or 1.0)
+        pow0 = float(calc.get("power") or amt or 1.0)
+        ratio = pow0 / atk0 if atk0 > 0 else 1.0
+        raw_def = float(calc.get("defense") or 0.0)
+        base0 = float(calc.get("base") or max(1.0, pow0 - float(calc.get("effectiveDefense") or 0.0)))
+        vic_st = calc.get("victimStatuses") or []
+        vic_blk = bool(calc.get("vicBlocking"))
+
+        # Check self HP->ATK skill conversion (e.g. ヒメリナ 30% current HP -> ATK)
+        self_hp_atk_rate = 0.0
+        for aa in calc.get("atkAdd") or []:
+            if aa.get("byUnit") == name and "refCurrentLife" in str(aa.get("label") or ""):
+                m = re.search(r"Actual\+(\d+)", str(aa.get("label") or ""))
+                if m:
+                    self_hp_atk_rate += float(m.group(1)) / 100.0
+
+        is_pen_proc = (ht == 3 and 0.08 <= ratio <= 0.12 and chassis["eff0"]["bonus_pen_atk_pct"] > 0)
+        is_as1_proc = (0.18 <= ratio <= 0.22 and (chassis["eff0"]["as1_bonus_phys_pct"] > 0 or chassis["eff0"]["as1_bonus_mag_pct"] > 0))
+        is_normal_cadence = (ev.get("source", 0) == 0 and ratio <= 3.5 and not is_pen_proc and not is_as1_proc)
+
+        rec = {
+            "t": t,
+            "amount": amt,
+            "nominal": nom,
+            "hitType": ht,
+            "atk0": atk0,
+            "pow0": pow0,
+            "ratio": ratio,
+            "rawDef": raw_def,
+            "base0": max(1.0, base0),
+            "hpPct": hp_pct_at(t),
+            "inOs": _in_any_window(t, os_stamps, os_dur),
+            "inOs3s": _in_any_window(t, os_stamps, 3.0),
+            "inOs5s": _in_any_window(t, os_stamps, 5.0),
+            "inAs1": _in_any_window(t, as1_stamps, as1_dur),
+            "inAs13s": _in_any_window(t, as1_stamps, 3.0),
+            "vicStatuses": vic_st,
+            "vicBlocking": vic_blk,
+            "selfHpAtkRate": self_hp_atk_rate,
+            "isPenProc": is_pen_proc,
+            "isAs1Proc": is_as1_proc,
+            "isNormalCadence": is_normal_cadence,
+            "takenMult": float(calc.get("takenMult") or 1.0),
+        }
+        out_hits.append(rec)
+        if is_normal_cadence:
+            normal_hit_samples.append(rec)
+
+    # Exact state-bucketing of out_hits so 30MB Raid Boss exports (3,000+ hits) run in <0.2s with 0% error
+    bucket_map = {}
+    bucket_order = []
+    for h in out_hits:
+        bkey = (
+            h["hitType"],
+            round(h["atk0"], 0),
+            round(h["pow0"], 0),
+            round(h["rawDef"], 0),
+            round(h["base0"], 0),
+            round(h["hpPct"], 0),
+            h["inOs"], h["inOs3s"], h["inOs5s"],
+            h["inAs1"], h["inAs13s"],
+            tuple(h["vicStatuses"]),
+            h["vicBlocking"],
+            round(h["selfHpAtkRate"], 4),
+            h["isPenProc"], h["isAs1Proc"], h["isNormalCadence"],
+            round(h["takenMult"], 3),
+        )
+        if bkey in bucket_map:
+            bucket_map[bkey]["amount"] += h["amount"]
+            bucket_map[bkey]["nominal"] += h["nominal"]
+        else:
+            clone = dict(h)
+            bucket_map[bkey] = clone
+            bucket_order.append(clone)
+
+    norm_bucket_map = {}
+    norm_buckets = []
+    for h in normal_hit_samples:
+        nkey = (round(h["atk0"], 0), round(h["rawDef"], 0), round(h["hpPct"], 0), h["inAs1"], round(h["selfHpAtkRate"], 4), round(h["takenMult"], 3))
+        if nkey in norm_bucket_map:
+            norm_bucket_map[nkey]["count"] += 1.0
+        else:
+            nc = dict(h)
+            nc["count"] = 1.0
+            norm_bucket_map[nkey] = nc
+            norm_buckets.append(nc)
+
+    # Incoming timeline for survival replay (dmg + heal + hpTrace + shieldTrace)
+    inc_stream = []
+    for ev in events:
+        if ev.get("vicKey") != key:
+            continue
+        t = float(ev.get("t") or 0.0)
+        if ev.get("type") == "dmg":
+            is_rev = bool(ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or ""))
+            calc = ev.get("calc") or {}
+            inc_stream.append({
+                "t": t, "kind": "rev" if is_rev else "dmg",
+                "amount": float(ev.get("nominal") or ev.get("amount") or 0.0),
+                "hitType": int(calc.get("hitType") if calc.get("hitType") is not None else (ev.get("calcHitType") or 1)),
+                "pow": float(calc.get("power") or 0.0),
+                "base": float(calc.get("base") or 0.0),
+                "def": float(calc.get("defense") or 0.0),
+            })
+        elif ev.get("type") == "heal":
+            inc_stream.append({
+                "t": t, "kind": "heal",
+                "amount": float(ev.get("nominal") or ev.get("amount") or 0.0),
+                "fromSelf": (ev.get("atkKey") == key),
+            })
+    for u in (data.get("hpTrace") or {}).get("units") or []:
+        if u.get("key") == key:
+            for ch in u.get("changes") or []:
+                f_hp = float(ch.get("from") or 1.0)
+                t_hp = float(ch.get("to") or f_hp)
+                if f_hp > 0:
+                    inc_stream.append({"t": float(ch.get("t") or 0.0), "kind": "maxhp_scale", "scale": t_hp / f_hp})
+    for u in (data.get("shieldTrace") or {}).get("units") or []:
+        if u.get("key") == key:
+            for g in u.get("grants") or []:
+                inc_stream.append({"t": float(g.get("t") or 0.0), "kind": "barrier_set", "life": float(g.get("life") or 0.0)})
+    inc_stream.sort(key=lambda x: x["t"])
+
+    # Passive character revives (excluding slot 9/10 gear revives)
+    passive_revives = []
+    for ab in actor.get("abilities") or []:
+        if (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10)):
+            continue
+        for t in ab.get("talents") or []:
+            if t.get("type") == 1041:
+                # Only count active skill-level tier if cond specifies AutoSkill2Level
+                cond = str(t.get("cond") or "")
+                if "AutoSkill2Level" in cond and "AutoSkill2Level(3)" not in cond:
+                    continue
+                passive_revives.append(float((t.get("p") or [50])[0]))
+
+    return {
+        "actor": actor,
+        "key": key,
+        "name": name,
+        "team": team,
+        "duration": max(1.0, float(data.get("duration") or 30.0)),
+        "loadout0": loadout0,
+        "chassis": chassis,
+        "outHits": bucket_order,
+        "normalSamples": norm_buckets,
+        "incStream": inc_stream,
+        "osStamps": os_stamps,
+        "osDur": os_dur,
+        "as1Stamps": as1_stamps,
+        "as1Dur": as1_dur,
+        "passiveRevives": passive_revives,
+        "direct0": sum(h["amount"] for h in out_hits),
+        "taken0": float(actor.get("taken") or 0.0),
+    }
+
+
+def evaluate_loadout_l1(ucache, catalog, cand_loadout):
+    ch = ucache["chassis"]
+    st0 = ch["live0"]
+    eff0 = ch["eff0"]
+    st1 = rebuild_stats(ch, catalog, cand_loadout)
+    eff1 = st1["eff"]
+    climit = float(st1["critLimit"])
+
+    # 1) Outgoing expected damage replay
+    total_dmg = 0.0
+    d_static_atk = st1["power"] - st0["power"]
+    d_hp = st1["maxLife"] - st0["maxLife"]
+
+    pen_copies0 = eff0["bonus_pen_atk_pct"] / 10.0
+    pen_copies1 = eff1["bonus_pen_atk_pct"] / 10.0
+
+    for h in ucache["outHits"]:
+        if h["isPenProc"] and pen_copies0 > 0:
+            if pen_copies1 <= 0:
+                continue
+            atk_scale = max(0.1, (h["atk0"] + d_static_atk) / max(1.0, h["atk0"]))
+            aspd_s = (st1["atkSpeed"] / max(1.0, st0["atkSpeed"])) if h["isNormalCadence"] else 1.0
+            total_dmg += h["amount"] * (pen_copies1 / pen_copies0) * atk_scale * aspd_s
+            continue
+
+        d_os_atk = ch["atk_chassis"] * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
+        d_skill_hp_atk = d_hp * (h["hpPct"] / 100.0) * h["selfHpAtkRate"]
+        atk1 = max(1.0, h["atk0"] + d_static_atk + d_os_atk + d_skill_hp_atk)
+        pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
+
+        if h["hitType"] == 3:
+            base1 = pow1
+        else:
+            shred_pct = eff1["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff1["onhit_mdef_shred"]
+            shred0_pct = eff0["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff0["onhit_mdef_shred"]
+            raw_d = h["rawDef"] * max(0.5, 1.0 - (shred_pct - shred0_pct) / 100.0)
+            eff_d1 = math.floor(raw_d * (100.0 - st1["penetration"]) / 100.0)
+            base1 = max(math.floor(pow1 * 0.05), pow1 - eff_d1)
+        base_ratio = max(0.05, base1 / h["base0"])
+
+        df0 = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+        df1 = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+        dealt_ratio = df1 / max(1e-6, df0)
+
+        c0 = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
+        c1 = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
+        ec0 = 1.0 + (c0 / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
+        ec1 = 1.0 + (c1 / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+        crit_ratio = ec1 / max(1e-6, ec0)
+
+        aspd_ratio = 1.0
+        if h["isNormalCadence"]:
+            a0 = st0["atkSpeed"] + ch["aspd_chassis"] * ((eff0["os_aspd_5s"] if h["inOs5s"] else 0.0) / 100.0)
+            a1 = st1["atkSpeed"] + ch["aspd_chassis"] * ((eff1["os_aspd_5s"] if h["inOs5s"] else 0.0) / 100.0)
+            aspd_ratio = a1 / max(1.0, a0)
+
+        total_dmg += h["amount"] * base_ratio * dealt_ratio * crit_ratio * aspd_ratio
+
+    # Synthesize newly added #16 / #10 / #11 bonus hits when baseline had 0 copies
+    if pen_copies0 == 0 and pen_copies1 > 0 and ucache["normalSamples"]:
+        aspd_s = st1["atkSpeed"] / max(1.0, st0["atkSpeed"])
+        for h in ucache["normalSamples"]:
+            cnt = h.get("count", 1.0)
+            atk1 = max(1.0, h["atk0"] + d_static_atk + d_hp * (h["hpPct"] / 100.0) * h["selfHpAtkRate"])
+            total_dmg += cnt * pen_copies1 * (0.10 * atk1) * max(0.2, h["takenMult"]) * aspd_s
+
+    for bonus_key, b_ht in (("as1_bonus_phys_pct", 1), ("as1_bonus_mag_pct", 2)):
+        b_delta = eff1[bonus_key] - eff0[bonus_key]
+        if abs(b_delta) > 1e-6 and ucache["normalSamples"]:
+            for h in ucache["normalSamples"]:
+                if not h["inAs1"]:
+                    continue
+                cnt = h.get("count", 1.0)
+                atk1 = max(1.0, h["atk0"] + d_static_atk)
+                raw_p = atk1 * (abs(b_delta) / 100.0)
+                eff_d = math.floor(h["rawDef"] * (100.0 - st1["penetration"]) / 100.0)
+                b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * max(0.2, h["takenMult"])
+                total_dmg += b_dmg if b_delta > 0 else -b_dmg
+    total_dmg = max(0.0, total_dmg)
+
+    # 2) Survival & HP trajectory replay
+    max_hp = st1["maxLife"]
+    cur_hp = max_hp
+    barrier = max_hp * (_total_start_barrier_pct(eff1) / 100.0) - st0["maxLife"] * (_total_start_barrier_pct(eff0) / 100.0)
+    barrier = max(0.0, barrier)
+    revives = list(ucache["passiveRevives"]) + list(eff1["revives"])
+    revives_used = 0
+    deaths = 0
+    first_death_t = None
+    min_hp_pct = 100.0
+    total_mitigated_taken = 0.0
+    net_heal_delta = 0.0
+
+    hr_ratio = (st1["healRate"] / max(1.0, st0["healRate"])) if st0["healRate"] > 0 else (st1["healRate"] / 100.0)
+    eva_factor = (1.0 - st1["evasion"] / 100.0) / max(0.01, 1.0 - st0["evasion"] / 100.0)
+
+    # Periodic heal delta schedule from artifacts/mutates
+    extra_heals = []
+    dur = ucache["duration"]
+    for iv, pct in eff1["periodic_heals"]:
+        t_cur = iv
+        while t_cur <= dur:
+            extra_heals.append((t_cur, max_hp * (pct / 100.0) * (st1["healRate"] / 100.0)))
+            t_cur += iv
+    for iv, pct in eff0["periodic_heals"]:
+        t_cur = iv
+        while t_cur <= dur:
+            extra_heals.append((t_cur, -st0["maxLife"] * (pct / 100.0) * (st0["healRate"] / 100.0)))
+            t_cur += iv
+    if eff1["os_regen_3s_pct"] != eff0["os_regen_3s_pct"]:
+        dpct = eff1["os_regen_3s_pct"] - eff0["os_regen_3s_pct"]
+        for s in ucache["osStamps"]:
+            for dt_s in (1.0, 2.0, 3.0):
+                if s + dt_s <= dur:
+                    extra_heals.append((s + dt_s, max_hp * (dpct / 100.0)))
+
+    merged = list(ucache["incStream"]) + [{"t": t0, "kind": "extra_heal", "amount": a0} for t0, a0 in extra_heals]
+    merged.sort(key=lambda x: x["t"])
+
+    for ev in merged:
+        t = ev["t"]
+        k = ev["kind"]
+        if k == "maxhp_scale":
+            old_m = max_hp
+            max_hp = max(1.0, max_hp * ev["scale"])
+            if max_hp > old_m:
+                cur_hp = min(max_hp, cur_hp + (max_hp - old_m))
+            else:
+                cur_hp = min(max_hp, cur_hp)
+        elif k == "barrier_set":
+            barrier = max(barrier, ev["life"])
+        elif k == "heal":
+            # Self maxHP%-based heals scale with maxLife ratio too
+            hp_scale = (st1["maxLife"] / max(1.0, st0["maxLife"])) if ev["fromSelf"] else 1.0
+            h_amt = ev["amount"] * hr_ratio * hp_scale
+            actual_gain = max(0.0, min(max_hp - cur_hp, h_amt))
+            cur_hp += actual_gain
+            net_heal_delta += actual_gain
+        elif k == "extra_heal":
+            if ev["amount"] >= 0:
+                gain = min(max_hp - cur_hp, ev["amount"])
+                cur_hp += gain
+                net_heal_delta += gain
+            else:
+                cur_hp = max(1.0, cur_hp + ev["amount"])
+        elif k == "rev":
+            # Reversal damage scales with healRate change (ignores defense/barrier/evasion!)
+            r_amt = ev["amount"] * hr_ratio
+            cur_hp -= r_amt
+            total_mitigated_taken += r_amt
+            net_heal_delta -= r_amt
+        elif k == "dmg":
+            hp_pct_now = (cur_hp * 100.0 / max_hp) if max_hp > 0 else 0.0
+            in_os3 = _in_any_window(t, ucache["osStamps"], 3.0)
+            tf0 = _taken_factor(eff0, ev["hitType"], hp_pct_now, in_os3)
+            tf1 = _taken_factor(eff1, ev["hitType"], hp_pct_now, in_os3)
+            t_ratio = (tf1 / max(1e-4, tf0)) if tf0 > 0 else tf1
+
+            # Defense delta
+            def_ratio = 1.0
+            if ev["hitType"] != 3 and ev["pow"] > 0 and ev["base"] > 0:
+                if ev["hitType"] in (1, 5):
+                    d_def = (st1["def"] - st0["def"]) + (ch["def_chassis"] * eff1["low50_def_pct"] / 100.0 if hp_pct_now <= 50.0 else 0.0)
+                else:
+                    d_def = st1["mdef"] - st0["mdef"]
+                new_b = max(ev["pow"] * 0.05, ev["base"] - d_def)
+                def_ratio = max(0.05, new_b / ev["base"])
+
+            d_amt = ev["amount"] * def_ratio * t_ratio * eva_factor
+            total_mitigated_taken += d_amt
+            absorbed = min(barrier, d_amt)
+            barrier -= absorbed
+            cur_hp -= (d_amt - absorbed)
+
+        if k in ("dmg", "rev"):
+            if cur_hp <= 0.0:
+                if revives:
+                    rev_pct = revives.pop(0)
+                    revives_used += 1
+                    cur_hp = max_hp * (rev_pct / 100.0)
+                else:
+                    deaths += 1
+                    if first_death_t is None:
+                        first_death_t = t
+                    cur_hp = 0.0
+            pct_now = max(0.0, min(100.0, cur_hp * 100.0 / max(1.0, max_hp)))
+            if pct_now < min_hp_pct:
+                min_hp_pct = pct_now
+            if deaths > 0 and not revives:
+                # Remains down until comeback (modeled fully in L2; L1 records collapse point)
+                break
+
+    end_hp_pct = 0.0 if deaths > 0 else max(0.0, min(100.0, cur_hp * 100.0 / max(1.0, max_hp)))
+
+    # Effective Survival / EHP composite metric
+    revive_pool_mult = 1.0 + sum(eff1["revives"]) / 100.0 + (0.12 if eff1["comeback_short_pct"] > 0 else 0.0)
+    dmg_red_est = _taken_factor(eff1, 1, 50.0, False) * 0.5 + _taken_factor(eff1, 2, 50.0, False) * 0.5
+    eva_e = 1.0 / max(0.01, 1.0 - st1["evasion"] / 100.0)
+    ehp_theoretical = st1["maxLife"] * revive_pool_mult * eva_e / max(0.15, dmg_red_est)
+    surv_bonus = (min_hp_pct * 0.6 + end_hp_pct * 0.4) if deaths == 0 else (-200.0 + (first_death_t or 0.0) * 3.0)
+
+    return {
+        "stats": st1,
+        "expectedDamage": total_dmg,
+        "expectedTaken": total_mitigated_taken,
+        "minHpPct": min_hp_pct,
+        "endHpPct": end_hp_pct,
+        "deaths": deaths,
+        "firstDeathTime": first_death_t,
+        "revivesUsed": revives_used,
+        "netHealDelta": net_heal_delta,
+        "ehpIndex": ehp_theoretical,
+        "survivalScore": ehp_theoretical * (1.0 + surv_bonus / 300.0),
+    }
+
+
+def _score_candidate(res, base_res, objective):
+    if objective == "dps":
+        eff = res["stats"]["eff"]
+        util = eff["os_first_cd_pct"] * 0.002 + eff["os_team_aspd_10s"] * 0.003
+        return res["expectedDamage"] * (1.0 + util) + res["stats"]["maxLife"] * 0.01
+    if objective == "ehp":
+        return res["survivalScore"]
+    # balanced (frontline bruiser): Cobb-Douglas geometric trade-off prevents sacrificing >50% DPS for pure tankiness
+    d_norm = max(0.05, res["expectedDamage"] / max(1.0, base_res["expectedDamage"]))
+    s_norm = max(0.05, min(2.2, res["survivalScore"] / max(1.0, base_res["survivalScore"])))
+    return (d_norm ** 0.72) * (s_norm ** 0.28)
+
+
+def choose_unit_objective(actor, requested_obj):
+    if requested_obj in ("dps", "ehp", "balanced"):
+        return requested_obj
+    prof = actor.get("profile") or {}
+    pos = prof.get("position") or 2
+    job = str(prof.get("job") or "")
+    atk_range = int((prof.get("base") or {}).get("range") or 0)
+    dealt = float(actor.get("dealt") or 0)
+    taken = float(actor.get("taken") or 0)
+    if "シールダー" in job or "ガーディアン" in job:
+        return "ehp"
+    if pos == 1:
+        # Ranged vanguard (e.g. ブラヴァ range=530) with low taken acts primarily as DPS/bruiser
+        if atk_range >= 250 and dealt > 300_000 and taken < dealt * 0.4:
+            return "balanced"
+        if taken >= max(80_000, dealt * 0.8) or dealt < 400_000:
+            return "ehp"
+        return "balanced"
+    return "dps"
+
+
+def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=False,
+                     exclude_teammate_unique=True, inventory=None, top_k=5):
+    ucache = prepare_unit_l1_cache(data, actor, catalog)
+    obj = choose_unit_objective(actor, objective)
+    cur_loadout = ucache["loadout0"]
+    base_eval = evaluate_loadout_l1(ucache, catalog, cur_loadout)
+
+    # Build legal artifact pairs
+    teammate_uniques = set()
+    if exclude_teammate_unique:
+        for other in data.get("actors") or []:
+            if other.get("team") == actor.get("team") and other.get("key") != actor.get("key"):
+                for ab in other.get("abilities") or []:
+                    if ab.get("slotName") == "神器" or ab.get("slot") == 9:
+                        aid = ab.get("id")
+                        ar = catalog.artifacts_by_id.get(aid)
+                        if ar and ar.get("isUnique"):
+                            teammate_uniques.add(ar.get("seriesId", aid))
+
+    owned_ids = set(inventory.get("ownedArtifactIds") or []) if isinstance(inventory, dict) and inventory.get("ownedArtifactIds") else None
+    art_counts = (inventory.get("artifactCounts") or {}) if isinstance(inventory, dict) else {}
+    max_eng_lv = int(inventory.get("maxEngravingLevel", 5)) if isinstance(inventory, dict) else 5
+
+    if lock_artifacts or not catalog.top_artifacts:
+        art_pairs = [tuple(cur_loadout.artifacts)]
+    else:
+        cand_arts = []
+        for r in catalog.top_artifacts:
+            aid = r["id"]
+            sid = r.get("seriesId", aid)
+            if sid in teammate_uniques:
+                continue
+            if owned_ids is not None and aid not in owned_ids:
+                continue
+            cand_arts.append(r)
+        art_pairs = []
+        if cur_loadout.artifacts:
+            art_pairs.append(tuple(cur_loadout.artifacts))
+        for i in range(len(cand_arts)):
+            r1 = cand_arts[i]
+            a1 = r1["id"]
+            txt1 = str(r1.get("text") or "")
+            can_dup = (not r1.get("isUnique")) and ("重複しない" not in txt1)
+            if str(a1) in art_counts and int(art_counts[str(a1)]) < 2:
+                can_dup = False
+            if can_dup:
+                art_pairs.append((a1, a1))
+            for j in range(i + 1, len(cand_arts)):
+                art_pairs.append((a1, cand_arts[j]["id"]))
+        art_pairs = list(dict.fromkeys(art_pairs))
+
+    # Legal main engravings & mutates (same main engraving cannot be equipped twice on one unit: e1 != e2)
+    pos = ucache["chassis"]["unit_ctx"]["position"]
+    eng_ids = sorted(catalog.engraving_abilities.keys())
+    main_pairs = []
+    for i in range(len(eng_ids)):
+        for j in range(i + 1, len(eng_ids)):
+            main_pairs.append((eng_ids[i], eng_ids[j]))
+
+    legal_muts = [
+        mid for mid, mr in sorted(catalog.mutates.items())
+        if not (mr.get("conditionCategory") == 1 and pos != 1)
+    ]
+
+    # Rank individual mutates on this unit to pick top relevant substats without losing synergies
+    if legal_muts and eng_ids:
+        probe_eng = cur_loadout.engravings[0]["id"] if cur_loadout.engravings else eng_ids[0]
+        mut_scores = []
+        for mid in legal_muts:
+            tl = Loadout(artifacts=list(cur_loadout.artifacts), engravings=[{"id": probe_eng, "level": max_eng_lv, "mutates": [mid]}], runtime_art_objs=cur_loadout.runtime_art_objs)
+            ev = evaluate_loadout_l1(ucache, catalog, tl)
+            mut_scores.append((_score_candidate(ev, base_eval, obj), mid))
+        mut_scores.sort(reverse=True)
+        top_muts = [mid for _, mid in mut_scores[:9]]
+        # Always include HP%->ATK (#25) and DEF->ATK (#23/#24) in pool to preserve stat-conversion synergies
+        for special_m in (25, 23, 24, 16, 2, 1, 5, 28):
+            if special_m in legal_muts and special_m not in top_muts:
+                top_muts.append(special_m)
+        top_muts = top_muts[:11]
+    else:
+        top_muts = []
+
+    mut_2combos = []
+    for i in range(len(top_muts)):
+        for j in range(i + 1, len(top_muts)):
+            mut_2combos.append([top_muts[i], top_muts[j]])
+    if not mut_2combos:
+        mut_2combos = [[]]
+
+    # Stage 1A: Screen all artifact pairs holding current engravings fixed
+    scored_arts = []
+    for ap in art_pairs:
+        tl = Loadout(artifacts=list(ap), engravings=cur_loadout.engravings, runtime_art_objs=cur_loadout.runtime_art_objs)
+        ev = evaluate_loadout_l1(ucache, catalog, tl)
+        scored_arts.append((_score_candidate(ev, base_eval, obj), ap))
+    scored_arts.sort(key=lambda x: x[0], reverse=True)
+    elite_arts = [ap for _, ap in scored_arts[:10]]
+    if tuple(cur_loadout.artifacts) not in elite_arts and cur_loadout.artifacts:
+        elite_arts.append(tuple(cur_loadout.artifacts))
+
+    # Stage 1B: Screen main engraving pairs with best single mutate pair
+    best_mp0 = mut_2combos[0]
+    scored_mains = []
+    base_ap = elite_arts[0] if elite_arts else ()
+    for mp in main_pairs:
+        eg_list = [{"id": mp[0], "level": max_eng_lv, "mutates": best_mp0}, {"id": mp[1], "level": max_eng_lv, "mutates": best_mp0}]
+        tl = Loadout(artifacts=list(base_ap), engravings=eg_list, runtime_art_objs=cur_loadout.runtime_art_objs)
+        ev = evaluate_loadout_l1(ucache, catalog, tl)
+        scored_mains.append((_score_candidate(ev, base_eval, obj), mp))
+    scored_mains.sort(key=lambda x: x[0], reverse=True)
+    elite_mains = [mp for _, mp in scored_mains[:10]]
+
+    # Screen symmetric & asymmetric mutate 4-tuples on top main engraving pair
+    top_mp = elite_mains[0] if elite_mains else None
+    elite_mut_quads = []
+    if top_mp:
+        mquad_scores = []
+        for mc in mut_2combos:
+            eg_list = [{"id": top_mp[0], "level": max_eng_lv, "mutates": mc}, {"id": top_mp[1], "level": max_eng_lv, "mutates": mc}]
+            tl = Loadout(artifacts=list(base_ap), engravings=eg_list, runtime_art_objs=cur_loadout.runtime_art_objs)
+            ev = evaluate_loadout_l1(ucache, catalog, tl)
+            mquad_scores.append((_score_candidate(ev, base_eval, obj), (mc, mc)))
+        mquad_scores.sort(key=lambda x: x[0], reverse=True)
+        top_halves = [q[0] for _, q in mquad_scores[:5]]
+        seen_q = set()
+        for h1 in top_halves:
+            for h2 in top_halves:
+                key_q = tuple(sorted((tuple(h1), tuple(h2))))
+                if key_q not in seen_q:
+                    seen_q.add(key_q)
+                    elite_mut_quads.append((h1, h2))
+    else:
+        elite_mut_quads = [([], [])]
+
+    # Stage 2: Joint cross-evaluation over Elite Artifacts x Elite Mains x Elite Mutate Quads
+    candidates = {}
+    for ap in elite_arts:
+        if not elite_mains:
+            tl = Loadout(artifacts=list(ap), engravings=[], runtime_art_objs=cur_loadout.runtime_art_objs)
+            ev = evaluate_loadout_l1(ucache, catalog, tl)
+            sc = _score_candidate(ev, base_eval, obj)
+            candidates[(tuple(sorted(ap)), ())] = (sc, tl, ev)
+            continue
+        for mp in elite_mains[:8]:
+            for mq1, mq2 in elite_mut_quads[:6]:
+                eg_list = [
+                    {"id": mp[0], "level": max_eng_lv, "mutates": list(mq1)},
+                    {"id": mp[1], "level": max_eng_lv, "mutates": list(mq2)},
+                ]
+                sig_e = tuple(sorted((mp[0], tuple(sorted(mq1))) if i == 0 else (mp[1], tuple(sorted(mq2))) for i in (0, 1)))
+                sig = (tuple(sorted(ap)), sig_e)
+                if sig in candidates:
+                    continue
+                tl = Loadout(artifacts=list(ap), engravings=eg_list, runtime_art_objs=cur_loadout.runtime_art_objs)
+                ev = evaluate_loadout_l1(ucache, catalog, tl)
+                sc = _score_candidate(ev, base_eval, obj)
+                candidates[sig] = (sc, tl, ev)
+
+    ranked = sorted(candidates.values(), key=lambda x: x[0], reverse=True)
+    base_score = _score_candidate(base_eval, base_eval, obj)
+
+    top_out = []
+    for sc, tl, ev in ranked[:top_k]:
+        d_dmg_pct = ((ev["expectedDamage"] - base_eval["expectedDamage"]) * 100.0 / base_eval["expectedDamage"]) if base_eval["expectedDamage"] > 0 else 0.0
+        d_ehp_pct = ((ev["ehpIndex"] - base_eval["ehpIndex"]) * 100.0 / base_eval["ehpIndex"]) if base_eval["ehpIndex"] > 0 else 0.0
+        top_out.append({
+            "score": sc,
+            "scoreDeltaPct": ((sc - base_score) * 100.0 / abs(base_score)) if base_score else 0.0,
+            "loadout": tl,
+            "eval": ev,
+            "dmgDeltaPct": d_dmg_pct,
+            "ehpDeltaPct": d_ehp_pct,
+        })
+
+    return {
+        "unit": ucache["name"],
+        "key": ucache["key"],
+        "objective": obj,
+        "currentLoadout": cur_loadout,
+        "baselineEval": base_eval,
+        "baselineScore": base_score,
+        "evaluatedCount": len(candidates) + len(scored_arts) + len(scored_mains),
+        "topCandidates": top_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. L2 Discrete-Event Timeline Monte Carlo Simulator (CRN Variance-Reduced)
+# ---------------------------------------------------------------------------
+
+def _parse_skill_spec(sk, unit_pos):
+    desc = str(sk.get("desc") or "")
+    spec = {
+        "kind": sk.get("kind") or "自动1",
+        "name": sk.get("name") or "",
+        "firstCool": max(0.5, float(sk.get("firstCool") or 8.0)),
+        "cool": max(1.5, float(sk.get("cool") or 12.0)),
+        "duration": float(sk.get("duration") or 0.0),
+        "atkRateNext": 0.0,
+        "atkRateDur": 0.0,
+        "hpToAtkDur": 0.0,
+        "teamHpBuff": 0.0,
+        "vanHpPerm": 0.0,
+        "selfHpBuff": 0.0,
+        "defBuff": 0.0,
+        "mdefBuff": 0.0,
+        "barrierAtkMult": 0.0,
+        "barrierMaxHpPct": 0.0,
+        "healAtkMult": 0.0,
+        "healSelfMaxHpPct": 0.0,
+        "healCitadelPct": 0.0,
+        "bilateralTargetAtkHeal": 0.0,
+        "bilateralRegenPct": 0.0,
+        "stopSec": 0.0,
+        "blindChance": 0.0,
+        "freezeExecChance": 0.0,
+        "locksNormal": ("通常回復/攻撃を行わなくなる" in desc or "回復と攻撃を行わなくなる" in desc),
+        "hits": 1,
+        "targets": 1,
+    }
+    m = re.search(r"次回攻撃時のみ攻撃力\+(\d+)%", desc)
+    if m:
+        spec["atkRateNext"] = float(m.group(1))
+    m = re.search(r"\d+秒間.*攻撃力\+(\d+)%", desc)
+    if m:
+        spec["atkRateDur"] = float(m.group(1))
+    m = re.search(r"現在耐久の(\d+)%分の値を攻撃力に加算", desc)
+    if m:
+        spec["hpToAtkDur"] = float(m.group(1))
+    m = re.search(r"前衛全ての最大耐久が永続で(\d+)%上昇", desc)
+    if m:
+        spec["vanHpPerm"] = float(m.group(1))
+    m = re.search(r"(?:味方ヴァイス全て|前衛全て)の最大耐久\+(\d+)%", desc)
+    if m:
+        spec["teamHpBuff"] = float(m.group(1))
+    if "効果時間無限、最大耐久+150%" in desc:
+        spec["selfHpBuff"] = 150.0
+        spec["duration"] = 999.0
+    elif "最大耐久+60%" in desc:
+        spec["selfHpBuff"] = 60.0
+    m = re.search(r"物理防御力\+(\d+)%", desc)
+    if m:
+        spec["defBuff"] = float(m.group(1))
+    m = re.search(r"魔法防御力\+(\d+)%", desc)
+    if m:
+        spec["mdefBuff"] = float(m.group(1))
+    m = re.search(r"現在攻撃力の(\d+)[%％]分のバリア", desc)
+    if m:
+        spec["barrierAtkMult"] = float(m.group(1)) / 100.0
+    m = re.search(r"最大耐久の(\d+)%分のバリア", desc)
+    if m:
+        spec["barrierMaxHpPct"] = float(m.group(1)) / 100.0
+    if "城壁以外の敵と前衛全て" in desc:
+        m = re.search(r"現在攻撃力の(\d+)%分回復", desc)
+        if m:
+            spec["bilateralTargetAtkHeal"] = float(m.group(1)) / 100.0
+        m2 = re.search(r"3秒毎に対象の最大耐久の(\d+)%分回復", desc)
+        if m2:
+            spec["bilateralRegenPct"] = float(m2.group(1)) / 100.0
+    else:
+        if "攻撃力+400%" in desc and "700%分回復" in desc:
+            spec["healAtkMult"] = 35.0  # (1 + 4.0) * 7.0x
+        else:
+            m = re.search(r"攻撃力の(\d+)[%％]分回復", desc)
+            if m:
+                spec["healAtkMult"] = float(m.group(1)) / 100.0
+    m = re.search(r"発動時、最大耐久の(\d+)%分回復", desc)
+    if m:
+        spec["healSelfMaxHpPct"] = float(m.group(1)) / 100.0
+    m = re.search(r"城壁を最大耐久の(\d+)%分回復", desc)
+    if m:
+        spec["healCitadelPct"] = float(m.group(1)) / 100.0
+    m = re.search(r"(\d+)連続(?:範囲|魔法)?攻撃", desc)
+    if m:
+        spec["hits"] = int(m.group(1))
+    m = re.search(r"攻撃対象数\+(\d+)", desc)
+    if m:
+        spec["targets"] += int(m.group(1))
+    if "周囲の敵全て" in desc or "範囲魔法攻撃" in desc or "範囲攻撃" in desc:
+        spec["targets"] = max(spec["targets"], 2)
+    if "停止" in desc:
+        spec["stopSec"] = 5.0
+    if "暗闇" in desc:
+        spec["blindChance"] = 0.25
+    if "凍結状態の敵に攻撃した場合" in desc and "即死" in desc:
+        spec["freezeExecChance"] = 0.35 if "中確率" in desc else 0.15
+    return spec
+
+
+def build_l2_template(data, catalog, env, loadout_overrides=None):
+    """Extract bilateral actor templates calibrated from the battle export."""
+    loadout_overrides = loadout_overrides or {}  # (team, name) or name -> Loadout
+    dur_obs = max(10.0, float(data.get("duration") or 35.0))
+    max_sim_sec = min(120.0, max(45.0, dur_obs * 1.45)) if env["isPvp"] else max(60.0, dur_obs)
+
+    est = env.get("_eventStats") or {}
+    first_act = est.get("firstAct") or {}
+    dmg_count = est.get("dmgCount") or {}
+    heal_count = est.get("healCount") or {}
+    emp_skill_med = est.get("empSkillMult") or {}
+    emp_vic_tm_med = est.get("empVicTakenMult") or {}
+
+    units = []
+    for a in data.get("actors") or []:
+        if a.get("summon"):
+            continue
+        k = a.get("key")
+        name = a.get("name") or f"#{k}"
+        team = 1 if a.get("team") == 1 else 2
+        kind = a.get("kind") or ("P" if team == 1 else "E")
+        prof = a.get("profile") or {}
+        pos = prof.get("position") or (1 if kind in ("C", "Boss") or (a.get("taken") or 0) > 0 else 2)
+        if kind == "C":
+            pos = 3  # Citadel backstop
+
+        cur_l = extract_actor_loadout(a, catalog)
+        ch = extract_unit_chassis(a, catalog, cur_l)
+        cand_l = loadout_overrides.get((team, name)) or loadout_overrides.get(name) or cur_l
+        st = rebuild_stats(ch, catalog, cand_l)
+        eff = st["eff"]
+
+        # Passive status procs from abilities (freeze / instant death / substitution 1060)
+        freeze_on_hit = 0.0
+        exec_on_hit = 0.0
+        sub_base = 0.0
+        sub_os = 0.0
+        passive_revs = []
+        for ab in a.get("abilities") or []:
+            is_gear = (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10))
+            for t in ab.get("talents") or []:
+                tid = t.get("type")
+                pv = float((t.get("p") or [0])[0])
+                cond = str(t.get("cond") or "")
+                if tid == 515:
+                    freeze_on_hit = max(freeze_on_hit, 0.35)
+                elif tid == 519 and kind == "P":
+                    exec_on_hit = max(exec_on_hit, min(0.30, pv / 100.0 * 0.5))
+                elif tid == 1060:
+                    if "IsOverSkillActivated(1)" in cond:
+                        sub_os = max(sub_os, pv / 100.0)
+                    else:
+                        sub_base = max(sub_base, pv / 100.0)
+                elif tid == 1041 and not is_gear:
+                    if "AutoSkill2Level" in cond and "AutoSkill2Level(3)" not in cond:
+                        continue
+                    passive_revs.append(pv)
+
+        # Fallback HP for PvE bosses without profile.live
+        max_hp = st["maxLife"]
+        if kind != "P" and not prof:
+            sv = a.get("survival") or {}
+            end_pct = sv.get("endHpPct")
+            taken_obs = float(a.get("taken") or 0.0)
+            if end_pct is not None and end_pct < 99.0 and taken_obs > 0:
+                max_hp = max(taken_obs / max(0.05, 1.0 - end_pct / 100.0), taken_obs)
+            else:
+                max_hp = max(500_000.0, taken_obs * 1.25)
+
+        job = str(prof.get("job") or "")
+        h_cnt = heal_count.get(k, 0)
+        d_cnt = dmg_count.get(k, 0)
+        is_healer = ("ヒーラー" in job) or (h_cnt > d_cnt and h_cnt >= 3)
+        engage_t = min(8.0, max(1.0, first_act.get(k, 2.2 if pos == 1 else 3.0)))
+
+        # Calibrate base attack interval from observed cadence & live atkSpeed
+        sv_obs = a.get("survival") or {}
+        alive_dur = float(sv_obs.get("deathTime") or dur_obs) - engage_t
+        alive_dur = max(3.0, alive_dur)
+        obs_acts = h_cnt if is_healer else d_cnt
+        if obs_acts >= 3:
+            base_iv = max(0.45, min(4.5, alive_dur / float(obs_acts)))
+            # Adjust interval if candidate loadout changed ASPD relative to live0
+            aspd_scale = st["atkSpeed"] / max(1.0, ch["live0"]["atkSpeed"])
+            atk_interval = max(0.35, base_iv / max(0.3, aspd_scale))
+        else:
+            atk_interval = 999.0 if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer) else max(0.6, 220.0 / max(50.0, st["atkSpeed"]))
+
+        norm_mult = emp_skill_med.get(k, 1.0 if kind == "P" else 1.2)
+        if kind != "P" and not prof and d_cnt > 0:
+            st["power"] = max(st["power"], float(a.get("dealt") or 0) / d_cnt * 1.25)
+
+        skills_parsed = [_parse_skill_spec(sk, pos) for sk in (prof.get("skills") or []) if sk.get("kind") in ("奥义", "自动1")]
+
+        # Precompute fast scalar multipliers for L2 inner loop
+        d_all = 1.0
+        for p in eff["dealt_all"]:
+            d_all *= (1.0 + p / 100.0)
+        d_phys = d_all
+        for p in eff["dealt_phys"]:
+            d_phys *= (1.0 + p / 100.0)
+        d_mag = d_all
+        for p in eff["dealt_mag"]:
+            d_mag *= (1.0 + p / 100.0)
+        d_hp80 = 1.0
+        for p in eff["dealt_hp80_van"]:
+            d_hp80 *= (1.0 + p / 100.0)
+        d_frz = 1.0
+        for s_nm, p in eff["dealt_status"]:
+            if s_nm == "凍結":
+                d_frz *= (1.0 + p / 100.0)
+        d_blk = 1.0
+        for p in eff["block_enemy_vuln"]:
+            d_blk *= (1.0 + p / 100.0)
+
+        t_all = 1.0
+        for p in eff["taken_all_red"]:
+            t_all *= max(0.0, 1.0 - p / 100.0)
+        t_phys = t_all
+        for p in eff["taken_phys_red"]:
+            t_phys *= max(0.0, 1.0 - p / 100.0)
+        t_mag = t_all
+        for p in eff["taken_mag_red"]:
+            t_mag *= max(0.0, 1.0 - p / 100.0)
+        t_hp50 = 1.0
+        for p in eff["taken_hp50_van_red"]:
+            t_hp50 *= max(0.0, 1.0 - p / 100.0)
+        t_hp20 = 1.0
+        for p in eff["taken_hp20_van_red"]:
+            t_hp20 *= max(0.0, 1.0 - p / 100.0)
+
+        # Fallback for GC'd enemy units (abilities == []) using observed calc.takenMult & mirror unit passives
+        if not (a.get("abilities") or []) and k in emp_vic_tm_med:
+            emp_tm = emp_vic_tm_med[k]
+            t_phys = emp_tm
+            t_mag = emp_tm
+            t_all = emp_tm
+        if not (a.get("abilities") or []) and kind == "P" and prof.get("unitId") == 81 and not passive_revs:
+            passive_revs = [50.0]
+            sub_base = 0.30
+            sub_os = 0.60
+
+        units.append({
+            "key": k,
+            "name": name,
+            "team": team,
+            "kind": kind,
+            "pos": pos,
+            "hitType": ch["unit_ctx"]["hitType"] or 1,
+            "isHealer": is_healer,
+            "maxLife": max_hp,
+            "power": st["power"],
+            "def": st["def"],
+            "mdef": st["mdef"],
+            "critRate": st["critRate"],
+            "critRateNoCap": st["critRateNoCap"],
+            "critLimit": float(st["critLimit"]),
+            "critMult": st["critDmg"] / 100.0,
+            "penMult": (100.0 - st["penetration"]) / 100.0,
+            "atkSpeed": st["atkSpeed"],
+            "healRateMult": st["healRate"] / 100.0,
+            "evaProb": st["evasion"] / 100.0,
+            "eff": eff,
+            "engageT": engage_t,
+            "atkInterval": atk_interval,
+            "normMult": norm_mult,
+            "skills": skills_parsed,
+            "freezeOnHit": freeze_on_hit,
+            "execOnHit": exec_on_hit,
+            "subBase": sub_base,
+            "subOs": sub_os,
+            "revives": passive_revs + list(eff["revives"]),
+            "dPhys": d_phys, "dMag": d_mag, "dAll": d_all,
+            "dHp80": d_hp80, "dFrz": d_frz, "dBlk": d_blk,
+            "tPhys": t_phys, "tMag": t_mag, "tAll": t_all,
+            "tHp50": t_hp50, "tHp20": t_hp20,
+            "osInvuln": bool(eff["os_invuln_3s"]),
+            "penCopies": int(round(eff["bonus_pen_atk_pct"] / 10.0)),
+            "as1Crit3s": eff["as1_crit_3s"],
+            "osCrit3s": eff["os_crit_3s"],
+            "osAspd5s": eff["os_aspd_5s"],
+            "osTeamAspd10s": eff["os_team_aspd_10s"],
+            "resBonus": eff["resist_all_9"] / 100.0,
+            "comebackSec": 24.0 * max(0.2, 1.0 - eff["comeback_short_pct"] / 100.0),
+            "startBarPct": _total_start_barrier_pct(eff) / 100.0,
+        })
+
+    return {
+        "units": units,
+        "maxSec": max_sim_sec,
+        "env": env,
+        "arenaScale": env["medianNonCritResidual"] if env["isPvp"] else 1.0,
+    }
+
+
+def _run_one_mc_trial(tpl, seed, trial_idx):
+    dt = 0.2  # 6 game frames (exact divisor of 1.0s / 3.0s / 5.0s / 6.0s / 8.0s / 10.0s / 12.0s / 15.0s / 20.0s)
+    max_steps = int(round(tpl["maxSec"] / dt))
+    env = tpl["env"]
+    is_pvp = env["isPvp"]
+    rev_on = env["healReversalActive"]
+    rev_ratio = env["healReversalRatio"]
+    rev_wins = env["healReversalWindows"]
+    arena_scale = tpl["arenaScale"]
+
+    st_units = []
+    by_team = {1: [], 2: []}
+    vans_by_team = {1: [], 2: []}
+    cits_by_team = {1: [], 2: []}
+    non_cits_by_team = {1: [], 2: []}
+    prot_by_team = {1: [], 2: []}
+
+    for idx, u in enumerate(tpl["units"]):
+        rng = random.Random((seed * 1000003) ^ (trial_idx * 9973) ^ (u["team"] * 313) ^ (idx * 37))
+        os_cd_red = min(0.6, u["eff"]["os_first_cd_pct"] / 100.0)
+        sk_states = []
+        for sk in u["skills"]:
+            fc = sk["firstCool"] * (1.0 - os_cd_red) if sk["kind"] == "奥义" else sk["firstCool"]
+            sk_states.append([sk, fc, -1.0, 0, -1.0])  # [spec, cd, activeUntil, fired, subTick]
+        su = {
+            "u": u,
+            "rng": rng,
+            "alive": True,
+            "comeback": -1.0,
+            "comebackUsed": False,
+            "baseMaxHp": u["maxLife"],
+            "permHpPct": 0.0,
+            "maxHp": u["maxLife"],
+            "hp": u["maxLife"],
+            "barrier": u["maxLife"] * u["startBarPct"],
+            "atkTimer": u["engageT"],
+            "nextAtkBonusPct": 0.0,
+            "osActiveUntil": -1.0,
+            "os3sUntil": -1.0,
+            "os5sUntil": -1.0,
+            "as13sUntil": -1.0,
+            "lockUntil": -1.0,
+            "stopUntil": -1.0,
+            "freezeUntil": -1.0,
+            "blindUntil": -1.0,
+            "revives": list(u["revives"]),
+            "revivesUsed": 0,
+            "deaths": 0,
+            "firstDeathT": None,
+            "dealt": 0.0,
+            "healNet": 0.0,
+            "revLoss": 0.0,
+            "killedByExec": False,
+            "killedByRev": False,
+            "skills": sk_states,
+        }
+        st_units.append(su)
+        tm = u["team"]
+        by_team[tm].append(su)
+        if u["kind"] == "C":
+            cits_by_team[tm].append(su)
+        else:
+            non_cits_by_team[tm].append(su)
+            if u["pos"] == 1:
+                vans_by_team[tm].append(su)
+            if u["subBase"] > 0 or u["subOs"] > 0:
+                prot_by_team[tm].append(su)
+
+    tb1 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0]  # [hpPct, defPct, mdefPct, until, aspdPct, aspdUntil]
+    tb2 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0]
+    team_buffs = {1: tb1, 2: tb2}
+
+    def is_reversal_at(t):
+        if not rev_on:
+            return False
+        for ws, we in rev_wins:
+            if ws <= t <= we:
+                return True
+        if rev_wins and t > rev_wins[-1][1] + 4.0:
+            return ((t - rev_wins[0][0]) % 14.0) <= 6.0
+        return False
+
+    def refresh_max_hp(su, t):
+        tb = team_buffs[su["u"]["team"]]
+        t_hp = tb[0] if t <= tb[3] else 0.0
+        self_b = 0.0
+        for sks in su["skills"]:
+            if t <= sks[2]:
+                self_b += sks[0]["selfHpBuff"]
+        new_m = su["baseMaxHp"] * (1.0 + (su["permHpPct"] + t_hp + self_b) * 0.01)
+        old_m = su["maxHp"]
+        if new_m > old_m + 1.0:
+            su["hp"] = min(new_m, su["hp"] + (new_m - old_m))
+        elif new_m < old_m - 1.0:
+            su["hp"] = min(new_m, su["hp"])
+        su["maxHp"] = new_m
+
+    def handle_collapse(su, t, by_exec=False, by_rev=False):
+        if su["revives"]:
+            rp = su["revives"].pop(0)
+            su["revivesUsed"] += 1
+            su["hp"] = su["maxHp"] * (rp * 0.01)
+            return
+        su["alive"] = False
+        su["hp"] = 0.0
+        su["barrier"] = 0.0
+        su["deaths"] += 1
+        if su["firstDeathT"] is None:
+            su["firstDeathT"] = t
+        if by_exec:
+            su["killedByExec"] = True
+        if by_rev:
+            su["killedByRev"] = True
+        u = su["u"]
+        if u["kind"] == "P" and u["pos"] == 1 and not su["comebackUsed"]:
+            su["comebackUsed"] = True
+            su["comeback"] = t + u["comebackSec"]
+
+    def apply_heal(target_su, raw_heal, t, rev_flag):
+        if not target_su["alive"] or raw_heal <= 0.0:
+            return
+        nom = raw_heal * target_su["u"]["healRateMult"]
+        if nom <= 0.0:
+            return
+        lack = target_su["maxHp"] - target_su["hp"]
+        gain = nom if nom < lack else (lack if lack > 0.0 else 0.0)
+        target_su["hp"] += gain
+        target_su["healNet"] += gain
+        if rev_flag:
+            rev_dmg = nom * rev_ratio
+            target_su["hp"] -= rev_dmg
+            target_su["healNet"] -= rev_dmg
+            target_su["revLoss"] += rev_dmg
+            if target_su["hp"] <= 0.0:
+                handle_collapse(target_su, t, by_rev=True)
+
+    def deal_hit(atk_su, vic_su, atk_val, mult, hit_type, t, can_proc=True):
+        if not vic_su["alive"]:
+            return
+        au = atk_su["u"]
+        vu = vic_su["u"]
+        rng = atk_su["rng"]
+        if t <= atk_su["blindUntil"] and rng.random() < 0.45:
+            return
+        if vu["evaProb"] > 0.0 and rng.random() < vu["evaProb"]:
+            return
+
+        if vu["kind"] == "C":
+            for pr in prot_by_team[vu["team"]]:
+                if pr["alive"]:
+                    sub_r = pr["u"]["subOs"] if (t <= pr["osActiveUntil"] and pr["u"]["subOs"] > 0.0) else pr["u"]["subBase"]
+                    if sub_r > 0.0:
+                        deal_hit(atk_su, pr, atk_val, mult * sub_r, hit_type, t, can_proc=False)
+                        mult *= (1.0 - sub_r)
+                    break
+
+        if t <= vic_su["os3sUntil"] and vu["osInvuln"]:
+            return
+
+        pow_v = atk_val * mult
+        if hit_type == 3:
+            base_d = pow_v
+            df = au["dAll"]
+            tf = vu["tAll"]
+        else:
+            tb_v = team_buffs[vu["team"]]
+            if hit_type == 1 or hit_type == 5:
+                raw_d = vu["def"] * (1.0 + (tb_v[1] * 0.01 if t <= tb_v[3] else 0.0))
+                df = au["dPhys"]
+                tf = vu["tPhys"]
+            else:
+                raw_d = vu["mdef"] * (1.0 + (tb_v[2] * 0.01 if t <= tb_v[3] else 0.0))
+                df = au["dMag"]
+                tf = vu["tMag"]
+            eff_d = raw_d * au["penMult"]
+            floor_d = pow_v * 0.05
+            diff_d = pow_v - eff_d
+            base_d = diff_d if diff_d > floor_d else floor_d
+
+        if au["dHp80"] != 1.0 and atk_su["hp"] >= atk_su["maxHp"] * 0.8:
+            df *= au["dHp80"]
+        if au["dFrz"] != 1.0 and t <= vic_su["freezeUntil"]:
+            df *= au["dFrz"]
+        if au["dBlk"] != 1.0 and vu["pos"] == 1:
+            df *= au["dBlk"]
+
+        vic_hp = vic_su["hp"]
+        vic_mhp = vic_su["maxHp"]
+        if vu["tHp50"] != 1.0 and vic_hp <= vic_mhp * 0.5:
+            tf *= vu["tHp50"]
+        if vu["tHp20"] != 1.0 and vic_hp <= vic_mhp * 0.2:
+            tf *= vu["tHp20"]
+
+        if hit_type != 3:
+            c_rate = au["critRateNoCap"] + (au["as1Crit3s"] if t <= atk_su["as13sUntil"] else 0.0) + (au["osCrit3s"] if t <= atk_su["os3sUntil"] else 0.0)
+            if c_rate > au["critLimit"]:
+                c_rate = au["critLimit"]
+            c_mult = au["critMult"] if (c_rate > 0.0 and rng.random() < c_rate * 0.01) else 1.0
+        else:
+            c_mult = 1.0
+
+        dmg = base_d * df * tf * c_mult * arena_scale
+        if dmg <= 0.0:
+            return
+        pool = vic_hp + vic_su["barrier"]
+        atk_su["dealt"] += (dmg if dmg < pool else pool)
+        if vic_su["barrier"] > 0.0:
+            if vic_su["barrier"] >= dmg:
+                vic_su["barrier"] -= dmg
+                return
+            dmg -= vic_su["barrier"]
+            vic_su["barrier"] = 0.0
+        vic_su["hp"] = vic_hp - dmg
+
+        if vic_su["hp"] <= 0.0:
+            handle_collapse(vic_su, t)
+            return
+
+        if can_proc and vu["kind"] != "C":
+            rb = vu["resBonus"]
+            if au["freezeOnHit"] > 0.0 and rng.random() < max(0.05, au["freezeOnHit"] - rb):
+                if t + 4.5 > vic_su["freezeUntil"]:
+                    vic_su["freezeUntil"] = t + 4.5
+            if au["execOnHit"] > 0.0 and vu["kind"] == "P":
+                if rng.random() < max(0.02, au["execOnHit"] - rb):
+                    vic_su["hp"] = 0.0
+                    handle_collapse(vic_su, t, by_exec=True)
+
+    winner = 0
+    end_t = tpl["maxSec"]
+    for step in range(1, max_steps + 1):
+        t = step * dt
+        rev_now = is_reversal_at(t)
+        check_hp_step = (step % 5 == 0)
+
+        for su in st_units:
+            if not su["alive"]:
+                if su["comeback"] > 0.0 and t >= su["comeback"]:
+                    su["comeback"] = -1.0
+                    su["alive"] = True
+                    su["hp"] = su["maxHp"]
+                continue
+            if check_hp_step:
+                refresh_max_hp(su, t)
+            for iv, pct in su["u"]["eff"]["periodic_heals"]:
+                if abs((t % iv) - dt) < 1e-5 and t >= iv - 0.01:
+                    apply_heal(su, su["maxHp"] * (pct * 0.01), t, rev_now)
+
+        for su in st_units:
+            if not su["alive"]:
+                continue
+            u = su["u"]
+            if u["kind"] == "C" or t <= su["stopUntil"] or t <= su["freezeUntil"]:
+                continue
+
+            my_team = u["team"]
+            foe_team = 2 if my_team == 1 else 1
+            cur_atk = u["power"]
+            for sks in su["skills"]:
+                if t <= sks[2]:
+                    sp = sks[0]
+                    cur_atk += u["power"] * (sp["atkRateDur"] * 0.01) + su["hp"] * (sp["hpToAtkDur"] * 0.01)
+
+            for sks in su["skills"]:
+                sp = sks[0]
+                if sp["bilateralRegenPct"] > 0.0 and t <= sks[2] and sks[4] > 0.0 and t >= sks[4]:
+                    sks[4] += 3.0
+                    for al in non_cits_by_team[1] + non_cits_by_team[2]:
+                        if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
+                            apply_heal(al, al["maxHp"] * sp["bilateralRegenPct"], t, rev_now)
+
+                sks[1] -= dt
+                if sks[1] <= 0.0 and t >= u["engageT"]:
+                    sks[1] = sp["cool"]
+                    sks[3] += 1
+                    dur_s = sp["duration"]
+                    if dur_s > 0.0:
+                        sks[2] = t + dur_s
+                    if sp["kind"] == "奥义":
+                        su["osActiveUntil"] = max(su["osActiveUntil"], t + (dur_s if dur_s > 10.0 else 10.0))
+                        su["os3sUntil"] = t + 3.0
+                        su["os5sUntil"] = t + 5.0
+                        if u["osTeamAspd10s"] > 0.0:
+                            tb = team_buffs[my_team]
+                            tb[4] = u["osTeamAspd10s"]
+                            tb[5] = t + 10.0
+                        if sp["selfHpBuff"] > 0.0:
+                            refresh_max_hp(su, t)
+                    else:
+                        su["as13sUntil"] = t + 3.0
+
+                    if sp["locksNormal"] and dur_s > 0.0:
+                        su["lockUntil"] = max(su["lockUntil"], t + dur_s)
+                    if sp["vanHpPerm"] > 0.0 and sks[3] == 1:
+                        for al in vans_by_team[my_team]:
+                            if al["alive"]:
+                                al["permHpPct"] += sp["vanHpPerm"]
+                                refresh_max_hp(al, t)
+                                if sp["barrierMaxHpPct"] > 0.0:
+                                    b_new = al["maxHp"] * sp["barrierMaxHpPct"]
+                                    if b_new > al["barrier"]:
+                                        al["barrier"] = b_new
+                    if sp["teamHpBuff"] > 0.0:
+                        tb = team_buffs[my_team]
+                        act = (t <= tb[3])
+                        tb[0] = max(tb[0] if act else 0.0, sp["teamHpBuff"])
+                        tb[1] = max(tb[1] if act else 0.0, sp["defBuff"])
+                        tb[2] = max(tb[2] if act else 0.0, sp["mdefBuff"])
+                        tb[3] = max(tb[3], t + dur_s)
+                        for al in non_cits_by_team[my_team]:
+                            if al["alive"]:
+                                refresh_max_hp(al, t)
+                    if sp["barrierAtkMult"] > 0.0:
+                        b_val = cur_atk * sp["barrierAtkMult"]
+                        for al in vans_by_team[my_team]:
+                            if al["alive"] and b_val > al["barrier"]:
+                                al["barrier"] = b_val
+                    if sp["healAtkMult"] > 0.0:
+                        h_val = cur_atk * sp["healAtkMult"]
+                        for al in vans_by_team[my_team]:
+                            if al["alive"]:
+                                apply_heal(al, h_val, t, rev_now)
+                    if sp["healSelfMaxHpPct"] > 0.0:
+                        apply_heal(su, su["maxHp"] * sp["healSelfMaxHpPct"], t, rev_now)
+                    if sp["healCitadelPct"] > 0.0:
+                        for al in cits_by_team[my_team]:
+                            if al["alive"]:
+                                al["hp"] = min(al["maxHp"], al["hp"] + al["maxHp"] * sp["healCitadelPct"])
+                    if sp["bilateralTargetAtkHeal"] > 0.0:
+                        sks[4] = t + 3.0
+                        for al in non_cits_by_team[1] + non_cits_by_team[2]:
+                            if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
+                                apply_heal(al, al["u"]["power"] * sp["bilateralTargetAtkHeal"], t, rev_now)
+                    if sp["atkRateNext"] > 0.0 and sp["atkRateNext"] > su["nextAtkBonusPct"]:
+                        su["nextAtkBonusPct"] = sp["atkRateNext"]
+
+                    if sp["stopSec"] > 0.0 or sp["hits"] > 1:
+                        foes = [f for f in vans_by_team[foe_team] if f["alive"]]
+                        if not foes:
+                            foes = [f for f in by_team[foe_team] if f["alive"]]
+                        hit_atk = cur_atk * (1.0 + su["nextAtkBonusPct"] * 0.01)
+                        su["nextAtkBonusPct"] = 0.0
+                        ht_use = 2 if sp["stopSec"] > 0.0 else u["hitType"]
+                        for vic in foes[:sp["targets"]]:
+                            for _ in range(sp["hits"]):
+                                deal_hit(su, vic, hit_atk, 1.0, ht_use, t)
+                            if vic["alive"] and vic["u"]["kind"] != "C":
+                                if sp["stopSec"] > 0.0 and su["rng"].random() < 0.75:
+                                    vic["stopUntil"] = max(vic["stopUntil"], t + sp["stopSec"])
+                                if sp["blindChance"] > 0.0 and su["rng"].random() < sp["blindChance"]:
+                                    vic["blindUntil"] = max(vic["blindUntil"], t + 4.0)
+
+            if t < su["lockUntil"] or u["atkInterval"] > 100.0:
+                continue
+            tb_m = team_buffs[my_team]
+            dyn_aspd = 1.0 + ((tb_m[4] if t <= tb_m[5] else 0.0) + (u["osAspd5s"] if t <= su["os5sUntil"] else 0.0)) * 0.01
+            su["atkTimer"] -= dt * dyn_aspd
+            if su["atkTimer"] <= 0.0:
+                su["atkTimer"] = u["atkInterval"]
+                if u["isHealer"]:
+                    lowest = None
+                    low_r = 2.0
+                    for al in vans_by_team[my_team]:
+                        if al["alive"] and al["hp"] < al["maxHp"]:
+                            r_hp = al["hp"] / al["maxHp"]
+                            if r_hp < low_r:
+                                low_r = r_hp
+                                lowest = al
+                    if lowest is not None:
+                        apply_heal(lowest, cur_atk, t, rev_now)
+                else:
+                    targets = [f for f in vans_by_team[foe_team] if f["alive"]]
+                    if not targets:
+                        targets = [f for f in cits_by_team[foe_team] if f["alive"]]
+                        if not targets:
+                            targets = [f for f in non_cits_by_team[foe_team] if f["alive"]]
+                    if targets:
+                        n_tgt = 1
+                        exec_f = 0.0
+                        for sks in su["skills"]:
+                            if t <= sks[2]:
+                                if sks[0]["targets"] > n_tgt:
+                                    n_tgt = sks[0]["targets"]
+                                if sks[0]["freezeExecChance"] > exec_f:
+                                    exec_f = sks[0]["freezeExecChance"]
+                        hit_atk = cur_atk * (1.0 + su["nextAtkBonusPct"] * 0.01)
+                        su["nextAtkBonusPct"] = 0.0
+                        pc = u["penCopies"]
+                        for vic in targets[:n_tgt]:
+                            deal_hit(su, vic, hit_atk, u["normMult"], u["hitType"], t)
+                            for _ in range(pc):
+                                if vic["alive"]:
+                                    deal_hit(su, vic, hit_atk, 0.10, 3, t, can_proc=False)
+                            if vic["alive"] and exec_f > 0.0 and t <= vic["freezeUntil"] and vic["hp"] <= vic["maxHp"] * 0.30:
+                                if vic["u"]["kind"] == "P" and su["rng"].random() < exec_f:
+                                    vic["hp"] = 0.0
+                                    handle_collapse(vic, t, by_exec=True)
+
+        if is_pvp:
+            c2_dead = any(not x["alive"] for x in cits_by_team[2])
+            t2_alive = any(x["alive"] for x in non_cits_by_team[2])
+            if c2_dead or not t2_alive:
+                winner = 1
+                end_t = t
+                break
+            c1_dead = any(not x["alive"] for x in cits_by_team[1])
+            t1_alive = any(x["alive"] for x in non_cits_by_team[1])
+            if c1_dead or not t1_alive:
+                winner = 2
+                end_t = t
+                break
+        else:
+            if not any(x["alive"] for x in by_team[2]):
+                winner = 1
+                end_t = t
+                break
+            if not any(x["alive"] for x in non_cits_by_team[1]):
+                winner = 2
+                end_t = t
+                break
+
+    loss_reason = None
+    if winner != 1:
+        if winner == 0:
+            loss_reason = "timeout"
+        elif any(x["u"]["team"] == 1 and x["u"]["pos"] == 1 and x["killedByExec"] for x in st_units):
+            loss_reason = "vanguard_instant_death"
+        elif any(x["u"]["team"] == 1 and x["u"]["pos"] == 1 and x["killedByRev"] for x in st_units):
+            loss_reason = "heal_reversal_collapse"
+        else:
+            loss_reason = "vanguard_collapsed_citadel_broken"
+
+    return {
+        "winner": winner,
+        "duration": end_t,
+        "lossReason": loss_reason,
+        "units": [
+            {
+                "key": x["u"]["key"],
+                "name": x["u"]["name"],
+                "team": x["u"]["team"],
+                "dealt": x["dealt"],
+                "deaths": x["deaths"],
+                "firstDeathT": x["firstDeathT"],
+                "revivesUsed": x["revivesUsed"],
+                "healNet": x["healNet"],
+                "revLoss": x["revLoss"],
+            }
+            for x in st_units
+        ],
+    }
+
+
+def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides=None):
+    if runs <= 0:
+        return None
+    tpl = build_l2_template(data, catalog, env, loadout_overrides=loadout_overrides)
+    wins = 0
+    losses = 0
+    timeouts = 0
+    durs = []
+    loss_reasons = collections.Counter()
+    by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "team": 1, "name": ""})
+
+    for i in range(runs):
+        tr = _run_one_mc_trial(tpl, seed, i)
+        durs.append(tr["duration"])
+        if tr["winner"] == 1:
+            wins += 1
+        elif tr["winner"] == 2:
+            losses += 1
+            if tr["lossReason"]:
+                loss_reasons[tr["lossReason"]] += 1
+        else:
+            timeouts += 1
+            loss_reasons["timeout"] += 1
+        for ur in tr["units"]:
+            uk = (ur["team"], ur["name"], ur["key"])
+            st = by_unit[uk]
+            st["team"] = ur["team"]
+            st["name"] = ur["name"]
+            st["dealt"].append(ur["dealt"])
+            if ur["deaths"] > 0:
+                st["died"] += 1
+            if ur["firstDeathT"] is not None:
+                st["deathT"].append(ur["firstDeathT"])
+            st["revUsed"].append(ur["revivesUsed"])
+            st["healNet"].append(ur["healNet"])
+            st["revLoss"].append(ur["revLoss"])
+
+    ci_lo, ci_hi = _wilson_ci95(wins, runs)
+    unit_rows = []
+    for (tm, nm, uk), st in sorted(by_unit.items(), key=lambda x: (x[0][0], -statistics.mean(x[1]["dealt"]))):
+        ds = sorted(st["dealt"])
+        p10 = ds[int(0.10 * (len(ds) - 1))]
+        p90 = ds[int(0.90 * (len(ds) - 1))]
+        unit_rows.append({
+            "key": uk,
+            "team": tm,
+            "name": nm,
+            "meanDealt": statistics.mean(ds),
+            "p10Dealt": p10,
+            "p90Dealt": p90,
+            "collapseRate": st["died"] / float(runs),
+            "meanFirstDeathSec": statistics.mean(st["deathT"]) if st["deathT"] else None,
+            "meanRevivesUsed": statistics.mean(st["revUsed"]),
+            "meanHealNet": statistics.mean(st["healNet"]),
+            "meanRevLoss": statistics.mean(st["revLoss"]),
+        })
+
+    return {
+        "runs": runs,
+        "seed": seed,
+        "winRate": wins / float(runs),
+        "lossRate": losses / float(runs),
+        "timeoutRate": timeouts / float(runs),
+        "winRateCi95": [round(ci_lo, 4), round(ci_hi, 4)],
+        "avgDurationSec": round(statistics.mean(durs), 2),
+        "lossReasons": dict(loss_reasons),
+        "unitStats": unit_rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. High-Level Modeling Pipeline, What-If Parsing & Markdown Renderer
+# ---------------------------------------------------------------------------
+
+def parse_recipe_loadout(ov, actor, catalog):
+    cur = extract_actor_loadout(actor, catalog)
+    arts = list(cur.artifacts)
+    if "artifacts" in ov:
+        arts = []
+        for spec in ov["artifacts"]:
+            if isinstance(spec, int):
+                arts.append(spec)
+            else:
+                r = catalog.artifacts_by_name.get(str(spec).strip())
+                if r:
+                    arts.append(r["id"])
+    engs = copy.deepcopy(cur.engravings)
+    if "engravings" in ov:
+        engs = []
+        for espec in ov["engravings"]:
+            m_raw = espec.get("main")
+            eid = m_raw if isinstance(m_raw, int) else catalog.engravings_by_name.get(str(m_raw).strip(), 1)
+            lv = int(espec.get("level", 5))
+            muts = []
+            for ms in espec.get("mutates") or []:
+                if isinstance(ms, int):
+                    muts.append(ms)
+                else:
+                    norm = " ".join(str(ms).split())
+                    if norm in catalog.mutates_by_text:
+                        muts.append(catalog.mutates_by_text[norm])
+            engs.append({"id": eid, "level": lv, "mutates": muts})
+    return Loadout(artifacts=arts, engravings=engs, runtime_art_objs=cur.runtime_art_objs)
+
+
+def select_default_target_units(data):
+    allies = [a for a in (data.get("actors") or []) if a.get("team") == 1 and not a.get("summon") and a.get("kind") != "C"]
+    dps_sorted = sorted(allies, key=lambda a: float(a.get("dealt") or 0), reverse=True)
+    tank_sorted = sorted([a for a in allies if (a.get("taken") or 0) > 0], key=lambda a: float(a.get("taken") or 0), reverse=True)
+    picked = []
+    seen = set()
+    for a in dps_sorted[:2] + tank_sorted[:2]:
+        if a.get("key") not in seen:
+            seen.add(a.get("key"))
+            picked.append(a)
+    return picked
+
+
+def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
+                   lock_artifacts=False, exclude_teammate_unique=True,
+                   inventory=None, whatif=None, runs=2000, seed=42, top_k=5):
+    t0 = time.time()
+    env = detect_battle_environment(data)
+
+    if unit_filter:
+        targets = [a for a in (data.get("actors") or []) if a.get("team") == 1 and not a.get("summon") and unit_filter in (a.get("name") or "")]
+    else:
+        targets = select_default_target_units(data)
+
+    base_mc = run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed) if runs > 0 else None
+
+    opt_results = []
+    l2_verifications = []
+    mc_verify_runs = min(runs, 600) if runs > 0 else 0
+    base_verify_wr = None
+    if mc_verify_runs > 0 and base_mc is not None:
+        base_verify_wr = base_mc["winRate"] if mc_verify_runs == runs else run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed)["winRate"]
+
+    for a in targets:
+        opt = optimize_unit_l1(
+            data, a, catalog, objective=objective,
+            lock_artifacts=lock_artifacts,
+            exclude_teammate_unique=exclude_teammate_unique,
+            inventory=inventory, top_k=top_k,
+        )
+        # Verify Top 2 distinct candidates in L2 with paired CRN seeds
+        if mc_verify_runs > 0 and base_verify_wr is not None:
+            checked = 0
+            cur_lbl = opt["currentLoadout"].format_label(catalog, compact=True)
+            for cand in opt["topCandidates"]:
+                c_lbl = cand["loadout"].format_label(catalog, compact=True)
+                if c_lbl == cur_lbl:
+                    cand["l2WinRate"] = base_mc["winRate"]
+                    cand["l2WinDeltaPct"] = 0.0
+                    continue
+                if checked >= 2:
+                    break
+                checked += 1
+                mc_c = run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed,
+                                          loadout_overrides={(1, opt["unit"]): cand["loadout"]})
+                cand["l2WinRate"] = mc_c["winRate"]
+                cand["l2WinDeltaPct"] = (mc_c["winRate"] - base_verify_wr) * 100.0
+                l2_verifications.append({
+                    "unit": opt["unit"],
+                    "loadoutCompact": c_lbl,
+                    "baseWinRate": base_verify_wr,
+                    "candWinRate": mc_c["winRate"],
+                    "deltaWinPct": (mc_c["winRate"] - base_verify_wr) * 100.0,
+                    "avgDurationSec": mc_c["avgDurationSec"],
+                })
+        opt_results.append(opt)
+
+    whatif_results = []
+    if isinstance(whatif, dict):
+        recipes = whatif.get("recipes") if isinstance(whatif.get("recipes"), list) else [whatif]
+        for rec in recipes:
+            lbl = rec.get("label") or "What-if 方案"
+            ov_map = {}
+            unit_l1_diffs = []
+            for ov in rec.get("overrides") or []:
+                uname = ov.get("unit") or ""
+                act = next((a for a in (data.get("actors") or []) if a.get("team") == 1 and uname in (a.get("name") or "")), None)
+                if not act:
+                    continue
+                uc = prepare_unit_l1_cache(data, act, catalog)
+                b_ev = evaluate_loadout_l1(uc, catalog, uc["loadout0"])
+                new_l = parse_recipe_loadout(ov, act, catalog)
+                n_ev = evaluate_loadout_l1(uc, catalog, new_l)
+                ov_map[(1, act["name"])] = new_l
+                unit_l1_diffs.append({
+                    "unit": act["name"],
+                    "oldLabel": uc["loadout0"].format_label(catalog, compact=True),
+                    "newLabel": new_l.format_label(catalog, compact=True),
+                    "oldDmg": b_ev["expectedDamage"],
+                    "newDmg": n_ev["expectedDamage"],
+                    "oldEhp": b_ev["ehpIndex"],
+                    "newEhp": n_ev["ehpIndex"],
+                })
+            w_mc = run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed, loadout_overrides=ov_map) if runs > 0 and ov_map else None
+            whatif_results.append({
+                "label": lbl,
+                "unitDiffs": unit_l1_diffs,
+                "mc": w_mc,
+            })
+
+    elapsed = time.time() - t0
+    return {
+        "schemaVersion": "1.0",
+        "battleFile": os.path.basename(battle_path),
+        "battlePath": battle_path,
+        "quest": data.get("quest"),
+        "durationObserved": data.get("duration"),
+        "elapsedSec": round(elapsed, 2),
+        "environment": env,
+        "baselineSim": base_mc,
+        "backtest": run_backtest(data, catalog, env, runs=runs, seed=seed, base_mc=base_mc) if (runs > 0 and base_mc) else None,
+        "optimizations": opt_results,
+        "l2Verifications": l2_verifications,
+        "whatifResults": whatif_results,
+    }
+
+
+def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
+    """Compare L2 Monte Carlo baseline simulation against actual observed battle telemetry."""
+    mc = base_mc if base_mc is not None else run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed)
+    actors = data.get("actors") or []
+    ally_non_c = {
+        a.get("key"): a for a in actors
+        if a.get("team") == 1 and a.get("kind") != "C" and not a.get("summon")
+    }
+    obs_by_name = collections.defaultdict(float)
+    for ev in (data.get("events") or []):
+        if ev.get("type") != "dmg" or ev.get("friendly"):
+            continue
+        ak = ev.get("atkKey")
+        if ak in ally_non_c:
+            obs_by_name[ally_non_c[ak].get("name") or "?"] += float(ev.get("amount") or 0.0)
+    # Fallback to actor.dealt if events lacked atkKey (e.g. minimal fixtures)
+    if not obs_by_name:
+        for a in ally_non_c.values():
+            obs_by_name[a.get("name") or "?"] += float(a.get("dealt") or 0.0)
+
+    sim_by_name = {}
+    for u in mc.get("unitStats") or []:
+        if u.get("team") == 1:
+            sim_by_name[u["name"]] = u
+
+    unit_rows = []
+    obs_team = 0.0
+    sim_team = 0.0
+    abs_err_sum = 0.0
+    in_band_cnt = 0
+    for name in sorted(set(list(obs_by_name.keys()) + list(sim_by_name.keys()))):
+        obs = float(obs_by_name.get(name, 0.0))
+        su = sim_by_name.get(name) or {}
+        sim = float(su.get("meanDealt", 0.0))
+        p10 = float(su.get("p10Dealt", 0.0))
+        p90 = float(su.get("p90Dealt", 0.0))
+        if obs < 1.0 and sim < 1.0:
+            continue
+        err = sim - obs
+        rel_pct = (err / obs * 100.0) if obs > 0 else (0.0 if sim == 0 else 100.0)
+        in_band = (p10 <= obs <= p90) if (p90 > 0) else (abs(err) < 1.0)
+        if in_band:
+            in_band_cnt += 1
+        obs_team += obs
+        sim_team += sim
+        abs_err_sum += abs(err)
+        unit_rows.append({
+            "unit": name,
+            "observedDealt": round(obs, 1),
+            "simMeanDealt": round(sim, 1),
+            "simP10": round(p10, 1),
+            "simP90": round(p90, 1),
+            "absError": round(abs(err), 1),
+            "relErrorPct": round(rel_pct, 2),
+            "inP10P90": in_band,
+        })
+    unit_rows.sort(key=lambda r: -r["observedDealt"])
+    n_units = len(unit_rows)
+    team_err = sim_team - obs_team
+    team_rel_pct = (team_err / obs_team * 100.0) if obs_team > 0 else 0.0
+    mae = (abs_err_sum / n_units) if n_units > 0 else 0.0
+    wape_pct = (abs_err_sum / obs_team * 100.0) if obs_team > 0 else 0.0
+    obs_dur = float(data.get("duration") or 0.0)
+    sim_dur = float(mc.get("avgDurationSec") or 0.0)
+    dur_err = sim_dur - obs_dur
+    dur_rel_pct = (dur_err / obs_dur * 100.0) if obs_dur > 0 else 0.0
+    return {
+        "runs": mc.get("runs", runs),
+        "seed": seed,
+        "observedResult": data.get("result") or "?",
+        "simWinRate": round(float(mc.get("winRate") or 0.0), 4),
+        "observedDurationSec": round(obs_dur, 2),
+        "simDurationSec": round(sim_dur, 2),
+        "durationErrorSec": round(dur_err, 2),
+        "durationRelErrorPct": round(dur_rel_pct, 2),
+        "observedTeamDealt": round(obs_team, 1),
+        "simTeamDealt": round(sim_team, 1),
+        "teamRelErrorPct": round(team_rel_pct, 2),
+        "unitMae": round(mae, 1),
+        "unitWapePct": round(wape_pct, 2),
+        "unitsInP10P90": in_band_cnt,
+        "unitsCompared": n_units,
+        "units": unit_rows,
+    }
+
+
+def render_model_markdown(res, catalog, as_section_9=False):
+    lines = []
+    h_top = "## 9. 战斗建模推演（L1 全词条池寻优 + L2 蒙特卡洛胜率仿真）" if as_section_9 else "# DpsMeter 离线战斗建模报告（L1 配装寻优 + L2 蒙特卡洛仿真）"
+    h_sub = "###" if as_section_9 else "##"
+    lines.append(h_top)
+    lines.append("")
+    env = res["environment"]
+    rev_s = (
+        f"检测到回复反转（倍率 ×{env['healReversalRatio']:.2f}，实测触发 {env['healReversalHits']} 次）"
+        if env["healReversalActive"] else "未检测到回复反转"
+    )
+    lines.append(
+        f"- **建模基线**：`{res['battleFile']}`（关卡 `{res['quest']}`，模式 `{env['mode'].upper()}`，实机时长 {res['durationObserved']:.1f}s，计算耗时 {res['elapsedSec']:.2f}s）"
+    )
+    lines.append(f"- **场地环境识别**：{rev_s} | 非暴击残差中位数 `×{env['medianNonCritResidual']:.3f}`")
+    lines.append("")
+
+    mc = res["baselineSim"]
+    if mc:
+        lines.append(f"{h_sub} {'9.1' if as_section_9 else '1.'} 当前阵容 L2 蒙特卡洛压测（{mc['runs']} 局随机检定模拟）")
+        lines.append("")
+        ci = mc["winRateCi95"]
+        lines.append(
+            f"- **模拟真实胜率**：**{mc['winRate'] * 100:.1f}%**（95% 置信区间 `{ci[0] * 100:.1f}%–{ci[1] * 100:.1f}%`）| "
+            f"败北率 {mc['lossRate'] * 100:.1f}% | 超时率 {mc['timeoutRate'] * 100:.1f}% | 平均结算时长 **{mc['avgDurationSec']:.1f}s**"
+        )
+        if mc["lossReasons"]:
+            lr_map = {
+                "vanguard_collapsed_citadel_broken": "前卫全灭/城塞被破",
+                "vanguard_instant_death": "前卫遭即死判定秒杀",
+                "heal_reversal_collapse": "回复反转窗口扣血致死",
+                "timeout": "超时未决",
+            }
+            lr_parts = [f"{lr_map.get(k, k)}: {v}局({v * 100.0 / mc['runs']:.1f}%)" for k, v in sorted(mc["lossReasons"].items(), key=lambda x: -x[1])]
+            lines.append("- **败因分布拆解**：" + "；".join(lr_parts))
+        lines.append("")
+        lines.append("| 我方角色 | 期望直伤均值 (P10–P90) | 倒坦率 | 均首死时刻 | 均消耗复活 | 治疗净收益(实奶−反转扣血) |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+        for u in mc["unitStats"]:
+            if u["team"] != 1:
+                continue
+            if u["meanDealt"] < 1000 and u["collapseRate"] == 0 and abs(u["meanHealNet"]) < 1000:
+                continue
+            dt_s = f"{u['meanFirstDeathSec']:.1f}s" if u["meanFirstDeathSec"] is not None else "-"
+            hn_s = f"{_fmt_signed(u['meanHealNet'])}" + (f" (反噬-{_fmt_num(u['meanRevLoss'])})" if u["meanRevLoss"] > 1000 else "")
+            lines.append(
+                f"| {u['name']} | {_fmt_num(u['meanDealt'])} ({_fmt_num(u['p10Dealt'])}–{_fmt_num(u['p90Dealt'])}) | "
+                f"{u['collapseRate'] * 100:.1f}% | {dt_s} | {u['meanRevivesUsed']:.2f}次 | {hn_s} |"
+            )
+        lines.append("")
+
+    bt = res.get("backtest")
+    if bt:
+        lines.append(f"{h_sub} {'9.1b' if as_section_9 else '1.5.'} L2 回测精度对照（实测战报 vs 蒙特卡洛基线）")
+        lines.append("")
+        lines.append(
+            f"- **全队直伤回测**：实测 **{_fmt_num(bt['observedTeamDealt'])}** vs 仿真均值 **{_fmt_num(bt['simTeamDealt'])}** "
+            f"（偏差 `{bt['teamRelErrorPct']:+.1f}%`）| 分角色 WAPE `{bt['unitWapePct']:.1f}%` | MAE `{_fmt_num(bt['unitMae'])}` | "
+            f"落入 P10–P90 区间 `{bt['unitsInP10P90']}/{bt['unitsCompared']}` 人"
+        )
+        lines.append(
+            f"- **时长与胜负对照**：实测 `{bt['observedDurationSec']:.1f}s` ({bt['observedResult']}) vs "
+            f"仿真均值 `{bt['simDurationSec']:.1f}s` (`{bt['durationErrorSec']:+.1f}s` / `{bt['durationRelErrorPct']:+.1f}%`)，"
+            f"仿真胜率 `{bt['simWinRate'] * 100:.1f}%`"
+        )
+        lines.append("")
+        lines.append("| 我方角色 | 实测直伤 | L2 仿真均值 (P10–P90) | 相对偏差 | 落入 P10–P90 |")
+        lines.append("|---|---:|---:|---:|:---:|")
+        for u in bt["units"]:
+            mark = "✓" if u["inP10P90"] else "✗"
+            lines.append(
+                f"| {u['unit']} | {_fmt_num(u['observedDealt'])} | {_fmt_num(u['simMeanDealt'])} "
+                f"({_fmt_num(u['simP10'])}–{_fmt_num(u['simP90'])}) | {u['relErrorPct']:+.1f}% | {mark} |"
+            )
+        lines.append("")
+
+    if res["optimizations"]:
+        lines.append(f"{h_sub} {'9.2' if as_section_9 else '2.'} 分角色 L1 全词条池反事实寻优推荐")
+        lines.append("")
+        obj_label = {"dps": "最大化期望输出(DPS)", "ehp": "最大化有效生存(EHP/防倒坦)", "balanced": "攻防均衡(前卫副C)"}
+        for opt in res["optimizations"]:
+            b_ev = opt["baselineEval"]
+            b_st = b_ev["stats"]
+            cur_s = opt["currentLoadout"].format_label(catalog, compact=True)
+            lines.append(
+                f"- **{opt['unit']}**（目标：`{obj_label.get(opt['objective'], opt['objective'])}`，搜索组合 `{opt['evaluatedCount']}` 套）"
+            )
+            lines.append(
+                f"  - 当前配装：`{cur_s}` → 期望输出 **{_fmt_num(b_ev['expectedDamage'])}** | 有效生命指数 **{_fmt_num(b_ev['ehpIndex'])}** "
+                f"(HP:{_fmt_num(b_st['maxLife'])} ATK:{_fmt_num(b_st['power'])} 会:{b_st['critRate']:.0f}%/{b_st['critDmg']:.0f}% 贯:{b_st['penetration']:.0f}% 避:{b_st['evasion']:.0f}% 速:{b_st['atkSpeed']:.0f})"
+            )
+            for idx, cand in enumerate(opt["topCandidates"][:3 if as_section_9 else len(opt["topCandidates"])], 1):
+                c_ev = cand["eval"]
+                c_st = c_ev["stats"]
+                c_lbl = cand["loadout"].format_label(catalog, compact=True)
+                same_mark = " *(即当前配装)*" if c_lbl == cur_s else ""
+                l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**" if "l2WinRate" in cand else ""
+                lines.append(
+                    f"  - **Top {idx}**{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
+                    f"有效生命 **{_fmt_num(c_ev['ehpIndex'])}** ({cand['ehpDeltaPct']:+.1f}%) | "
+                    f"面板 HP:{_fmt_num(c_st['maxLife'])}/ATK:{_fmt_num(c_st['power'])}/会:{c_st['critRate']:.0f}%/贯:{c_st['penetration']:.0f}%/避:{c_st['evasion']:.0f}%/速:{c_st['atkSpeed']:.0f}{l2_s}"
+                )
+        lines.append("")
+
+    if res["whatifResults"]:
+        lines.append(f"{h_sub} {'9.3' if as_section_9 else '3.'} What-if 指定配方对照结果")
+        lines.append("")
+        for wr in res["whatifResults"]:
+            w_mc = wr["mc"]
+            wr_s = ""
+            if w_mc and mc:
+                d_wr = (w_mc["winRate"] - mc["winRate"]) * 100.0
+                wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%)**，均时长 {w_mc['avgDurationSec']:.1f}s"
+            lines.append(f"- **{wr['label']}**{wr_s}")
+            for ud in wr["unitDiffs"]:
+                lines.append(
+                    f"  - `{ud['unit']}`：`{ud['oldLabel']}` → `{ud['newLabel']}` | "
+                    f"L1 期望输出 {_fmt_num(ud['oldDmg'])} → **{_fmt_num(ud['newDmg'])}** | "
+                    f"有效生命 {_fmt_num(ud['oldEhp'])} → **{_fmt_num(ud['newEhp'])}**"
+                )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def serialize_model_json(res, catalog):
+    env_clean = {k: v for k, v in res["environment"].items() if not k.startswith("_")}
+    out = {
+        "schemaVersion": res["schemaVersion"],
+        "battleFile": res["battleFile"],
+        "quest": res["quest"],
+        "durationObserved": res["durationObserved"],
+        "elapsedSec": res["elapsedSec"],
+        "environment": env_clean,
+        "baselineSim": res["baselineSim"],
+        "backtest": res.get("backtest"),
+        "optimizations": [],
+        "l2Verifications": res["l2Verifications"],
+        "whatifResults": res["whatifResults"],
+    }
+    for opt in res["optimizations"]:
+        cands = []
+        for c in opt["topCandidates"]:
+            st = dict(c["eval"]["stats"])
+            st.pop("eff", None)
+            entry = {
+                "score": round(c["score"], 2),
+                "scoreDeltaPct": round(c["scoreDeltaPct"], 2),
+                "dmgDeltaPct": round(c["dmgDeltaPct"], 2),
+                "ehpDeltaPct": round(c["ehpDeltaPct"], 2),
+                "expectedDamage": round(c["eval"]["expectedDamage"], 1),
+                "ehpIndex": round(c["eval"]["ehpIndex"], 1),
+                "minHpPct": round(c["eval"]["minHpPct"], 1),
+                "loadout": c["loadout"].to_dict(catalog),
+                "stats": st,
+            }
+            if "l2WinRate" in c:
+                entry["l2WinRate"] = round(c["l2WinRate"], 4)
+                entry["l2WinDeltaPct"] = round(c["l2WinDeltaPct"], 2)
+            cands.append(entry)
+        out["optimizations"].append({
+            "unit": opt["unit"],
+            "objective": opt["objective"],
+            "evaluatedCount": opt["evaluatedCount"],
+            "currentLoadout": opt["currentLoadout"].to_dict(catalog),
+            "baselineExpectedDamage": round(opt["baselineEval"]["expectedDamage"], 1),
+            "baselineEhpIndex": round(opt["baselineEval"]["ehpIndex"], 1),
+            "topCandidates": cands,
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 7. Offline Self-Test (--selftest)
+# ---------------------------------------------------------------------------
+
+def run_selftest():
+    with tempfile.TemporaryDirectory(prefix="dpsm_model_st_") as td:
+        md_dir = os.path.join(td, "masterdata")
+        os.makedirs(md_dir)
+        with open(os.path.join(md_dir, "battle_define.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"define": "Parameter_CriticalRateLimit", "value": "50"}]}, f)
+        with open(os.path.join(md_dir, "artifact.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 10010, "seriesId": 1, "grade": 4, "isUnique": False, "name": "帝国騎士の手甲", "text": "会心率+20%、会心ダメージ率+10%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[10]]}]},
+                {"id": 10120, "seriesId": 2, "grade": 4, "isUnique": True, "name": "バルザイの偃月刀", "text": "会心率+20%、会心ダメージ率+25%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[25]]}]},
+                {"id": 10140, "seriesId": 3, "grade": 4, "isUnique": False, "name": "妖星の刀", "text": "貫通率+25％ 与ダメージ+5%", "talents": [{"talentId": 86, "timing": 1, "param": [[25]]}, {"talentId": 1005, "timing": 1, "param": [[5]]}]},
+                {"id": 10030, "seriesId": 4, "grade": 4, "isUnique": False, "name": "時の砂時計", "text": "攻撃速度+25%(同効果は重複しない)、貫通率+5%", "talents": [{"talentId": 26, "timing": 1, "param": [[25]]}, {"talentId": 86, "timing": 1, "param": [[5]]}]},
+            ]}, f)
+        with open(os.path.join(md_dir, "engraving.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 1, "name": "【破壊】の刻印", "abilityId": 1},
+                {"id": 9, "name": "【霊避】の刻印", "abilityId": 9},
+                {"id": 10, "name": "【撃速】の刻印", "abilityId": 10},
+                {"id": 12, "name": "【瓦解】の刻印", "abilityId": 12},
+                {"id": 13, "name": "【蝶舞】の刻印", "abilityId": 13},
+            ]}, f)
+        with open(os.path.join(md_dir, "engraving_ability.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 1, "entries": [{"level": 5, "text": "攻撃力+30%", "talents": [{"talentId": 6, "param": [[30]]}]}]},
+                {"id": 9, "entries": [{"level": 5, "text": "回避率+30%", "talents": [{"talentId": 90, "param": [[30]]}]}]},
+                {"id": 10, "entries": [{"level": 5, "text": "攻撃速度+30%(同効果は重複しない)", "talents": [{"talentId": 26, "param": [[30]]}]}]},
+                {"id": 12, "entries": [{"level": 5, "text": "貫通率+25%", "talents": [{"talentId": 86, "param": [[25]]}]}]},
+                {"id": 13, "entries": [{"level": 5, "text": "攻撃力+20% 回避率+20%", "talents": [{"talentId": 6, "param": [[20]]}, {"talentId": 90, "param": [[20]]}]}]},
+            ]}, f)
+        with open(os.path.join(md_dir, "engraving_mutate.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 2, "text": "物理与ダメージ+10%", "conditionCategory": 0},
+                {"id": 16, "text": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "conditionCategory": 0},
+                {"id": 5, "text": "現在耐久が20%以下の場合、被ダメージ-40%（前衛のみ）", "conditionCategory": 1},
+                {"id": 28, "text": "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）", "conditionCategory": 1},
+            ]}, f)
+
+        cat = ModelCatalog(md_dir)
+
+        # Synthetic high-defense PvP battle fixture
+        syn_battle = {
+            "version": "1.7.63", "quest": 9999, "duration": 25.0,
+            "actors": [
+                {
+                    "key": 1, "name": "射手主C", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 200000, "taken": 0, "hit": 20, "hpPct": [1000] * 25,
+                    "profile": {
+                        "position": 2, "hitType": 1,
+                        "base": {"life": 10000, "power": 10000, "def": 300, "mdef": 200, "atkSpeed": 100, "critDmg": 150},
+                        "live": {"maxLife": 100000, "power": 26000, "def": 300, "mdef": 200, "critRate": 20, "critRateNoCap": 20, "critRateLimit": 50, "critDmg": 160, "penetration": 0, "atkSpeed": 130, "healRate": 100, "evasion": 0},
+                        "skills": [{"kind": "奥义", "name": "狙撃", "firstCool": 10, "cool": 20, "duration": 8, "desc": "8秒間、攻撃力+100%"}],
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": 10010, "level": 1, "name": "帝国騎士の手甲"},
+                        {"slot": 10, "slotName": "刻印", "id": 1, "level": 1, "name": "【破壊】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+                        {"slot": 10, "slotName": "刻印", "id": 2, "level": 1, "name": "物理与ダメージ+10%", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+                        {"slot": 10, "slotName": "刻印", "id": 10, "level": 1, "name": "【撃速】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+                    ],
+                },
+                {
+                    "key": 2, "name": "城塞", "team": 1, "kind": "C", "summon": False,
+                    "dealt": 0, "taken": 0, "profile": {"position": 1, "live": {"maxLife": 300000, "power": 0, "def": 1000, "mdef": 1000}},
+                    "abilities": [],
+                },
+                {
+                    "key": 3, "name": "重甲敵坦", "team": 2, "kind": "P", "summon": False,
+                    "dealt": 50000, "taken": 200000, "hit": 5,
+                    "profile": {"position": 1, "hitType": 1, "live": {"maxLife": 180000, "power": 8000, "def": 22000, "mdef": 500, "atkSpeed": 100}},
+                    "abilities": [],
+                },
+                {
+                    "key": 4, "name": "城塞", "team": 2, "kind": "C", "summon": False,
+                    "dealt": 0, "taken": 0, "profile": {"position": 1, "live": {"maxLife": 200000, "power": 0, "def": 1000, "mdef": 1000}},
+                    "abilities": [],
+                },
+            ],
+            "events": [
+                {
+                    "t": 2.0 + i, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 10000, "nominal": 10000,
+                    "calc": {"hitType": 1, "attackPower": 26000, "power": 26000, "defense": 22000, "effectiveDefense": 22000, "base": 4000, "takenMult": 1.0, "residual": 1.0},
+                }
+                for i in range(20)
+            ] + [
+                {"t": 5.0, "type": "heal", "atkKey": 1, "vicKey": 1, "amount": 10000, "nominal": 10000},
+                {"t": 5.03, "type": "dmg", "vicKey": 1, "friendly": True, "amount": 12000, "nominal": 12000, "comp2": "来源 回复反噬"},
+            ],
+        }
+
+        uc = prepare_unit_l1_cache(syn_battle, syn_battle["actors"][0], cat)
+        id_eval = evaluate_loadout_l1(uc, cat, uc["loadout0"])
+        identity_ok = abs(id_eval["expectedDamage"] - 200000.0) < 1e-3 and abs(id_eval["stats"]["power"] - 26000.0) < 1e-3
+
+        # Non-stacking ASPD check: dual 【撃速】の刻印 must give +30%, NOT +60%
+        dup_eng = Loadout(artifacts=[10010], engravings=[{"id": 10, "level": 5, "mutates": []}, {"id": 10, "level": 5, "mutates": []}])
+        dup_st = rebuild_stats(uc["chassis"], cat, dup_eng)
+        nostack_ok = abs(dup_st["atkSpeed"] - 130.0) < 1e-3
+
+        # Overlapping main-engraving stat takes max (not sum), while passive + main engraving sum without 50%/70% cap:
+        # 55% passive evasion + max(【霊避】30%, 【蝶舞】20%) = 85% evasion (NOT 105% and NOT capped at 70%)
+        eva_ch = dict(uc["chassis"], base_eva=55.0)
+        eva_eng = Loadout(artifacts=[10010], engravings=[{"id": 9, "level": 5, "mutates": []}, {"id": 13, "level": 5, "mutates": []}])
+        eva_st = rebuild_stats(eva_ch, cat, eva_eng)
+        uncapped_eva_and_max_ok = abs(eva_st["evasion"] - 85.0) < 1e-3
+
+        # Optimizer checks: no duplicate isUnique artifact, no duplicate main engraving, no vanguard mutate on backline (pos=2)
+        opt = optimize_unit_l1(syn_battle, syn_battle["actors"][0], cat, top_k=5)
+        best_l = opt["topCandidates"][0]["loadout"]
+        no_dup_unique = best_l.artifacts != [10120, 10120]
+        no_dup_main_eng = all(
+            len({eg["id"] for eg in c["loadout"].engravings}) == len(c["loadout"].engravings)
+            for c in opt["topCandidates"]
+        )
+        no_van_mut_on_backline = all(
+            mid not in (5, 28)
+            for c in opt["topCandidates"]
+            for eg in c["loadout"].engravings
+            for mid in eg["mutates"]
+        )
+        pen_beats_base = opt["topCandidates"][0]["eval"]["expectedDamage"] > 250000.0
+
+        # Environment & L2 reproducibility check
+        env = detect_battle_environment(syn_battle)
+        env_ok = env["healReversalActive"] and abs(env["healReversalRatio"] - 1.2) < 0.05
+        mc1 = run_monte_carlo_l2(syn_battle, cat, env, runs=200, seed=42)
+        mc2 = run_monte_carlo_l2(syn_battle, cat, env, runs=200, seed=42)
+        seed_repro_ok = (mc1["winRate"] == mc2["winRate"]) and (mc1["avgDurationSec"] == mc2["avgDurationSec"])
+        bt = run_backtest(syn_battle, cat, env, runs=200, seed=42, base_mc=mc1)
+        backtest_ok = (
+            bt["unitsCompared"] >= 1
+            and bt["observedTeamDealt"] == 200000.0
+            and bt["simTeamDealt"] > 0.0
+            and math.isfinite(bt["unitWapePct"])
+            and bt["unitMae"] >= 0.0
+        )
+
+        checks = [
+            ("L1 identity replay exact (0.00% error)", identity_ok),
+            ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
+            ("main engraving overlap takes max & evasion uncapped (55+max(30,20)=85%)", uncapped_eva_and_max_ok),
+            ("isUnique artifact never duplicated on one unit", no_dup_unique),
+            ("same main engraving never duplicated on one unit", no_dup_main_eng),
+            ("vanguard-only mutates excluded on backline unit", no_van_mut_on_backline),
+            ("penetration build outperforms on high-DEF target", pen_beats_base),
+            ("heal reversal ratio 1.20x auto-detected", env_ok),
+            ("L2 Monte Carlo seed reproducibility", seed_repro_ok),
+            ("L2 backtest computes team/per-unit error metrics", backtest_ok),
+        ]
+        failed = [n for n, ok in checks if not ok]
+        for n, ok in checks:
+            print(f"  [{'PASS' if ok else 'FAIL'}] {n}")
+        print(f"battle_model selftest: {len(checks) - len(failed)}/{len(checks)} PASS")
+        return 0 if not failed else 1
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI Entry
+# ---------------------------------------------------------------------------
+
+def _list_exports(exports_dir, quest=None):
+    pattern = os.path.join(exports_dir, f"battle_{quest}_*.json" if quest is not None else "battle_*.json")
+    files = glob.glob(pattern)
+    files.sort(key=lambda p: (os.path.getmtime(p), p), reverse=True)
+    return files
+
+
+def _resolve_battle(spec, exports_dir):
+    if os.path.isfile(spec):
+        return os.path.abspath(spec)
+    cand = os.path.join(exports_dir, spec)
+    if os.path.isfile(cand):
+        return os.path.abspath(cand)
+    for p in _list_exports(exports_dir):
+        if spec in os.path.basename(p):
+            return os.path.abspath(p)
+    raise FileNotFoundError(f"battle export not found: {spec}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="DpsMeter offline battle modeler (L1 counterfactual optimizer + L2 Monte Carlo simulator).")
+    ap.add_argument("--latest", action="store_true", help="Model the newest non-empty battle export.")
+    ap.add_argument("--battle", default="", help="Path, filename, or battleRef ID substring of target export.")
+    ap.add_argument("--quest", type=int, default=None, help="Filter --latest to a specific quest ID.")
+    ap.add_argument("--unit", default="", help="Target ally unit name substring for deep L1 optimization.")
+    ap.add_argument("--objective", default="auto", choices=["auto", "dps", "ehp", "balanced"], help="L1 optimization objective.")
+    ap.add_argument("--lock-artifacts", action="store_true", help="Lock equipped artifacts and optimize only engravings + mutates.")
+    ap.add_argument("--no-exclude-teammate-unique", action="store_true", help="Allow testing unique artifacts currently worn by teammates.")
+    ap.add_argument("--inventory", default="", help="Optional JSON path listing owned artifact IDs/counts.")
+    ap.add_argument("--whatif", default="", help="Optional JSON recipe path for explicit A/B modeling.")
+    ap.add_argument("--top", type=int, default=5, help="Number of top L1 candidates to output per unit.")
+    ap.add_argument("--runs", type=int, default=2000, help="Number of L2 Monte Carlo trials (0 for L1-only).")
+    ap.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for L2 Monte Carlo.")
+    ap.add_argument("--exports-dir", default=EXPORTS_DIR, help="Override exports directory.")
+    ap.add_argument("--masterdata-dir", default=MASTERDATA_DIR, help="Override masterdata directory.")
+    ap.add_argument("--out-md", default="", help="Output Markdown report path.")
+    ap.add_argument("--out-json", default="", help="Output structured JSON report path.")
+    ap.add_argument("--backtest", action="store_true", help="Run L2 backtest-only accuracy check vs observed battle telemetry.")
+    ap.add_argument("--selftest", action="store_true", help="Run offline synthetic self-test.")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return run_selftest()
+
+    if args.battle:
+        target_path = _resolve_battle(args.battle, args.exports_dir)
+    else:
+        files = _list_exports(args.exports_dir, quest=args.quest)
+        target_path = None
+        for p in files:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if (d.get("duration") or 0) >= 1.0:
+                    target_path = p
+                    break
+            except Exception:
+                continue
+        if not target_path:
+            print("ERROR: no matching non-empty battle export found.")
+            return 1
+
+    with open(target_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    inv = None
+    inv_path = args.inventory or (DEFAULT_INVENTORY_PATH if os.path.isfile(DEFAULT_INVENTORY_PATH) else "")
+    if inv_path and os.path.isfile(inv_path):
+        with open(inv_path, "r", encoding="utf-8") as f:
+            inv = json.load(f)
+
+    whatif = None
+    if args.whatif:
+        with open(args.whatif, "r", encoding="utf-8") as f:
+            whatif = json.load(f)
+
+    catalog = ModelCatalog(args.masterdata_dir)
+    if args.backtest:
+        t0 = time.time()
+        env = detect_battle_environment(data)
+        bt = run_backtest(data, catalog, env, runs=max(1, args.runs), seed=args.seed)
+        elapsed = time.time() - t0
+        print(
+            f"BACKTEST OK: quest={data.get('quest')} mode={env['mode']} runs={bt['runs']} "
+            f"obsTeam={bt['observedTeamDealt']:.0f} simTeam={bt['simTeamDealt']:.0f} "
+            f"teamErr={bt['teamRelErrorPct']:+.1f}% wape={bt['unitWapePct']:.1f}% "
+            f"inBand={bt['unitsInP10P90']}/{bt['unitsCompared']} "
+            f"durObs={bt['observedDurationSec']:.1f}s durSim={bt['simDurationSec']:.1f}s "
+            f"winRate={bt['simWinRate'] * 100:.1f}% elapsed={elapsed:.2f}s"
+        )
+        if args.out_json:
+            parent = os.path.dirname(os.path.abspath(args.out_json))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.out_json, "w", encoding="utf-8") as f:
+                json.dump(bt, f, ensure_ascii=False, indent=2)
+        return 0
+
+    res = run_full_model(
+        target_path, data, catalog,
+        unit_filter=args.unit,
+        objective=args.objective,
+        lock_artifacts=args.lock_artifacts,
+        exclude_teammate_unique=not args.no_exclude_teammate_unique,
+        inventory=inv,
+        whatif=whatif,
+        runs=args.runs,
+        seed=args.seed,
+        top_k=args.top,
+    )
+
+    md_text = render_model_markdown(res, catalog, as_section_9=False)
+    json_obj = serialize_model_json(res, catalog)
+
+    stem = os.path.splitext(os.path.basename(target_path))[0]
+    if not args.out_md or not args.out_json:
+        os.makedirs(MODELS_DIR, exist_ok=True)
+    out_md = args.out_md or os.path.join(MODELS_DIR, f"model_{stem}.md")
+    out_json = args.out_json or os.path.join(MODELS_DIR, f"model_{stem}.json")
+    for p in (out_md, out_json):
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    with open(out_md, "w", encoding="utf-8") as f:
+        f.write(md_text)
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(json_obj, f, ensure_ascii=False, indent=2)
+
+    wr_s = f" winRate={res['baselineSim']['winRate'] * 100:.1f}%" if res["baselineSim"] else ""
+    print(
+        f"MODEL OK: quest={res['quest']} mode={res['environment']['mode']} units={len(res['optimizations'])} "
+        f"runs={args.runs}{wr_s} elapsed={res['elapsedSec']:.2f}s"
+    )
+    print(f"  source : {target_path}")
+    print(f"  md     : {out_md}")
+    print(f"  json   : {out_json}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

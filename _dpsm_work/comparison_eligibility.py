@@ -168,6 +168,14 @@ def load_facts(path, doc=None):
     return f
 
 
+def _ver_at_least(ver, target):
+    try:
+        parts = tuple(int(x) for x in str(ver or "").split(".") if x.isdigit())
+        return len(parts) >= len(target) and parts[:len(target)] >= target
+    except Exception:
+        return False
+
+
 def _c(name, ran, verdict, reason):
     return {"check": name, "ran": bool(ran), "verdict": verdict, "reason": reason}
 
@@ -292,10 +300,11 @@ def intrinsic(f, gate=None):
         ch.append(_c("section-present", True, "reject", "no contribution section: nothing to attribute"))
     else:
         ch.append(_c("section-present", True, "pass", "contribution section present"))
-        if sec.get("method") != "log-share/1":
-            ch.append(_c("method", True, "reject", "method=%r is not log-share/1" % sec.get("method")))
+        _want_method = "log-share/2" if _ver_at_least(f.get("version"), (1, 7, 42)) else "log-share/1"
+        if sec.get("method") != _want_method:
+            ch.append(_c("method", True, "reject", "method=%r is not %s" % (sec.get("method"), _want_method)))
         else:
-            ch.append(_c("method", True, "pass", "method=log-share/1"))
+            ch.append(_c("method", True, "pass", "method=%s" % _want_method))
         if sec.get("damageBasis") != "dealt":
             ch.append(_c("damage-basis", True, "reject", "damageBasis=%r is not dealt" % sec.get("damageBasis")))
         else:
@@ -342,7 +351,7 @@ def _group_key(f, metric):
     if metric == "team_damage":
         return (f.get("quest"), "dealt")
     if metric == "actor_credit":
-        return (f.get("quest"), sec.get("schemaVersion"), sec.get("damageBasis"), f["capability"]["atkAdd"])
+        return (f.get("quest"), sec.get("schemaVersion"), sec.get("method"), sec.get("damageBasis"), f["capability"]["atkAdd"])
     if metric == "rule_coverage":
         return (f.get("quest"), sec.get("schemaVersion"))
     return (f.get("quest"),)
@@ -515,6 +524,17 @@ def selftest():
     res = evaluate([g])
     m = metric_of(res, "actor_credit")
     case("unknown method rejects actor_credit", m["status"] == REJECTED, m["status"])
+    h1 = mk("h1_1762.json", _minimal("1.7.62", 411001, "1.2", True, method="log-share/2"))
+    h2 = mk("h2_1762.json", _minimal("1.7.62", 411001, "1.2", True, method="log-share/2"))
+    res = evaluate([h1, h2])
+    m = metric_of(res, "actor_credit")
+    case("1.7.42+ log-share/2 passes method check",
+         m["status"] != REJECTED and not any("method=" in r for r in m["reasons"]), m["status"])
+    h_bad = mk("h_bad_1762.json", _minimal("1.7.62", 411001, "1.2", True, method="log-share/1"))
+    res = evaluate([h_bad])
+    m = metric_of(res, "actor_credit")
+    case("1.7.42+ with stale log-share/1 rejects actor_credit",
+         m["status"] == REJECTED and any("log-share/2" in r for r in m["reasons"]), m["status"])
     res = evaluate([a])
     m = metric_of(res, "team_damage")
     case("single sample is never ELIGIBLE (no evidence)", m["status"] == RESTRICTED, m["status"])

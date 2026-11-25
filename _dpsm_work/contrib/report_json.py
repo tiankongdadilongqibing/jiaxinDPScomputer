@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 
+def _ver_at_least(ver, target):
+    try:
+        parts = tuple(int(x) for x in str(ver or "").split(".") if x.isdigit())
+        return len(parts) >= len(target) and parts[:len(target)] >= target
+    except Exception:
+        return False
+
+
 def to_json(an, export, issues, summary):
     T = export.totals or {}
     # P0-B (1.7.8): the damage ledger. These buckets were already collected by aggregate.py; they
@@ -32,7 +40,7 @@ def to_json(an, export, issues, summary):
             "schemaVersion": "1.1",
             "producer": "offline",
             "offlineExtensionVersion": "1",
-            "method": "log-share/1",
+            "method": "log-share/2" if _ver_at_least(getattr(export, "version", None), (1, 7, 42)) else "log-share/1",
             "damageBasis": "dealt",
             # plan section 5-E field names (top level so Phase E can adopt them verbatim)
             "totalDamage": an.analyzable,

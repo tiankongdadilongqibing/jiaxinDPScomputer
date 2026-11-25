@@ -6,10 +6,10 @@
 
 | 项 | 值 |
 |---|---|
-| 已注册脚本 | 99 |
-| 其中活跃(有 CLI、有预期退出码与输出声明) | 30 |
+| 已注册脚本 | 105 |
+| 其中活跃(有 CLI、有预期退出码与输出声明) | 36 |
 | 尚未判定(只登记,计数只能下降) | 0 / 上限 0 |
-| 验收流水线实际运行的脚本 | 24 |
+| 验收流水线实际运行的脚本 | 28 |
 
 ## 活跃工具
 
@@ -18,7 +18,11 @@
 | `_dpsm_work/archive_index.py` | cli | RF7c: record every historical evidence file (evidence_*/probe_*/review_contrib_core) with size and sha256, and fail when one changes, vanishes or appears unrecorded. | 0 clean / 1 findings | archive-index.json; ARCHIVE-INDEX.md | yes | yes |
 | `_dpsm_work/attribution_census.py` | cli | R52: recompute an export's unattributed split with the pinned offline core, diff it field by field against the plugin's own contribution section, and report every unresolved fold group (reason/kind/origin/label/factor/victim) with the loadout-side carrier verdict for the granted channel. | 0 pass / 1 mismatch or unusable input / 3 no contribution section | attribution_census_report.txt; --json <path> (reasons, unresolved groups, carrier verdicts) | yes | yes |
 | `_dpsm_work/batch_snapshot.py` | cli | RF0 section 5.5: freeze ONE batch input list as a hard-linked snapshot, independent of a live game session. | 0 ok / 1 error | batch_inputs/<name> (hard-linked snapshot) | no | no |
+| `_dpsm_work/battle_digest.py` | cli | Compress full battle exports + masterdata into compact AI-ready Markdown digests with dead-talent/multiplier/survival/A-B diff diagnostics and strictly manual --eval. | 0 ok / 1 error / 2 manual --eval blocked by missing AI config | BepInEx/plugins/DpsMeter/digests/digest_*.md (optional *_review.md on manual --eval) | yes | yes |
+| `_dpsm_work/battle_model.py` | cli | DpsMeter Offline Battle Modeler: L1 Counterfactual Optimizer + L2 Monte Carlo Simulator. | 0 ok / 1 error | BepInEx/plugins/DpsMeter/models/model_*.md; BepInEx/plugins/DpsMeter/models/model_*.json | yes | yes |
+| `_dpsm_work/battle_select.py` | cli | R56 (plan section 7): turn a copied battle reference (full id, launch+sequence, or legacy:<sha256>) into an EXPLICIT list of files, refuse missing/ambiguous/conflicting inputs instead of comparing a partial set, and re-check every content hash before handing the absolute paths to contrib.compare. | 0 resolved / 2 missing / 3 ambiguous-or-conflict / 4 content changed / 5 unfinished sample / 6 usage | selection.json (--out; id/revision/hash/path/quest/state/order); compare reports via contrib.compare | yes | yes |
 | `_dpsm_work/budget_census.py` | census | N6 budget & residual census (read-only over the export corpus). | 0 = 普查/自测通过;1 = 自测红或有预算异常 | BUDGET-CENSUS.md/.json 或 --out | yes | yes |
+| `_dpsm_work/build_release.py` | cli | Build, test and package a clean DpsMeter release zip with SHA256SUMS and player-preset config. | 0 ok / 1 build or version mismatch | releases/DpsMeter-v<ver>.zip | yes | no |
 | `_dpsm_work/check_contribution_layout.py` | guard | Contribution table LAYOUT guard (added with 1.7.7). | 0 = 布局合规;1 = 有布局回归 | none (read-only over exports) | yes | yes |
 | `_dpsm_work/check_doc_convergence.py` | guard | P1-B acceptance guard: the five main documents must not contradict the repository. | 0 = 无矛盾(0/11);1 = 有 R1–R11 违规 | none (read-only) | yes | yes |
 | `_dpsm_work/check_docs_123.py` | guard | Encoding guard for the CURRENT doc set (2026-10-03 cleanup; extended 2026-10-04 round 6). | 0 = 文档集干净;1 = 混入损坏标记或缺文件 | none (read-only) | yes | yes |
@@ -36,12 +40,14 @@
 | `_dpsm_work/contribution_applicability.py` | census | P0-D: task applicability scanner for DpsMeter battle exports. | 0 = 生成;1 = 语料不足 | applicability.json(--out) | yes | yes |
 | `_dpsm_work/contribution_gate.py` | cli | Contribution validation GATE: one status vocabulary and one exit-code contract. | 0 ok / 1 findings | none (read-only) | no | no |
 | `_dpsm_work/decision_report.py` | report | N5 decision report: from the audited comparison layer to a decision (roadmap N5). | 0 = 生成;1 = 数据不足 | --out 报告(MD/JSON) | yes | yes |
+| `_dpsm_work/deploy.py` | cli | Safely deploy DpsMeter.dll: check game not running, back up only DLL+cfg, verify SHA256 and crash anchors. | 0 deployed or dry-run ok / 1 blocked | deploy-backup/pre-<tag>-<sha8>/ (DLL + cfg only) | yes | yes |
 | `_dpsm_work/extract_verify.py` | cli | R52: verify one evidence bundle -- every manifest checksum and size, the manifest's census summary against the census file, the census file against an independent recomputation of the bundle's own battle.json, and the carrier verdicts against the same recomputation; report whether the deployed assembly still matches the one the bundle names. | 0 pass (warnings allowed) / 1 mismatch or corruption / 3 a required file is absent | extract_verify_report.txt | yes | yes |
 | `_dpsm_work/identity_map.py` | cli | N3 / P1 stage-1 offline cross-battle identity mapping (read-only). | 0 ok / 1 findings | none (read-only) | yes | no |
 | `_dpsm_work/n0_acceptance.py` | cli | N0 acceptance closure for the CONTRIBUTION-NEXT-PHASE-ROADMAP.md (section N0). | 0 ok / 1 findings | acceptance archive under --out (RESULTS.md, runs.json, corpus_manifest.json) | yes | no |
 | `_dpsm_work/pairtrusted_impact.py` | report | P0-C: offline quantification of the PairTrusted / PairCorroborated effect on contribution. | 0 = 生成;1 = 数据不足 | pairtrusted_impact_report.json/.txt(已在 .gitignore 声明为派生) | yes | yes |
 | `_dpsm_work/refactor_final_check.py` | guard | Integrity + consistency check of the refactored source tree -- with REAL blocking (N1). | 0 = 无孤儿/无违规;1 = 有 blocks | none (read-only) | yes | yes |
 | `_dpsm_work/repo_manifest.py` | guard | RF0: the machine-readable half of the local Git baseline. | 0 = 无漂移(drift=0);1 = 有漂移 | baseline-manifest.json(--write) | no | yes |
+| `_dpsm_work/status_snapshot.py` | cli | Generate a single-source machine-readable status snapshot and compact Markdown table directly from repo artifacts. | 0 ok / 1 error | STATUS-SNAPSHOT.json | yes | no |
 | `_dpsm_work/tests/negative_control.py` | cli | RF1 negative control: the behaviour suite must be able to go RED. See REFACTOR-PLAN section 6. | 0 ok / 1 findings | stdout mutation report (no files written) | yes | no |
 | `_dpsm_work/tool_census.py` | census | RF7 (plan section 12): the MECHANICAL half of the tool registry. | 0 = 扫描/合并完成 | tool_registry.json(--seed) | yes | no |
 | `_dpsm_work/v150_validate.py` | guard | 1.5.0 runtime validation -- one command for the next battle. | 0 = 无问题;1 = 有需人工看的项 | --out 报告 | yes | yes |
@@ -53,20 +59,20 @@
 | `_dpsm_work/atkadd_sensitivity.py` | 909 | atkadd sensitivity study (N4/P1), read-only and offline. |  |
 | `_dpsm_work/compare_comps.py` | 54 | Compare the 1.5.4 real battles: totals, boss HP, madness uptime, per-character output. |  |
 | `_dpsm_work/contrib/__init__.py` | 14 | Contribution analysis core (Stage B, 2026-10-03). |  |
-| `_dpsm_work/contrib/aggregate.py` | 273 | Log-share split and aggregation. Implements dictionary sections 2 and 4. |  |
-| `_dpsm_work/contrib/attribution.py` | 99 | fold -> rule owner. Implements the ladder of dictionary section 4. |  |
+| `_dpsm_work/contrib/aggregate.py` | 332 | Log-share split and aggregation. Implements dictionary sections 2 and 4. |  |
+| `_dpsm_work/contrib/attribution.py` | 130 | fold -> rule owner. Implements the ladder of dictionary section 4. |  |
 | `_dpsm_work/contrib/legacy_diff.py` | 110 | Regression evidence: does the new core reproduce the legacy Stage-0 table? |  |
 | `_dpsm_work/contrib/loader.py` | 81 | Export JSON -> typed data. No attribution, no math beyond indexing. |  |
-| `_dpsm_work/contrib/model.py` | 160 | Data model for the contribution core. Pure data, no I/O, no business logic. |  |
+| `_dpsm_work/contrib/model.py` | 205 | Data model for the contribution core. Pure data, no I/O, no business logic. |  |
 | `_dpsm_work/contrib/phase_e_dryrun.py` | 123 | Phase E dry run: would the acceptance gates accept a real contribution section? | check_export_schema.py |
-| `_dpsm_work/contrib/report_json.py` | 181 | Contribution JSON draft (schemaVersion 0.1-draft). Not part of the plugin export. |  |
-| `_dpsm_work/contrib/report_text.py` | 208 | Text reports: the full v1 report and the legacy (Stage 0) compatible table. |  |
-| `_dpsm_work/contrib/rule115_census.py` | 155 | Phase G item 1 (offline, GO per REVIEW-phaseG-recon): the 1.15 census. |  |
+| `_dpsm_work/contrib/report_json.py` | 206 | Contribution JSON draft (schemaVersion 0.1-draft). Not part of the plugin export. |  |
+| `_dpsm_work/contrib/report_text.py` | 211 | Text reports: the full v1 report and the legacy (Stage 0) compatible table. |  |
+| `_dpsm_work/contrib/rule115_census.py` | 166 | Phase G item 1 (offline, GO per REVIEW-phaseG-recon): the 1.15 census. |  |
 | `_dpsm_work/contrib/run.py` | 133 | CLI: python -m contrib.run [export.json] [--team 1] [--legacy] | contribution_gate.py |
 | `_dpsm_work/contrib/tests/__init__.py` | 1 |  |  |
 | `_dpsm_work/contrib/tests/test_golden_155.py` | 145 | Golden test on the real 1.5.5 export: pins every number the project publishes. | contribution_gate.py |
-| `_dpsm_work/contrib/tests/test_samples.py` | 195 | Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6). |  |
-| `_dpsm_work/contrib/validate.py` | 236 | Identity, accounting and coverage checks (dictionary section 9). | contribution_gate.py |
+| `_dpsm_work/contrib/tests/test_samples.py` | 217 | Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6). |  |
+| `_dpsm_work/contrib/validate.py` | 256 | Identity, accounting and coverage checks (dictionary section 9). | contribution_gate.py |
 | `_dpsm_work/contrib_gap_dealt.py` | 35 | Pin down the totals.dealt vs per-event-sum gap (HANDOFF todo 4). |  |
 | `_dpsm_work/contrib_recon_155.py` | 126 | Reconnaissance of a 1.5.5 export for the contribution core (Phase A/B/C). |  |
 | `_dpsm_work/contrib_recon_155b.py` | 76 | Second recon: rule identity (kind/side/origin/label -> owner) + cancel shape. |  |

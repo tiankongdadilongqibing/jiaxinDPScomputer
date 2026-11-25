@@ -91,6 +91,9 @@ ROOT_REQUIRED = [
     # the decision R76/R78 deferred is made from these sums. REQUIRED from 1.7.62 on; every earlier export
     # stays valid (optional when absent).
     ('overflowCensus', dict, '1.7.62'),
+    # R113 (1.7.62): duplicate granted-talent copy counters (`hits`/`sameGi`/`diffGi`/`unreadGi`, plus
+    # `skipped` from 1.7.63). REQUIRED from 1.7.62 on; validated whenever present.
+    ('givenCopies', dict, '1.7.62'),
 ]
 
 # 1.7.12: the config block. Version-gated by ROOT_REQUIRED, so every older export stays valid.
@@ -1101,6 +1104,8 @@ OVZ_REQUIRED = [('schemaVersion', str), ('method', str), ('enabled', bool), ('ca
                 ('landedCorroborated', int), ('nominalCorroborated', int), ('lifeMismatch', int),
                 ('rowsDropped', int), ('maxRows', int), ('rows', list)]
 OVZ_METHOD = 'published-vs-landed/1'
+OVZ_METHODS = ('published-vs-landed/1', 'published-vs-landed/2')
+OVZ_OPTIONAL_V2 = [('legacyPublished', int), ('lifeHealed', int)]
 OVZ_ROW_REQUIRED = [('t', (int, float)), ('victim', str), ('nominal', int), ('result', int),
                     ('landed', int)]
 OVZ_ROW_OPTIONAL = [('lifeBefore', (int, type(None))), ('lifeAfter', (int, type(None))),
@@ -1124,12 +1129,22 @@ def _check_overflow_census(d, problems, cov):
         elif not _typ_ok(sec[name], typ):
             problems.append('overflowCensus.%s type=%s want=%s'
                             % (name, type(sec[name]).__name__, _tname(typ)))
-    if sec.get('method') != OVZ_METHOD:
-        problems.append('overflowCensus.method=%r (want %s)' % (sec.get('method'), OVZ_METHOD))
+    method = sec.get('method')
+    if method not in OVZ_METHODS:
+        problems.append('overflowCensus.method=%r (want one of %s)' % (method, list(OVZ_METHODS)))
     cov['overflowCensus.schemaVersion'] = sec.get('schemaVersion')
-    for k in ('calls', 'oversized', 'withheld', 'published', 'nominal', 'result', 'landed',
-              'lifeReadable', 'lifeDrop', 'landedCorroborated', 'nominalCorroborated',
-              'lifeMismatch', 'rowsDropped', 'maxRows'):
+    cov['overflowCensus.method'] = method
+    is_v2 = (method == 'published-vs-landed/2') or (_ver_tuple(d.get('version', '0')) >= (1, 7, 64))
+    for name, typ in OVZ_OPTIONAL_V2:
+        if name not in sec:
+            if is_v2:
+                problems.append('overflowCensus.%s missing (required in published-vs-landed/2 / >=1.7.64)' % name)
+        elif not _typ_ok(sec[name], typ):
+            problems.append('overflowCensus.%s type=%s want=%s'
+                            % (name, type(sec[name]).__name__, _tname(typ)))
+    for k in ('calls', 'oversized', 'withheld', 'published', 'legacyPublished', 'nominal', 'result', 'landed',
+              'lifeReadable', 'landedCorroborated', 'nominalCorroborated',
+              'lifeMismatch', 'lifeHealed', 'rowsDropped', 'maxRows'):
         v = sec.get(k)
         if isinstance(v, int) and not isinstance(v, bool) and v < 0:
             problems.append('overflowCensus.%s=%d is negative' % (k, v))
@@ -1143,12 +1158,15 @@ def _check_overflow_census(d, problems, cov):
         problems.append('overflowCensus.withheld=%d > oversized=%d' % (_n('withheld'), over))
     if None not in (over, _n('lifeMismatch')) and _n('lifeMismatch') > over:
         problems.append('overflowCensus.lifeMismatch=%d > oversized=%d' % (_n('lifeMismatch'), over))
-    for k in ('landedCorroborated', 'nominalCorroborated'):
+    for k in ('landedCorroborated', 'nominalCorroborated', 'lifeHealed'):
         if None not in (_n(k), _n('lifeReadable')) and _n(k) > _n('lifeReadable'):
             problems.append('overflowCensus.%s=%d > lifeReadable=%d' % (k, _n(k), _n('lifeReadable')))
     if None not in (_n('landed'), _n('nominal')) and _n('landed') > _n('nominal'):
         problems.append('overflowCensus.landed=%d > nominal=%d (landed is a floor of nominal-result)'
                         % (_n('landed'), _n('nominal')))
+    if is_v2 and None not in (_n('published'), _n('landed')) and _n('published') != _n('landed'):
+        problems.append('overflowCensus.published=%d != landed=%d in published-vs-landed/2'
+                        % (_n('published'), _n('landed')))
 
     rows = sec.get('rows')
     if not isinstance(rows, list):
@@ -1199,6 +1217,86 @@ def _ovz_fixture():
     }
 
 
+def _check_skilltl_rows(rows, label, problems):
+    """Shared row validator for both skillTimeline.rows and skillTimeline.enemyRows."""
+    by_ident = {}
+    stamps_total = 0
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict):
+            problems.append('%s[%d] is not an object' % (label, i))
+            continue
+        for k, t in SKILLTL_ROW_KEYS:
+            if k not in r:
+                problems.append('%s[%d] missing %s' % (label, i, k))
+            elif not _typ_ok(r[k], t):
+                problems.append('%s[%d].%s type=%s want=%s'
+                                % (label, i, k, type(r[k]).__name__, _tname(t)))
+        ident = (r.get('unit'), r.get('skill'), r.get('type'))
+        if ident in by_ident:
+            problems.append('%s[%d] repeats identity %r (%s[%d]): the panel groups by it'
+                            % (label, i, ident, label, by_ident[ident]))
+        else:
+            by_ident[ident] = i
+        want_kind = SKILLTL_KIND.get(r.get('type'))
+        if want_kind is not None and r.get('kind') != want_kind:
+            problems.append('%s[%d].kind=%r but type=%r means %r'
+                            % (label, i, r.get('kind'), r.get('type'), want_kind))
+        for k in ('n', 'merged', 'cells', 'events', 'tries', 'cool', 'med'):
+            v = r.get(k)
+            if _isnum(v) and v < 0:
+                problems.append('%s[%d].%s=%s is negative' % (label, i, k, v))
+        stamps = r.get('t')
+        if not isinstance(stamps, list):
+            stamps = []
+        stamps_total += len(stamps)
+        n, merged, events, cells = r.get('n'), r.get('merged'), r.get('events'), r.get('cells')
+        if isinstance(n, int) and not isinstance(n, bool):
+            if n != len(stamps):
+                problems.append('%s[%d].n=%d but t has %d stamps' % (label, i, n, len(stamps)))
+            if isinstance(merged, int) and not isinstance(merged, bool) \
+                    and isinstance(events, int) and not isinstance(events, bool) \
+                    and n + merged != events:
+                problems.append('%s[%d] %d stamps + %d folded != %d events: an activation '
+                                'went missing between the counter and the stamps' % (label, i, n, merged, events))
+            if isinstance(cells, int) and not isinstance(cells, bool):
+                if cells > n:
+                    problems.append('%s[%d].cells=%d > stamps(%d)' % (label, i, cells, n))
+                if isinstance(merged, int) and not isinstance(merged, bool) and cells > merged:
+                    problems.append('%s[%d].cells=%d > merged(%d): a cell claims a fold '
+                                    'that the tally says never happened' % (label, i, cells, merged))
+            if n == 0 and not (isinstance(r.get('tries'), int) and r.get('tries', 0) > 0):
+                problems.append('%s[%d] has no stamps and no attempts: an empty row is '
+                                'not a finding' % (label, i))
+        prev = None
+        for j, t in enumerate(stamps):
+            if not _isnum(t):
+                problems.append('%s[%d].t[%d] type=%s' % (label, i, j, type(t).__name__))
+                continue
+            if t < 0:
+                problems.append('%s[%d].t[%d]=%s is negative' % (label, i, j, t))
+            if prev is not None and not (t > prev):
+                problems.append('%s[%d].t[%d]=%s is not after %s: the fold must keep '
+                                'consecutive stamps at least one cooldown apart' % (label, i, j, t, prev))
+            prev = t
+        if isinstance(n, int) and not isinstance(n, bool):
+            med = r.get('med')
+            if n >= 2 and _isnum(med) and not med > 0:
+                problems.append('%s[%d].med=%s with %d stamps: a median gap of zero means '
+                                'the fold published the same instant twice' % (label, i, med, n))
+            if n < 2 and _isnum(med) and med != 0:
+                problems.append('%s[%d].med=%s with %d stamps (a single stamp has no gap)'
+                                % (label, i, med, n))
+        desc = r.get('desc')
+        if isinstance(desc, str):
+            if len(desc) > SKILLTL_DESC_CHARS:
+                problems.append('%s[%d].desc is %d chars (the writer cuts at %d)'
+                                % (label, i, len(desc), SKILLTL_DESC_CHARS))
+            if '\n' in desc or '\r' in desc:
+                problems.append('%s[%d].desc contains a raw line break (the writer folds '
+                                'them to spaces)' % (label, i))
+    return by_ident, stamps_total
+
+
 def _check_skill_timeline(d, problems, cov):
     """Optional-section validation for the R101 技能时间表 (skill activation) section."""
     sec = d.get('skillTimeline')
@@ -1232,82 +1330,20 @@ def _check_skill_timeline(d, problems, cov):
     if not isinstance(rows, list):
         rows = []
     cov['skillTimeline.rows'] = len(rows)
-    by_ident = {}
-    stamps_total = 0
-    for i, r in enumerate(rows):
-        if not isinstance(r, dict):
-            problems.append('skillTimeline.rows[%d] is not an object' % i)
-            continue
-        for k, t in SKILLTL_ROW_KEYS:
-            if k not in r:
-                problems.append('skillTimeline.rows[%d] missing %s' % (i, k))
-            elif not _typ_ok(r[k], t):
-                problems.append('skillTimeline.rows[%d].%s type=%s want=%s'
-                                % (i, k, type(r[k]).__name__, _tname(t)))
-        ident = (r.get('unit'), r.get('skill'), r.get('type'))
-        if ident in by_ident:
-            problems.append('skillTimeline.rows[%d] repeats identity %r (rows[%d]): the panel groups by it'
-                            % (i, ident, by_ident[ident]))
-        else:
-            by_ident[ident] = i
-        want_kind = SKILLTL_KIND.get(r.get('type'))
-        if want_kind is not None and r.get('kind') != want_kind:
-            problems.append('skillTimeline.rows[%d].kind=%r but type=%r means %r'
-                            % (i, r.get('kind'), r.get('type'), want_kind))
-        for k in ('n', 'merged', 'cells', 'events', 'tries', 'cool', 'med'):
-            v = r.get(k)
-            if _isnum(v) and v < 0:
-                problems.append('skillTimeline.rows[%d].%s=%s is negative' % (i, k, v))
-        stamps = r.get('t')
-        if not isinstance(stamps, list):
-            stamps = []
-        stamps_total += len(stamps)
-        n, merged, events, cells = r.get('n'), r.get('merged'), r.get('events'), r.get('cells')
-        if isinstance(n, int) and not isinstance(n, bool):
-            if n != len(stamps):
-                problems.append('skillTimeline.rows[%d].n=%d but t has %d stamps' % (i, n, len(stamps)))
-            if isinstance(merged, int) and not isinstance(merged, bool) \
-                    and isinstance(events, int) and not isinstance(events, bool) \
-                    and n + merged != events:
-                problems.append('skillTimeline.rows[%d] %d stamps + %d folded != %d events: an activation '
-                                'went missing between the counter and the stamps' % (i, n, merged, events))
-            if isinstance(cells, int) and not isinstance(cells, bool):
-                if cells > n:
-                    problems.append('skillTimeline.rows[%d].cells=%d > stamps(%d)' % (i, cells, n))
-                if isinstance(merged, int) and not isinstance(merged, bool) and cells > merged:
-                    problems.append('skillTimeline.rows[%d].cells=%d > merged(%d): a cell claims a fold '
-                                    'that the tally says never happened' % (i, cells, merged))
-            if n == 0 and not (isinstance(r.get('tries'), int) and r.get('tries', 0) > 0):
-                problems.append('skillTimeline.rows[%d] has no stamps and no attempts: an empty row is '
-                                'not a finding' % i)
-        prev = None
-        for j, t in enumerate(stamps):
-            if not _isnum(t):
-                problems.append('skillTimeline.rows[%d].t[%d] type=%s' % (i, j, type(t).__name__))
-                continue
-            if t < 0:
-                problems.append('skillTimeline.rows[%d].t[%d]=%s is negative' % (i, j, t))
-            if prev is not None and not (t > prev):
-                problems.append('skillTimeline.rows[%d].t[%d]=%s is not after %s: the fold must keep '
-                                'consecutive stamps at least one cooldown apart' % (i, j, t, prev))
-            prev = t
-        if isinstance(n, int) and not isinstance(n, bool):
-            med = r.get('med')
-            if n >= 2 and _isnum(med) and not med > 0:
-                problems.append('skillTimeline.rows[%d].med=%s with %d stamps: a median gap of zero means '
-                                'the fold published the same instant twice' % (i, med, n))
-            if n < 2 and _isnum(med) and med != 0:
-                problems.append('skillTimeline.rows[%d].med=%s with %d stamps (a single stamp has no gap)'
-                                % (i, med, n))
-        desc = r.get('desc')
-        if isinstance(desc, str):
-            if len(desc) > SKILLTL_DESC_CHARS:
-                problems.append('skillTimeline.rows[%d].desc is %d chars (the writer cuts at %d)'
-                                % (i, len(desc), SKILLTL_DESC_CHARS))
-            if '\n' in desc or '\r' in desc:
-                problems.append('skillTimeline.rows[%d].desc contains a raw line break (the writer folds '
-                                'them to spaces)' % i)
+    by_ident, stamps_total = _check_skilltl_rows(rows, 'skillTimeline.rows', problems)
     cov['skillTimeline.stamps'] = stamps_total
+
+    # P2 (1.7.63): optional enemyRows[], emitted ONLY when non-empty (SkillTimelineWriter.cs).
+    if 'enemyRows' in sec:
+        erows = sec.get('enemyRows')
+        if not isinstance(erows, list):
+            problems.append('skillTimeline.enemyRows is not a list')
+        elif len(erows) == 0:
+            problems.append('skillTimeline.enemyRows is empty (writer omits enemyRows when no enemy cast was recorded)')
+        else:
+            cov['skillTimeline.enemyRows'] = len(erows)
+            _, estamps = _check_skilltl_rows(erows, 'skillTimeline.enemyRows', problems)
+            cov['skillTimeline.enemyStamps'] = estamps
 
     attempts = sec.get('attemptRows')
     if not isinstance(attempts, list):
@@ -1595,6 +1631,193 @@ def _check_give_raw(d, problems, cov):
                     elif not _typ_ok(v[k], t):
                         problems.append('giveTalentRaw.shareTimeline[%d].%s type=%s want=%s'
                                         % (i, k, type(v[k]).__name__, _tname(t)))
+    # R116 (1.7.64): GivenShareRegistry tracked vs global fallback scan counters.
+    ver = _ver_tuple(d.get('version', '0'))
+    for k in ('shareTrackedScans', 'shareFallbackScans'):
+        if k not in sec:
+            if ver >= (1, 7, 64):
+                problems.append('giveTalentRaw.%s missing (since 1.7.64)' % k)
+        elif not _typ_ok(sec[k], int):
+            problems.append('giveTalentRaw.%s type=%s want=int' % (k, type(sec[k]).__name__))
+        elif sec[k] < 0:
+            problems.append('giveTalentRaw.%s=%d is negative' % (k, sec[k]))
+
+
+# R113/P2 (1.7.62-1.7.63): givenCopies + actors[].survival + actors[].profile contracts.
+GIVEN_COPIES_REQUIRED = [('hits', int), ('sameGi', int), ('diffGi', int), ('unreadGi', int)]
+ACTOR_SURVIVAL_REQUIRED = [('minHpPct', (int, float)), ('endHpPct', (int, float)),
+                           ('dead', bool), ('deathCount', int)]
+ACTOR_SURVIVAL_OPTIONAL = [('endLife', int), ('endMaxLife', int), ('deathTime', (int, float))]
+ACTOR_PROFILE_REQUIRED = [('unitId', int), ('level', int), ('maxLevel', int), ('rarity', int),
+                          ('hitType', int), ('position', int), ('base', dict), ('live', dict),
+                          ('equips', list)]
+ACTOR_PROFILE_OPTIONAL = [('rank', int), ('classId', int), ('job', str), ('tribeId', int),
+                          ('attrId', int), ('attrName', str), ('awaking', bool),
+                          ('skillLv', int), ('spSkillLv', int), ('skills', list), ('readErrors', int)]
+ACTOR_PROFILE_BASE_KEYS = [('life', int), ('power', int), ('def', int), ('mdef', int),
+                           ('critRate', int), ('critDmg', int), ('penetration', int), ('range', int),
+                           ('atkSpeed', int), ('atkInterval', int), ('atkCount', int),
+                           ('targetNum', int), ('blockNum', int)]
+ACTOR_PROFILE_LIVE_KEYS = [('maxLife', int), ('power', int), ('def', int), ('mdef', int),
+                           ('critRate', int), ('critRateNoCap', int), ('critRateLimit', int),
+                           ('critDmg', int), ('penetration', int), ('atkSpeed', int),
+                           ('healRate', int), ('evasion', int), ('skillCharge', int),
+                           ('overCharge', int)]
+ACTOR_EQUIP_KEYS = [('id', int), ('itemId', str), ('name', str), ('rarity', int),
+                    ('life', int), ('power', int), ('def', int), ('mdef', int),
+                    ('range', int), ('atkSpeed', int), ('atkInterval', int)]
+ACTOR_SKILL_KEYS = [('id', int), ('type', int), ('kind', str), ('name', str), ('level', int),
+                    ('firstCool', (int, float)), ('cool', (int, float)), ('duration', (int, float)),
+                    ('range', int), ('stock', int), ('desc', str)]
+
+
+def _check_given_copies(d, ver, problems, missing, cov):
+    """R113 (1.7.62+) duplicate granted-talent copy counters (`givenCopies`, plus `skipped` since 1.7.63)."""
+    sec = d.get('givenCopies')
+    if sec is None:
+        cov['givenCopies'] = 'absent (pre-1.7.62 export)'
+        return
+    if not isinstance(sec, dict):
+        problems.append('givenCopies is not an object')
+        return
+    for k, typ in GIVEN_COPIES_REQUIRED:
+        if k not in sec:
+            problems.append('givenCopies.%s missing' % k)
+        elif not _typ_ok(sec[k], typ):
+            problems.append('givenCopies.%s type=%s want=%s' % (k, type(sec[k]).__name__, _tname(typ)))
+        elif sec[k] < 0:
+            problems.append('givenCopies.%s=%d is negative' % (k, sec[k]))
+    if 'skipped' not in sec:
+        if ver >= (1, 7, 63):
+            missing.append('givenCopies.skipped (since 1.7.63)')
+    elif not _typ_ok(sec['skipped'], int):
+        problems.append('givenCopies.skipped type=%s want=int' % type(sec['skipped']).__name__)
+    elif sec['skipped'] < 0:
+        problems.append('givenCopies.skipped=%d is negative' % sec['skipped'])
+    else:
+        dg = sec.get('diffGi')
+        if isinstance(dg, int) and not isinstance(dg, bool) and sec['skipped'] > dg:
+            problems.append('givenCopies.skipped=%d > diffGi=%d (only diff-gi copies can be skipped)'
+                            % (sec['skipped'], dg))
+    cov['givenCopies.hits'] = sec.get('hits')
+    if 'skipped' in sec:
+        cov['givenCopies.skipped'] = sec.get('skipped')
+
+
+def _check_actors_extras(d, problems, cov):
+    """P2 (1.7.63+): validate optional actors[].survival and actors[].profile whenever present.
+    Both writers omit the key completely when unobserved/uncaptured, so an empty `{}` is rejected."""
+    actors = d.get('actors')
+    if not isinstance(actors, list):
+        return
+    n_surv = 0
+    n_prof = 0
+    for i, a in enumerate(actors):
+        if not isinstance(a, dict):
+            continue
+        if 'survival' in a:
+            sv = a['survival']
+            if not isinstance(sv, dict):
+                problems.append('actors[%d].survival is not an object' % i)
+            else:
+                n_surv += 1
+                if not sv:
+                    problems.append('actors[%d].survival is empty (unobserved survival must be omitted)' % i)
+                for k, typ in ACTOR_SURVIVAL_REQUIRED:
+                    if k not in sv:
+                        problems.append('actors[%d].survival.%s missing' % (i, k))
+                    elif not _typ_ok(sv[k], typ):
+                        problems.append('actors[%d].survival.%s type=%s want=%s'
+                                        % (i, k, type(sv[k]).__name__, _tname(typ)))
+                for k, typ in ACTOR_SURVIVAL_OPTIONAL:
+                    if k in sv and not _typ_ok(sv[k], typ):
+                        problems.append('actors[%d].survival.%s type=%s want=%s'
+                                        % (i, k, type(sv[k]).__name__, _tname(typ)))
+                for pk in ('minHpPct', 'endHpPct'):
+                    pv = sv.get(pk)
+                    if _isnum(pv) and (pv < 0.0 or pv > 100.0):
+                        problems.append('actors[%d].survival.%s=%s outside 0..100' % (i, pk, pv))
+                dc = sv.get('deathCount')
+                if isinstance(dc, int) and not isinstance(dc, bool):
+                    if dc < 0:
+                        problems.append('actors[%d].survival.deathCount=%d is negative' % (i, dc))
+                    if sv.get('dead') is True and dc < 1:
+                        problems.append('actors[%d].survival.dead=true but deathCount=%d' % (i, dc))
+                    if 'deathTime' in sv and dc < 1:
+                        problems.append('actors[%d].survival.deathTime present but deathCount=%d' % (i, dc))
+                if 'deathTime' in sv and _isnum(sv['deathTime']) and sv['deathTime'] < 0:
+                    problems.append('actors[%d].survival.deathTime=%s is negative' % (i, sv['deathTime']))
+                if 'endLife' in sv and isinstance(sv['endLife'], int) and not isinstance(sv['endLife'], bool) and sv['endLife'] < 0:
+                    problems.append('actors[%d].survival.endLife=%d is negative' % (i, sv['endLife']))
+                if 'endMaxLife' in sv and isinstance(sv['endMaxLife'], int) and not isinstance(sv['endMaxLife'], bool):
+                    if sv['endMaxLife'] <= 0:
+                        problems.append('actors[%d].survival.endMaxLife=%d must be > 0' % (i, sv['endMaxLife']))
+                    elif _isnum(sv.get('minHpPct')) and _isnum(sv.get('endHpPct')) and sv['minHpPct'] > sv['endHpPct'] + 0.15:
+                        problems.append('actors[%d].survival.minHpPct(%.1f) > endHpPct(%.1f)'
+                                        % (i, sv['minHpPct'], sv['endHpPct']))
+        if 'profile' in a:
+            pr = a['profile']
+            if not isinstance(pr, dict):
+                problems.append('actors[%d].profile is not an object' % i)
+            else:
+                n_prof += 1
+                if not pr:
+                    problems.append('actors[%d].profile is empty (uncaptured profile must be omitted)' % i)
+                for k, typ in ACTOR_PROFILE_REQUIRED:
+                    if k not in pr:
+                        problems.append('actors[%d].profile.%s missing' % (i, k))
+                    elif not _typ_ok(pr[k], typ):
+                        problems.append('actors[%d].profile.%s type=%s want=%s'
+                                        % (i, k, type(pr[k]).__name__, _tname(typ)))
+                for k, typ in ACTOR_PROFILE_OPTIONAL:
+                    if k in pr and not _typ_ok(pr[k], typ):
+                        problems.append('actors[%d].profile.%s type=%s want=%s'
+                                        % (i, k, type(pr[k]).__name__, _tname(typ)))
+                if isinstance(pr.get('base'), dict):
+                    for k, typ in ACTOR_PROFILE_BASE_KEYS:
+                        if k not in pr['base']:
+                            problems.append('actors[%d].profile.base.%s missing' % (i, k))
+                        elif not _typ_ok(pr['base'][k], typ):
+                            problems.append('actors[%d].profile.base.%s type=%s want=%s'
+                                            % (i, k, type(pr['base'][k]).__name__, _tname(typ)))
+                if isinstance(pr.get('live'), dict):
+                    for k, typ in ACTOR_PROFILE_LIVE_KEYS:
+                        if k not in pr['live']:
+                            problems.append('actors[%d].profile.live.%s missing' % (i, k))
+                        elif not _typ_ok(pr['live'][k], typ):
+                            problems.append('actors[%d].profile.live.%s type=%s want=%s'
+                                            % (i, k, type(pr['live'][k]).__name__, _tname(typ)))
+                if isinstance(pr.get('equips'), list):
+                    for j, eq in enumerate(pr['equips']):
+                        if not isinstance(eq, dict):
+                            problems.append('actors[%d].profile.equips[%d] is not an object' % (i, j))
+                            continue
+                        for k, typ in ACTOR_EQUIP_KEYS:
+                            if k not in eq:
+                                problems.append('actors[%d].profile.equips[%d].%s missing' % (i, j, k))
+                            elif not _typ_ok(eq[k], typ):
+                                problems.append('actors[%d].profile.equips[%d].%s type=%s want=%s'
+                                                % (i, j, k, type(eq[k]).__name__, _tname(typ)))
+                if 'skills' in pr and isinstance(pr['skills'], list):
+                    if len(pr['skills']) == 0:
+                        problems.append('actors[%d].profile.skills is empty (writer omits skills when none captured)' % i)
+                    for j, sk in enumerate(pr['skills']):
+                        if not isinstance(sk, dict):
+                            problems.append('actors[%d].profile.skills[%d] is not an object' % (i, j))
+                            continue
+                        for k, typ in ACTOR_SKILL_KEYS:
+                            if k not in sk:
+                                problems.append('actors[%d].profile.skills[%d].%s missing' % (i, j, k))
+                            elif not _typ_ok(sk[k], typ):
+                                problems.append('actors[%d].profile.skills[%d].%s type=%s want=%s'
+                                                % (i, j, k, type(sk[k]).__name__, _tname(typ)))
+                        if 'overCharge' in sk and not _typ_ok(sk['overCharge'], bool):
+                            problems.append('actors[%d].profile.skills[%d].overCharge type=%s want=bool'
+                                            % (i, j, type(sk['overCharge']).__name__))
+    if n_surv:
+        cov['actors.withSurvival'] = n_surv
+    if n_prof:
+        cov['actors.withProfile'] = n_prof
 
 
 def _ver_tuple(v):
@@ -1949,7 +2172,9 @@ def check_export(d, name='<mem>'):
 
     # R102: the raw granted-talent dump (validated whenever present)
     _check_give_raw(d, problems, cov)
-
+    # R113/P2: duplicate granted-copy counters + actors[].survival + actors[].profile
+    _check_given_copies(d, ver, problems, missing, cov)
+    _check_actors_extras(d, problems, cov)
 
     return problems, missing, cov
 
@@ -2501,6 +2726,111 @@ def selftest():
     ovz_calls['overflowCensus'] = _ovz_fixture()
     ovz_calls['overflowCensus']['oversized'] = 3
     cases.append(('REJECTS an overflowCensus whose oversized exceeds its calls', ovz_calls, 1))
+
+    # R116 (1.7.64): published-vs-landed/2 adds legacyPublished + lifeHealed and pins published == landed.
+    ovz_v2_ok = _fixture()
+    ovz_v2_ok['overflowCensus'] = _ovz_fixture()
+    ovz_v2_ok['overflowCensus'].update({
+        'schemaVersion': '1.1', 'method': 'published-vs-landed/2',
+        'published': 500000 + 397575, 'legacyPublished': 76015 + 397575, 'lifeHealed': 1,
+    })
+    cases.append(('accepts a well-formed published-vs-landed/2 overflowCensus', ovz_v2_ok, 0))
+
+    ovz_v2_no_legacy = _fixture()
+    ovz_v2_no_legacy['overflowCensus'] = _ovz_fixture()
+    ovz_v2_no_legacy['overflowCensus'].update({
+        'schemaVersion': '1.1', 'method': 'published-vs-landed/2',
+        'published': 500000 + 397575,
+    })
+    cases.append(('REJECTS published-vs-landed/2 without legacyPublished/lifeHealed', ovz_v2_no_legacy, 1))
+
+    ovz_v2_healed = _fixture()
+    ovz_v2_healed['overflowCensus'] = _ovz_fixture()
+    ovz_v2_healed['overflowCensus'].update({
+        'schemaVersion': '1.1', 'method': 'published-vs-landed/2',
+        'published': 500000 + 397575, 'legacyPublished': 76015 + 397575, 'lifeHealed': 5,
+    })
+    cases.append(('REJECTS overflowCensus.lifeHealed exceeding lifeReadable', ovz_v2_healed, 1))
+
+    # R113/P2 (1.7.63): givenCopies.skipped, actors[].survival, actors[].profile, skillTimeline.enemyRows.
+    gc_ok = _fixture()
+    gc_ok['givenCopies'] = {'hits': 5, 'sameGi': 3, 'diffGi': 2, 'unreadGi': 0, 'skipped': 2}
+    cases.append(('accepts well-formed givenCopies with skipped <= diffGi', gc_ok, 0))
+
+    gc_bad = _fixture()
+    gc_bad['givenCopies'] = {'hits': 5, 'sameGi': 3, 'diffGi': 1, 'unreadGi': 0, 'skipped': 2}
+    cases.append(('REJECTS givenCopies.skipped exceeding diffGi', gc_bad, 1))
+
+    gc_type = _fixture()
+    gc_type['givenCopies'] = {'hits': 5, 'sameGi': 3, 'diffGi': 2, 'unreadGi': 0, 'skipped': True}
+    cases.append(('REJECTS boolean givenCopies.skipped', gc_type, 1))
+
+    def _sample_profile():
+        return {
+            'unitId': 101, 'level': 90, 'maxLevel': 90, 'rarity': 5, 'hitType': 1, 'position': 2,
+            'base': {'life': 10000, 'power': 5000, 'def': 300, 'mdef': 200, 'critRate': 10, 'critDmg': 150,
+                     'penetration': 0, 'range': 300, 'atkSpeed': 100, 'atkInterval': 60, 'atkCount': 1,
+                     'targetNum': 1, 'blockNum': 1},
+            'live': {'maxLife': 50000, 'power': 12000, 'def': 500, 'mdef': 400, 'critRate': 30,
+                     'critRateNoCap': 30, 'critRateLimit': 50, 'critDmg': 160, 'penetration': 15,
+                     'atkSpeed': 120, 'healRate': 100, 'evasion': 10, 'skillCharge': 100, 'overCharge': 100},
+            'equips': [{'id': 1, 'itemId': 'eq1', 'name': 'Sword', 'rarity': 4, 'life': 100, 'power': 200,
+                        'def': 0, 'mdef': 0, 'range': 0, 'atkSpeed': 0, 'atkInterval': 0}],
+            'skills': [{'id': 10, 'type': 2, 'kind': '奥义', 'name': 'Burst', 'level': 5, 'firstCool': 10.0,
+                        'cool': 20.0, 'duration': 8.0, 'range': 300, 'stock': 1, 'desc': 'boom'}],
+        }
+
+    act_ok = _fixture()
+    act_ok['actors'] = [{
+        'key': 1, 'name': 'Alpha', 'team': 1,
+        'survival': {'minHpPct': 12.5, 'endHpPct': 45.0, 'endLife': 22500, 'endMaxLife': 50000,
+                     'dead': False, 'deathCount': 1, 'deathTime': 14.2},
+        'profile': _sample_profile(),
+    }]
+    cases.append(('accepts well-formed actors[].survival and actors[].profile', act_ok, 0))
+
+    act_empty_surv = _fixture()
+    act_empty_surv['actors'] = [{'key': 1, 'name': 'Alpha', 'team': 1, 'survival': {}}]
+    cases.append(('REJECTS empty actors[].survival (unobserved must be omitted)', act_empty_surv, 1))
+
+    act_bad_surv = _fixture()
+    act_bad_surv['actors'] = [{'key': 1, 'name': 'Alpha', 'team': 1,
+                               'survival': {'minHpPct': 10.0, 'endHpPct': 50.0, 'dead': False,
+                                            'deathCount': 0, 'deathTime': 12.0}}]
+    cases.append(('REJECTS actors[].survival.deathTime when deathCount is 0', act_bad_surv, 1))
+
+    act_empty_prof = _fixture()
+    act_empty_prof['actors'] = [{'key': 1, 'name': 'Alpha', 'team': 1, 'profile': {}}]
+    cases.append(('REJECTS empty actors[].profile (uncaptured must be omitted)', act_empty_prof, 1))
+
+    act_empty_skills = _fixture()
+    act_empty_skills['actors'] = [{'key': 1, 'name': 'Alpha', 'team': 1,
+                                   'profile': dict(_sample_profile(), skills=[])}]
+    cases.append(('REJECTS empty actors[].profile.skills (must be omitted when empty)', act_empty_skills, 1))
+
+    stl_enemy_ok = _fixture()
+    stl_enemy_ok['skillTimeline'] = _skilltl_fixture()
+    stl_enemy_ok['skillTimeline']['enemyRows'] = [dict(stl_enemy_ok['skillTimeline']['rows'][0], unit='EnemyA')]
+    cases.append(('accepts well-formed skillTimeline.enemyRows', stl_enemy_ok, 0))
+
+    stl_enemy_empty = _fixture()
+    stl_enemy_empty['skillTimeline'] = _skilltl_fixture()
+    stl_enemy_empty['skillTimeline']['enemyRows'] = []
+    cases.append(('REJECTS empty skillTimeline.enemyRows (must be omitted when empty)', stl_enemy_empty, 1))
+
+    stl_enemy_bad = _fixture()
+    stl_enemy_bad['skillTimeline'] = _skilltl_fixture()
+    stl_enemy_bad['skillTimeline']['enemyRows'] = [dict(stl_enemy_bad['skillTimeline']['rows'][0], unit='EnemyA', n=9)]
+    cases.append(('REJECTS skillTimeline.enemyRows row whose n disagrees with stamps', stl_enemy_bad, 1))
+
+    gtr_scans_bad = _fixture()
+    gtr_scans_bad['giveTalentRaw'] = {
+        'schemaVersion': '1.0', 'method': 'raw-give-list/1', 'reads': 1, 'errors': 0, 'entryReadErrors': 0,
+        'chkError': '', 'shareScans': 1, 'shareErrors': 0, 'shareTrackedScans': -1, 'shareFallbackScans': 0,
+        'victims': 0, 'victimsDropped': 0, 'variantsDropped': 0, 'entriesDropped': 0,
+        'maxVictims': 64, 'maxEntriesPerVictim': 64, 'units': [],
+    }
+    cases.append(('REJECTS negative giveTalentRaw.shareTrackedScans', gtr_scans_bad, 1))
 
     c_actor = _fixture()
     c_actor['contribution'] = _contrib_fixture()

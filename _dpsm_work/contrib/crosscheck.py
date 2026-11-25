@@ -227,7 +227,10 @@ def compare(path, tol_rel=1e-6, tol_abs=1.0):
                                    "mandatory contribution field absent from the plugin section: %s" % what))
 
     # ---- header ----
-    for k, want in (("method", "log-share/1"), ("damageBasis", "dealt")):
+    # R112: plugin v1.7.42 (R92) bumped contribution.method to log-share/2 when multi-key granted
+    # atkAdd folds were split into one fold row per runtime key. Pre-1.7.42 exports remain log-share/1.
+    _want_method = "log-share/2" if _at_least(version, (1, 7, 42)) else "log-share/1"
+    for k, want in (("method", _want_method), ("damageBasis", "dealt")):
         if sec.get(k) != want:
             mm("contribution.%s" % k, want, sec.get(k))
     for name, present in gate.mandatory_fields(sec):
