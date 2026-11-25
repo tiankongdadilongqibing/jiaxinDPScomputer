@@ -27,8 +27,8 @@ namespace DpsMeter;
 /// </summary>
 internal static class OverflowCensus
 {
-	internal const string SchemaVersion = "1.0";
-	internal const string Method = "published-vs-landed/1";
+	internal const string SchemaVersion = "1.1";
+	internal const string Method = "published-vs-landed/2";
 
 	/// <summary>Per-hit rows kept for spot checks. The SUMS above are unaffected by this cap; the number
 	/// of rows dropped is exported so a truncated list can never look complete.</summary>
@@ -48,7 +48,9 @@ internal static class OverflowCensus
 	internal static int LandedCorroborated;
 	internal static int NominalCorroborated;
 	internal static int LifeMismatch;
+	internal static int LifeHealed;
 	internal static long PublishedSum;
+	internal static long LegacyPublishedSum;
 	internal static long NominalSum;
 	internal static long ResultSum;
 	internal static long LandedSum;
@@ -78,7 +80,9 @@ internal static class OverflowCensus
 		LandedCorroborated = 0;
 		NominalCorroborated = 0;
 		LifeMismatch = 0;
+		LifeHealed = 0;
 		PublishedSum = 0;
+		LegacyPublishedSum = 0;
 		NominalSum = 0;
 		ResultSum = 0;
 		LandedSum = 0;
@@ -107,6 +111,7 @@ internal static class OverflowCensus
 			Calls++;
 			long published = OverflowAccountingPolicy.Published(nominal, result);
 			PublishedSum += published;
+			LegacyPublishedSum += OverflowAccountingPolicy.LegacyPublished(nominal, result);
 			NominalSum += nominal;
 			ResultSum += result > 0 ? result : 0;
 			LandedSum += OverflowAccountingPolicy.Landed(nominal, result);
@@ -130,11 +135,16 @@ internal static class OverflowCensus
 			{
 				LifeReadable++;
 				LifeDropSum += drop;
-				if (OverflowAccountingPolicy.CorroboratesLanded(drop, nominal, result)) LandedCorroborated++;
+				bool healed = OverflowAccountingPolicy.LifeHealedAfter(before, after);
+				if (healed) LifeHealed++;
+				if (OverflowAccountingPolicy.CorroboratesLanded(drop, nominal, result)
+					|| (over && healed && OverflowAccountingPolicy.CorroboratesOversized(before, after, nominal, result)))
+					LandedCorroborated++;
 				if (OverflowAccountingPolicy.CorroboratesNominal(drop, nominal)) NominalCorroborated++;
-				// Only deciding rows are counted as a mismatch: a hit whose return reports an overflow yet
-				// whose Life fell by something other than `landed` is the shape that would falsify R76.
-				if (over && !OverflowAccountingPolicy.CorroboratesLanded(drop, nominal, result)) LifeMismatch++;
+				// Only deciding rows are counted as a mismatch: an oversized hit whose Life movement
+				// (or `landed == lifeBefore` when instant post-hit heal/revive lifted Life above before)
+				// disagrees with R76 is the shape that would falsify R76.
+				if (over && !OverflowAccountingPolicy.CorroboratesOversized(before, after, nominal, result)) LifeMismatch++;
 			}
 			if (!over) return;   // rows are the oversized evidence; the sums above already counted every call
 			if (Rows.Count >= MaxRows) { RowsDropped++; return; }
@@ -160,6 +170,7 @@ internal static class OverflowCensus
 		  .Append(",\"oversized\":").Append(Oversized)
 		  .Append(",\"withheld\":").Append(Withheld)
 		  .Append(",\"published\":").Append(PublishedSum)
+		  .Append(",\"legacyPublished\":").Append(LegacyPublishedSum)
 		  .Append(",\"nominal\":").Append(NominalSum)
 		  .Append(",\"result\":").Append(ResultSum)
 		  .Append(",\"landed\":").Append(LandedSum)
@@ -168,6 +179,7 @@ internal static class OverflowCensus
 		  .Append(",\"landedCorroborated\":").Append(LandedCorroborated)
 		  .Append(",\"nominalCorroborated\":").Append(NominalCorroborated)
 		  .Append(",\"lifeMismatch\":").Append(LifeMismatch)
+		  .Append(",\"lifeHealed\":").Append(LifeHealed)
 		  .Append(",\"rowsDropped\":").Append(RowsDropped)
 		  .Append(",\"maxRows\":").Append(MaxRows)
 		  .Append(",\"rows\":[");

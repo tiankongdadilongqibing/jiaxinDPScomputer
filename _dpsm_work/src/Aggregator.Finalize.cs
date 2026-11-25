@@ -178,6 +178,8 @@ public static partial class Aggregator
 		// Battle-end talent table. MUST run before the export and before ActorStats.Source is cleared below,
 		// because the audit columns (TotalActivateCount / m_statistics.ActivateCount) need the live object.
 		TalentRuntime.FinalizeTable(s);
+		// P2: capture any uncaptured build profile and final survival reading while BattleObject is still alive.
+		ActorProfileProbe.FinalizeAll(s);
 		// Self-report for the 1.1 provenance/talent features. Route A materialising or not is a MEASURED
 		// outcome, so it is stated every battle instead of being assumed: if the ValueTuple list cannot be
 		// materialised the slots come from the statistics join, and any unit left 未分类 is visible here.
@@ -256,7 +258,7 @@ public static partial class Aggregator
 		try
 		{
 			if (Plugin.CfgExtractOnBattleEnd != null && Plugin.CfgExtractOnBattleEnd.Value)
-				EvidenceExtractor.Run(s, "battle-end");
+				EvidenceExtractor.Run(s, "battle-end", exportPath);
 			else
 				RuntimeLog.Write("[DpsMeter][EXTRACT] 关闭(General/ExtractOnBattleEnd=false) 自检 " + EvidenceExtractor.Diag());
 		}

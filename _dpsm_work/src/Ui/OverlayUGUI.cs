@@ -165,6 +165,16 @@ public static partial class OverlayUGUI
 	private static bool _fontWarned;
 	private static bool _monoWarned;
 	private static float _lastRefresh;
+	private static bool _dirty = true;
+	private static bool _chartDirty = true;
+	private static BattleSummary _cachedSummary;
+	private static BattleSession _cachedSummarySession;
+	private static BattleSession _lastRenderedSession;
+	private static int _lastRenderedEvents = -1;
+	private static bool _lastRenderedInBattle;
+	private static bool _lastCopyFlash;
+	private static int _lastScreenW;
+	private static int _lastScreenH;
 	private static bool _created;
 	private static int _lastFrame = -1;
 	private static float _scrollOffset;
@@ -329,9 +339,33 @@ public static partial class OverlayUGUI
 			HandleScroll();
 			CheckMouseClick();
 			UpdateHotkeyHover();
-			if (Time.unscaledTime - _lastRefresh >= 0.25f)
+			BattleSession cur = SessionForView();
+			bool inBattle = cur != null && cur.InBattle;
+			int evCount = (cur != null && cur.Events != null) ? cur.Events.Count : -1;
+			bool flash = CopyFlashActive;
+			Font curFont = GetFont();
+			bool fontMoved = !GameRef.IsNull(curFont) && !GameRef.Same(curFont, _assignedFont);
+			bool stateChanged = _dirty
+				|| inBattle != _lastRenderedInBattle
+				|| !ReferenceEquals(cur, _lastRenderedSession)
+				|| evCount != _lastRenderedEvents
+				|| flash != _lastCopyFlash
+				|| Screen.width != _lastScreenW
+				|| Screen.height != _lastScreenH
+				|| fontMoved;
+			if (inBattle != _lastRenderedInBattle || Screen.width != _lastScreenW || Screen.height != _lastScreenH)
+				_chartDirty = true;
+			bool due = Time.unscaledTime - _lastRefresh >= 0.25f;
+			if (_dirty || (stateChanged && due) || (inBattle && due))
 			{
 				_lastRefresh = Time.unscaledTime;
+				_dirty = false;
+				_lastRenderedSession = cur;
+				_lastRenderedEvents = evCount;
+				_lastRenderedInBattle = inBattle;
+				_lastCopyFlash = flash;
+				_lastScreenW = Screen.width;
+				_lastScreenH = Screen.height;
 				try
 				{
 					Refresh();
@@ -341,12 +375,13 @@ public static partial class OverlayUGUI
 					UiError("Refresh", ex);
 				}
 			}
-			if (View == ViewMode.Chart && Time.unscaledTime - _lastChartDraw >= 0.5f)
+			if (View == ViewMode.Chart && (_chartDirty || (inBattle && Time.unscaledTime - _lastChartDraw >= 0.5f)))
 			{
 				_lastChartDraw = Time.unscaledTime;
+				_chartDirty = false;
 				try
 				{
-					OverlayChart.Draw(SessionForView());
+					OverlayChart.Draw(cur);
 				}
 				catch (Exception ex)
 				{
@@ -363,6 +398,10 @@ public static partial class OverlayUGUI
 
 	internal static void LogSessionStart(int questId)
 	{
+		_dirty = true;
+		_chartDirty = true;
+		_cachedSummary = null;
+		_cachedSummarySession = null;
 		try
 		{
 			string line = $"[DpsMeter][UI] session start quest={questId} canvas={( _canvas != null && _canvas.enabled)} rowsTotal={_rowTexts.Count} fontNull={GameRef.IsNull(_font)} visible={Visible}";
@@ -378,7 +417,19 @@ public static partial class OverlayUGUI
 		if (s != null && s.InBattle) return s;
 		// One factory for every view of a finished battle (roster summary, F6 detail, chart), so the
 		// main page and the detail list can never end up reading different data for the same battle.
-		if (Aggregator.History.Count > 0) return BattleSession.FromSummary(Aggregator.History[0]);
+		// Cached by BattleSummary identity so idle ticks do not copy thousands of events 4x/second.
+		if (Aggregator.History.Count > 0)
+		{
+			BattleSummary top = Aggregator.History[0];
+			if (!ReferenceEquals(top, _cachedSummary) || _cachedSummarySession == null)
+			{
+				_cachedSummary = top;
+				_cachedSummarySession = BattleSession.FromSummary(top);
+			}
+			return _cachedSummarySession;
+		}
+		_cachedSummary = null;
+		_cachedSummarySession = null;
 		return null;
 	}
 
@@ -541,6 +592,13 @@ public static partial class OverlayUGUI
 	/// <summary>The one place text reaches the clipboard. A failure is LOGGED and the row keeps printing
 	/// the full id, which is the documented manual fallback (plan §6) -- a click must never look like it
 	/// worked when nothing was copied.</summary>
+	private static void MarkDirty(bool chart = false)
+	{
+		_dirty = true;
+		if (chart) _chartDirty = true;
+		_lastRefresh = 0f;
+	}
+
 	internal static bool CopyToClipboard(string text)
 	{
 		if (string.IsNullOrEmpty(text)) return false;
@@ -548,6 +606,7 @@ public static partial class OverlayUGUI
 		{
 			GUIUtility.systemCopyBuffer = text;
 			try { _copyFlashUntil = Time.unscaledTime + 2.5f; } catch { }
+			MarkDirty();
 			string ok = "[DpsMeter][BREF] 已复制战斗引用(" + text.Length + " 字符)";
 			Plugin.LogSource.LogInfo(ok);
 			RuntimeLog.Write(ok);
@@ -579,7 +638,7 @@ public static partial class OverlayUGUI
 		_detailPage = 0;
 		_victimFilter = "";
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty();
 	}
 
 	internal static void ActF3(bool shift)
@@ -598,7 +657,7 @@ public static partial class OverlayUGUI
 		// does not.
 		else { _takenActorKey = 0; _returnSlots.Remember(PageTaken, View); View = ViewMode.Taken; }
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty(View == ViewMode.Chart);
 	}
 
 	/// <summary>R84: show the character the reader clicked in the 角色 list. <paramref name="index"/> is a
@@ -614,7 +673,7 @@ public static partial class OverlayUGUI
 			if (index >= mine.Count) return;
 			_takenActorKey = mine[index].Key;
 			_scrollOffset = 0f;
-			_lastRefresh = 0f;
+			MarkDirty();
 		}
 		catch (Exception ex) { UiError("TakenActor", ex); }
 	}
@@ -627,7 +686,7 @@ public static partial class OverlayUGUI
 		if (View == ViewMode.Contribution) View = _returnSlots.Recall(PageContribution, ViewMode.Contribution, ViewMode.Roster);
 		else { _returnSlots.Remember(PageContribution, View); View = ViewMode.Contribution; }
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty(View == ViewMode.Chart);
 	}
 
 	internal static void ActF6()
@@ -639,7 +698,7 @@ public static partial class OverlayUGUI
 		_detailWhoKey = "";
 		_detailPage = 0;
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty(View == ViewMode.Chart);
 	}
 
 	internal static void ActF7(bool back)
@@ -650,13 +709,13 @@ public static partial class OverlayUGUI
 		if (View != ViewMode.Detail) return;
 		_filterStep = back ? -1 : 1;
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty();
 	}
 
 	internal static void ActF8()
 	{
 		Visible = !Visible;
-		if (Visible) _lastRefresh = -1f; // force an immediate rebuild when going back visible
+		if (Visible) { _dirty = true; _chartDirty = true; _lastRefresh = -1f; } // force an immediate rebuild when going back visible
 	}
 
 	internal static void ActF9()
@@ -664,6 +723,9 @@ public static partial class OverlayUGUI
 		Aggregator.ResetCurrent();
 		ContributionSession.Invalidate();
 		TakenSession.Invalidate();
+		_cachedSummary = null;
+		_cachedSummarySession = null;
+		MarkDirty(true);
 	}
 
 	internal static void ActF10()
@@ -673,7 +735,7 @@ public static partial class OverlayUGUI
 		else View = ViewMode.Chart;
 		_detailIdx = 0;
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty(View == ViewMode.Chart);
 	}
 
 	internal static void ActF11()
@@ -684,7 +746,7 @@ public static partial class OverlayUGUI
 			_detailWhoKey = "";   // R85: the step is an INDEX move, so it must not be re-pinned by key
 			_detailPage = 0;
 			_scrollOffset = 0f;
-			_lastRefresh = 0f;
+			MarkDirty();
 		}
 		else
 		{
@@ -692,7 +754,7 @@ public static partial class OverlayUGUI
 			// its own ShowEnemies setting so switching views can never lose enemy rows again.
 			Plugin.CfgChartBothSides.Value = !Plugin.CfgChartBothSides.Value;
 			RuntimeLog.Write(Plugin.CfgChartBothSides.Value ? "[DpsMeter] Chart both sides" : "[DpsMeter] Chart party only");
-			_lastRefresh = 0f;
+			MarkDirty(true);
 		}
 	}
 
@@ -704,14 +766,14 @@ public static partial class OverlayUGUI
 			_detailWhoKey = "";   // R85: same as F11 -- an index move, not a key re-pin
 			_detailPage = 0;
 			_scrollOffset = 0f;
-			_lastRefresh = 0f;
+			MarkDirty();
 		}
 		else
 		{
 			OverlayChart.UsePerSecond = !OverlayChart.UsePerSecond;
 			Plugin.CfgChartPerSecond.Value = OverlayChart.UsePerSecond;
 			RuntimeLog.Write(OverlayChart.UsePerSecond ? "[DpsMeter] Chart per-second DPS" : "[DpsMeter] Chart cumulative");
-			_lastRefresh = 0f;
+			MarkDirty(true);
 		}
 	}
 
@@ -721,7 +783,7 @@ public static partial class OverlayUGUI
 		if (View == ViewMode.Timeline) View = _returnSlots.Recall(PageTimeline, ViewMode.Timeline, ViewMode.Roster);
 		else { _returnSlots.Remember(PageTimeline, View); View = ViewMode.Timeline; }
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty(View == ViewMode.Chart);
 	}
 
 	/// <summary>← / → page the F6 per-hit list by battle time; only meaningful in the detail view.</summary>
@@ -730,7 +792,7 @@ public static partial class OverlayUGUI
 		if (View != ViewMode.Detail) return;
 		_detailPage += delta;
 		_scrollOffset = 0f;
-		_lastRefresh = 0f;
+		MarkDirty();
 	}
 
 	private static void CheckKeys()

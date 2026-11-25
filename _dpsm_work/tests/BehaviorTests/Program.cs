@@ -164,8 +164,16 @@ internal static class Program
 	/// whose owner cannot be resolved is credited to nobody but is still part of what the attacker DEALT,
 	/// so `directDamage == base+self+received+unattributedCredit`. Measured 2026-10-20: 131 of 647 rows
 	/// failed the three-term form, and the per-file sum of the gaps equalled unattributedDamage exactly).
+	/// R113/R114 fix (1.7.63): 1891 -> 1899 (+6 in policy/given-dup-copy for diff-gi duplicate copy
+	/// skip while keeping same-gi stacking & unreadable fail-open; +2 in policy/overflow-accounting
+	/// pinning Published = Landed on oversized/withheld/underflow hits).
+	/// P2 (build & survival snapshot): 1899 -> 1913 (+5 in policy/actor-survival for death/revive/unreadable
+	/// state machine; +9 in export/actor-profile for profile/equips/skill-kit & enemyRows JSON round-trip).
+	/// R116 (1.7.64): 1913 -> 1920 (+7 in policy/overflow-accounting for LegacyPublished counterfactual,
+	/// LifeHealedAfter instant-heal/revive detector, and CorroboratesOversized distinguishing post-hit heal
+	/// from fixed-pool / true R76 mismatch).
 	/// </summary>
-	public const int ExpectedCases = 1891;
+	public const int ExpectedCases = 1920;
 
 	private static int Main(string[] args)
 	{
@@ -304,6 +312,7 @@ internal static class Program
 		Cases.AtkAddProbeCases(r);
 		Cases.AtkAddGrantCases(r);
 		Cases.AtkAddValueCases(r);
+		Cases.ActorProfileCases(r);
 
 		int fail = r.Failed;
 		if (r.Cases != ExpectedCases)

@@ -104,6 +104,15 @@ internal static class EvidenceExtractor
 	/// Never throws: see the failure policy in the class comment.</summary>
 	internal static string Run(BattleSession s, string reason)
 	{
+		return Run(s, reason, null);
+	}
+
+	/// <summary>Overload used by battle-end finalisation: when <paramref name="existingExportPath"/> is
+	/// the export file that was JUST written for <paramref name="s"/>, copy those bytes and reuse the
+	/// remembered contribution result instead of serialising a ~30 MB JSON and computing the ladder
+	/// a second time on the main thread.</summary>
+	internal static string Run(BattleSession s, string reason, string existingExportPath)
+	{
 		string dir = null;
 		try
 		{
@@ -138,11 +147,37 @@ internal static class EvidenceExtractor
 			string battle = Path.Combine(dir, "battle.json");
 			if (src == ExtractPolicy.BundleSource.Live)
 			{
-				// 1) the battle, through the serializer the normal export uses
-				ExportService.ExportTo(s, battle);
-				// 2) the census, through the core that writes the export's contribution section
-				useFolds = Plugin.CfgReconcileCalc != null && Plugin.CfgReconcileCalc.Value;
-				res = ContributionSession.Compute(s, useFolds);
+				bool reused = false;
+				if (!string.IsNullOrEmpty(existingExportPath) && File.Exists(existingExportPath))
+				{
+					try
+					{
+						File.Copy(existingExportPath, battle, true);
+						reused = File.Exists(battle);
+					}
+					catch { reused = false; }
+				}
+				if (reused)
+				{
+					if (snap != null && snap.ExportPath == existingExportPath && snap.Result != null)
+					{
+						useFolds = snap.UseFolds;
+						res = snap.Result;
+					}
+					else
+					{
+						useFolds = Plugin.CfgReconcileCalc != null && Plugin.CfgReconcileCalc.Value;
+						res = ContributionSession.Compute(s, useFolds);
+					}
+				}
+				else
+				{
+					// 1) the battle, through the serializer the normal export uses
+					ExportService.ExportTo(s, battle);
+					// 2) the census, through the core that writes the export's contribution section
+					useFolds = Plugin.CfgReconcileCalc != null && Plugin.CfgReconcileCalc.Value;
+					res = ContributionSession.Compute(s, useFolds);
+				}
 			}
 			else
 			{

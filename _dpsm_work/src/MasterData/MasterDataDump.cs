@@ -346,6 +346,65 @@ public static class MasterDataDump
 				o.N("id", r.id);
 				o.S("tribe", r.tribe);
 			});
+			// P2: 关卡 / 章节 / 首领战 / 塔 / 奥义技能主表，供战后 AI 简报关联关卡背景、推荐属性与奥义参数。
+			Table<int, QuestMasterTable, QuestMasterData>("quest", "关卡", (QuestMasterTable t) => t.m_cache, delegate (QuestMasterData r, RowJson o)
+			{
+				o.N("id", r.id);
+				o.S("code", r.code);
+				o.S("name", r.name);
+				o.S("text", r.text);
+				o.N("category", (int)r.category);
+				o.B("isEndless", r.isEndless);
+				o.N("chapter", r.chapter);
+				o.N("advantageAttributeId", r.advantageAttributeId);
+				o.N("advantageDefenseType", (int)r.advantageDefenseType);
+				o.S("enemyTotalPower", r.enemyTotalPower);
+			});
+			Table<int, QuestChapterMasterTable, QuestChapterMasterData>("quest_chapter", "章节", (QuestChapterMasterTable t) => t.m_cache, delegate (QuestChapterMasterData r, RowJson o)
+			{
+				o.N("id", r.id);
+				o.S("name", r.name);
+				o.S("title", r.title);
+				o.N("category", (int)r.quest_category);
+			});
+			Table<int, BossQuestMasterTable, BossQuestMasterData>("boss_quest", "首领关卡", (BossQuestMasterTable t) => t.m_cache, delegate (BossQuestMasterData r, RowJson o)
+			{
+				o.N("id", r.id);
+				o.N("questId", r.questId);
+				o.N("attributeId", r.attributeId);
+			});
+			Table<int, TowerQuestMasterTable, TowerQuestMasterData>("tower_quest", "塔关卡", (TowerQuestMasterTable t) => t.m_cache, delegate (TowerQuestMasterData r, RowJson o)
+			{
+				o.N("id", r.id);
+				o.S("name", r.name);
+				o.N("firstQuestId", r.firstQuestId);
+				o.N("lastQuestId", r.lastQuestId);
+			});
+			Table<int, OverSkillMasterTable, OverSkillMasterData>("over_skill", "奥义技能", (OverSkillMasterTable t) => t.m_cache, delegate (OverSkillMasterData r, RowJson o)
+			{
+				o.OI("id", r.id);
+				o.N("iconId", r.iconId);
+				o.OS("name", r.name);
+				o.OS("text", r.text);
+				o.OI("autoActivate", r.autoActivate);
+				o.OI("maxLevel", r.maxLevel);
+				o.OI("minFirstCoolTime", r.minFirstCoolTime);
+				o.OI("maxFirstCoolTime", r.maxFirstCoolTime);
+				o.OI("minCoolTime", r.minCoolTime);
+				o.OI("maxCoolTime", r.maxCoolTime);
+				o.OI("minDurationTime", r.minDurationTime);
+				o.OI("maxDurationTime", r.maxDurationTime);
+				o.OI("skillRange", r.skillRange);
+				o.OI("stock", r.stock);
+				o.N("activationType", r.activationType);
+				o.N("activationTypeParam", r.activationTypeParam);
+				o.N("activationPositionSortId", r.activationPositionSortId);
+				o.B("isTargetUnnecessary", r.isTargetUnnecessary);
+				o.N("talentCount", CountOf(r.talentList));
+				o.Arr("talents", TalentsJson(r.talentList));
+				o.N("triggerTimingCount", CountOf(r.triggerTimings));
+				o.Arr("triggerTimings", TriggerTimingsJson(r.triggerTimings));
+			}, "unitsPerGameSecond", LiveUnitsPerGameSecond());
 
 			// A run that found nothing is almost certainly "the tables were not loaded yet", not
 			// "the route is wrong" -- leave _done false so the next battle retries.

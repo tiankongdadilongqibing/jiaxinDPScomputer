@@ -25,6 +25,8 @@ internal static class GivenShareRegistry
 	/// <summary>Reads attempted / failed -- a silent 0 would look the same as "no carrier".</summary>
 	internal static int Scans;
 	internal static int Errors;
+	internal static int TrackedScans;
+	internal static int FallbackScans;
 
 	/// <summary>The active substitution tier for the victim's team, or 0 when none is active / unreadable.
 	/// The substitution is confined to the CITADEL (`kind == "C"`): MEASURED 2026-10-14 the tower's 1060
@@ -48,56 +50,49 @@ internal static class GivenShareRegistry
 	}
 
 	/// <summary>Enumerate the battle's units and, per team, collect the `1060` entries' (param, active) and let
-	/// the pure policy pick the tier. Never throws outwards; a failed scan leaves the previous tiers in place.</summary>
+	/// the pure policy pick the tier. Never throws outwards; a failed scan leaves the previous tiers in place.
+	/// Prefers the active session's tracked BattleObjects to avoid a global Unity object scan during combat,
+	/// falling back to Resources.FindObjectsOfTypeAll only when no live tracked objects are available.</summary>
 	private static void Rescan()
 	{
 		try
 		{
 			Scans++;
-			Il2CppReferenceArray<UnityEngine.Object> found =
-				UnityEngine.Resources.FindObjectsOfTypeAll(Il2CppType.Of<BattleObject>());
-			if (found == null) return;
 			var ps = new Dictionary<int, List<int>>();
 			var ac = new Dictionary<int, List<bool>>();
-			for (int i = 0; i < found.Length; i++)
+			int scannedTracked = 0;
+			BattleSession sess = Aggregator.Session;
+			if (sess != null && sess.OrderedActors != null && sess.OrderedActors.Count > 0)
 			{
-				try
+				var actors = sess.OrderedActors;
+				for (int i = 0; i < actors.Count; i++)
 				{
-					BattleObject u = found[i] == null ? null : found[i].TryCast<BattleObject>();
-					if (u == null || GameRef.IsNull(u)) continue;
-					int team; try { team = (int)u.TeamType; } catch { continue; }
-					var abil = u.m_ability;
-					if (abil == null) continue;
-					for (int j = 0; j < abil.Count; j++)
-					{
-						try
-						{
-							var ab = abil[j]; if (ab == null) continue;
-							var d = ab.m_data; if (d == null) continue;
-							var tl = d.m_talents; if (tl == null) continue;
-							for (int k = 0; k < tl.Length; k++)
-							{
-								try
-								{
-									Talent tt = tl[k]; if (tt == null) continue;
-									TalentData td = null; try { td = tt.m_talentData; } catch { }
-									if (td == null) continue;
-									int ty = 0; try { ty = (int)td.TalentType; } catch { }
-									if (ty != 1060) continue;   // 1060 = 伤害代偿
-									int p0 = 0; try { p0 = td.GetParam(0); } catch { }
-									bool act = false;
-									try { var ic = tt.m_triggerCondition; if (ic != null) act = ic.Check(u, new Il2CppSystem.Nullable<int>()); } catch { }
-									List<int> lp; if (!ps.TryGetValue(team, out lp)) { lp = new List<int>(2); ps[team] = lp; }
-									List<bool> la; if (!ac.TryGetValue(team, out la)) { la = new List<bool>(2); ac[team] = la; }
-									lp.Add(p0); la.Add(act);
-								}
-								catch { Errors++; }
-							}
-						}
-						catch { Errors++; }
-					}
+					ActorStats a = actors[i];
+					if (a == null || a.Source == null || GameRef.IsNull(a.Source)) continue;
+					scannedTracked++;
+					ScanUnit(a.Source, ps, ac);
 				}
-				catch { Errors++; }
+			}
+			if (scannedTracked > 0)
+			{
+				TrackedScans++;
+			}
+			else
+			{
+				FallbackScans++;
+				Il2CppReferenceArray<UnityEngine.Object> found =
+					UnityEngine.Resources.FindObjectsOfTypeAll(Il2CppType.Of<BattleObject>());
+				if (found == null) return;
+				for (int i = 0; i < found.Length; i++)
+				{
+					try
+					{
+						BattleObject u = found[i] == null ? null : found[i].TryCast<BattleObject>();
+						if (u == null || GameRef.IsNull(u)) continue;
+						ScanUnit(u, ps, ac);
+					}
+					catch { Errors++; }
+				}
 			}
 			foreach (var kv in ps)
 			{
@@ -108,10 +103,50 @@ internal static class GivenShareRegistry
 		catch { Errors++; }
 	}
 
+	private static void ScanUnit(BattleObject u, Dictionary<int, List<int>> ps, Dictionary<int, List<bool>> ac)
+	{
+		try
+		{
+			int team; try { team = (int)u.TeamType; } catch { return; }
+			var abil = u.m_ability;
+			if (abil == null) return;
+			for (int j = 0; j < abil.Count; j++)
+			{
+				try
+				{
+					var ab = abil[j]; if (ab == null) continue;
+					var d = ab.m_data; if (d == null) continue;
+					var tl = d.m_talents; if (tl == null) continue;
+					for (int k = 0; k < tl.Length; k++)
+					{
+						try
+						{
+							Talent tt = tl[k]; if (tt == null) continue;
+							TalentData td = null; try { td = tt.m_talentData; } catch { }
+							if (td == null) continue;
+							int ty = 0; try { ty = (int)td.TalentType; } catch { }
+							if (ty != 1060) continue;   // 1060 = 伤害代偿
+							int p0 = 0; try { p0 = td.GetParam(0); } catch { }
+							bool act = false;
+							try { var ic = tt.m_triggerCondition; if (ic != null) act = ic.Check(u, new Il2CppSystem.Nullable<int>()); } catch { }
+							List<int> lp; if (!ps.TryGetValue(team, out lp)) { lp = new List<int>(2); ps[team] = lp; }
+							List<bool> la; if (!ac.TryGetValue(team, out la)) { la = new List<bool>(2); ac[team] = la; }
+							lp.Add(p0); la.Add(act);
+						}
+						catch { Errors++; }
+					}
+				}
+				catch { Errors++; }
+			}
+		}
+		catch { Errors++; }
+	}
+
 	internal static void Reset()
 	{
 		_hits = 0; _have = false;
 		_tierByTeam.Clear();
 		Scans = 0; Errors = 0;
+		TrackedScans = 0; FallbackScans = 0;
 	}
 }

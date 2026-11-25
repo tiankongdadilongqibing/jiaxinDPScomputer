@@ -509,6 +509,8 @@ internal static class GiveTalentRawProbe
 		  .Append(",\"chkError\":\"").Append(JsonText.Str(ChkError)).Append('"')
 		  .Append(",\"shareScans\":").Append(ShareScans)
 		  .Append(",\"shareErrors\":").Append(ShareErrors)
+		  .Append(",\"shareTrackedScans\":").Append(GivenShareRegistry.TrackedScans)
+		  .Append(",\"shareFallbackScans\":").Append(GivenShareRegistry.FallbackScans)
 		  .Append(",\"victims\":").Append(_victims.Count)
 		  .Append(",\"victimsDropped\":").Append(VictimsDropped)
 		  .Append(",\"variantsDropped\":").Append(VariantsDropped)

@@ -34,6 +34,7 @@
     <Compile Include="$(SrcRoot)\Model\BattleTime.cs" />
     <Compile Include="$(SrcRoot)\Model\BattleEvent.cs" />
     <Compile Include="$(SrcRoot)\Model\ActorStats.cs" />
+    <Compile Include="$(SrcRoot)\Model\ActorProfile.cs" />
     <Compile Include="$(SrcRoot)\Model\BattleSummary.cs" />
     <!-- R56: the battle identity (pure: no Unity, no file system). -->
     <Compile Include="$(SrcRoot)\Model\BattleRef.cs" />

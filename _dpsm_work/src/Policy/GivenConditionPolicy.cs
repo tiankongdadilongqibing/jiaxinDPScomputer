@@ -63,4 +63,16 @@ internal static class GivenConditionPolicy
 	{
 		return kind == "C";
 	}
+
+	/// <summary>R113 (1.7.63): whether a second granted entry with the SAME (type, value) in one hit
+	/// is a non-stacking duplicate copy. MEASURED across 70 v1.7.62 exports (35,473 hits):
+	///   * same give index (e.g. two allies granting 被伤害+10% with gi=1/1): 15,489 exact-fit when
+	///     BOTH multiply vs 872 if deduped => real stacked buffs, MUST fold (false);
+	///   * different give indices (e.g. weekly arena 被伤害-50% with gi=1/2): 33 exact-fit when both
+	///     multiply vs 3,895 exact-fit when deduped => duplicate copy, skip (true);
+	///   * unreadable give index (&lt; 0): fail-open => keep folding (false).</summary>
+	public static bool IsDuplicateCopy(int firstGiveIndex, int currentGiveIndex)
+	{
+		return firstGiveIndex >= 0 && currentGiveIndex >= 0 && firstGiveIndex != currentGiveIndex;
+	}
 }

@@ -53,7 +53,8 @@ internal static class SkillTimelineWriter
 	/// <param name="clockShift">How far the stamps were moved onto the game's own battle start (R71).</param>
 	public static void AppendJson(StringBuilder sb,
 		IList<SkillTimelineGroup> rows, IList<SkillTimelineAttempt> attempts,
-		int cmd, int skl, int tries, int foreign, int dropped, int droppedAttemptRows, double clockShift)
+		int cmd, int skl, int tries, int foreign, int dropped, int droppedAttemptRows, double clockShift,
+		IList<SkillTimelineGroup> enemyRows = null)
 	{
 		if (sb == null) return;
 		sb.Append("{\"schemaVersion\":\"").Append(SchemaVersion)
@@ -94,6 +95,19 @@ internal static class SkillTimelineWriter
 				  .Append("\",\"type\":").Append(a.Type.ToString(CultureInfo.InvariantCulture))
 				  .Append(",\"count\":").Append(a.Count.ToString(CultureInfo.InvariantCulture))
 				  .Append('}');
+			}
+		}
+		if (enemyRows != null && enemyRows.Count > 0)
+		{
+			sb.Append("],\"enemyRows\":[");
+			first = true;
+			for (int i = 0; i < enemyRows.Count; i++)
+			{
+				SkillTimelineGroup eg = enemyRows[i];
+				if (eg == null) continue;
+				if (!first) sb.Append(',');
+				first = false;
+				AppendRow(sb, eg);
 			}
 		}
 		sb.Append("]}");

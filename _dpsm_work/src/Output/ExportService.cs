@@ -123,14 +123,17 @@ public static class ExportService
 				Plugin.LogSource.LogWarning(emsg);
 				RuntimeLog.Write(emsg);
 			}
-			if (!WriteAtomic(file, json))
+			string sha;
+			if (!WriteAtomic(file, json, out sha))
 			{
 				string fmsg = $"[DpsMeter] Export FAILED (临时写入或发布失败,旧文件保持不变) -> {file}";
 				Plugin.LogSource.LogWarning(fmsg);
 				RuntimeLog.Write(fmsg);
 				return null;
 			}
-			string sha = FileSha256(file);
+			if (string.IsNullOrEmpty(sha)) sha = FileSha256(file);
+			if (!explicitTarget && s.Ref != null && !string.IsNullOrEmpty(s.Ref.Id) && _knownIds != null)
+				_knownIds.Add(s.Ref.Id);
 			// The identity now knows where its bytes are. Only a successful write may say so.
 			if (s.Ref != null && idErr.Length == 0) BattleRefRegistry.MarkExported(s.Ref, file, sha);
 			if (s.Ref != null)
@@ -254,15 +257,47 @@ public static class ExportService
 	}
 
 	/// <summary>R56 (plan §5.2 step 2): temp file in the SAME directory, then publish by replace/move, so
-	/// an interrupted export can never truncate the previous complete file. A destination that blocks the
-	/// atomic primitive falls back to an overwrite COPY -- the data is what matters, and the caller is
-	/// told truthfully whether the bytes landed.</summary>
-	private static bool WriteAtomic(string file, string json)
+	/// an interrupted export can never truncate the previous complete file. Encodes UTF-8 in 64 KB chunks
+	/// while computing SHA256 incrementally so a ~33 MB export avoids both an LOH byte[] copy and a full
+	/// disk re-read just to hash what was written.</summary>
+	private static bool WriteAtomic(string file, string json, out string sha256)
 	{
+		sha256 = "";
 		string tmp = file + ".tmp";
-		try { File.WriteAllText(tmp, json, new UTF8Encoding(false)); }
+		try
+		{
+			const int CharChunk = 16384;
+			var enc = new UTF8Encoding(false);
+			Encoder encoder = enc.GetEncoder();
+			char[] cbuf = new char[CharChunk];
+			byte[] bbuf = new byte[enc.GetMaxByteCount(CharChunk)];
+			using (var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(
+				System.Security.Cryptography.HashAlgorithmName.SHA256))
+			using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+			{
+				int pos = 0;
+				int total = json.Length;
+				while (pos < total)
+				{
+					int take = Math.Min(CharChunk, total - pos);
+					json.CopyTo(pos, cbuf, 0, take);
+					pos += take;
+					int bytes = encoder.GetBytes(cbuf, 0, take, bbuf, 0, pos >= total);
+					if (bytes > 0)
+					{
+						fs.Write(bbuf, 0, bytes);
+						hasher.AppendData(bbuf, 0, bytes);
+					}
+				}
+				byte[] h = hasher.GetHashAndReset();
+				var hsb = new StringBuilder(h.Length * 2);
+				for (int i = 0; i < h.Length; i++) hsb.Append(h[i].ToString("x2"));
+				sha256 = hsb.ToString();
+			}
+		}
 		catch
 		{
+			sha256 = "";
 			try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
 			return false;
 		}
@@ -422,6 +457,8 @@ public static class ExportService
 			sb.Append("}");
 			AppendRoster(sb, a);
 			AppendTalentTable(sb, a);
+			ActorProfileWriter.AppendSurvival(sb, a.Survival);
+			ActorProfileWriter.AppendProfile(sb, a.Profile);
 			sb.Append('}');
 		}
 		sb.Append(']');
@@ -558,6 +595,7 @@ public static class ExportService
 		  .Append(",\"sameGi\":").Append(CompositionProbe.GivenDupSameGi)
 		  .Append(",\"diffGi\":").Append(CompositionProbe.GivenDupDiffGi)
 		  .Append(",\"unreadGi\":").Append(CompositionProbe.GivenDupUnreadGi)
+		  .Append(",\"skipped\":").Append(CompositionProbe.GivenDupSkipped)
 		  .Append('}');
 		// 1.5.0 (B1): the deduplicated fact table every hit points into, plus its measured coverage.
 		FactStore.AppendJson(sb);
@@ -892,7 +930,8 @@ public static class ExportService
 			SkillTimelineWriter.AppendJson(sb, SkillTimelineProbe.Groups(), SkillTimelineProbe.AttemptSnapshot(),
 				SkillTimelineProbe.CommandEvents, SkillTimelineProbe.SkillCmdEvents, SkillTimelineProbe.AttemptEvents,
 				SkillTimelineProbe.ForeignTotal, SkillTimelineProbe.DroppedEvents,
-				SkillTimelineProbe.DroppedAttemptRows, SkillTimelineProbe.ClockOriginShift());
+				SkillTimelineProbe.DroppedAttemptRows, SkillTimelineProbe.ClockOriginShift(),
+				SkillTimelineProbe.EnemyGroups());
 		}
 		catch (System.Exception ex)
 		{

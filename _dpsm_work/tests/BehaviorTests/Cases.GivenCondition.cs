@@ -75,5 +75,17 @@ internal static partial class Cases
 		// fail-open: an unreadable kind gets NO substitution (never invent a reduction).
 		r.True("unreadable-kind-is-out-of-scope (fail-open)",
 		       !GivenConditionPolicy.SubstitutionAppliesTo(null) && !GivenConditionPolicy.SubstitutionAppliesTo("?"));
+
+		r.Group("policy/given-dup-copy");
+		// R113 (1.7.63): measured across 70 v1.7.62 exports (35,473 hits).
+		// Same give index (gi=1/1, e.g. two allies granting 被伤害+10%): MUST stack (not a duplicate).
+		// Different give indices (gi=1/2, e.g. weekly arena 被伤害-50%): non-stacking duplicate copy (skip).
+		// Unreadable give index (< 0): fail-open (never drop a copy we cannot prove is a duplicate).
+		r.True("same-give-index-still-stacks", !GivenConditionPolicy.IsDuplicateCopy(1, 1));
+		r.True("different-give-index-is-a-duplicate-copy", GivenConditionPolicy.IsDuplicateCopy(1, 2));
+		r.True("reverse-different-give-index-is-a-duplicate-copy", GivenConditionPolicy.IsDuplicateCopy(2, 1));
+		r.True("unreadable-first-give-index-is-fail-open", !GivenConditionPolicy.IsDuplicateCopy(-1, 2));
+		r.True("unreadable-current-give-index-is-fail-open", !GivenConditionPolicy.IsDuplicateCopy(1, -1));
+		r.True("both-unreadable-give-indices-are-fail-open", !GivenConditionPolicy.IsDuplicateCopy(-1, -1));
 	}
 }

@@ -512,6 +512,24 @@ public static partial class CompositionProbe
 							continue;
 						}
 					}
+					// R113 (1.7.63): read give index and skip duplicate copies with a DIFFERENT give index
+					// BEFORE giver resolution so GiverResolved+GiverNull+GiverErrors == GivenApplied+GivenCancelled
+					// stays exact. Same-gi copies (e.g. two allies' 被伤害+10% gi=1/1) and unreadable indices
+					// (-1, fail-open) proceed normally and keep stacking.
+					int gi = -1;
+					try { gi = t.GetGiveIndex(); } catch { }
+					int firstGi;
+					bool hasFirstGi = appliedCopies.TryGetValue(tkey, out firstGi);
+					if (hasFirstGi && GivenConditionOn && GivenConditionPolicy.IsDuplicateCopy(firstGi, gi))
+					{
+						if (measure)
+						{
+							dupThisHit = true;
+							GivenDupDiffGi++;
+							GivenDupSkipped++;
+						}
+						continue;
+					}
 					// 1.3.6/1.3.8: a granted modifier that the composition's own cross-unit rule path is
 					// responsible for must NOT be added again. Measured 2026-10-03 on battle_...132600:
 					// without this, 39.1% of all hits landed on residual 1/1.15^5 and another 24.8% on
@@ -559,6 +577,17 @@ public static partial class CompositionProbe
 							continue;
 						}
 					}
+					if (hasFirstGi)
+					{
+						if (measure)
+						{
+							dupThisHit = true;
+							if (gi < 0 || firstGi < 0) GivenDupUnreadGi++;
+							else if (gi == firstGi) GivenDupSameGi++;
+							else GivenDupDiffGi++;
+						}
+					}
+					else appliedCopies[tkey] = gi;
 					// 1.7.9: ONE decision for both halves of the rule. Before this, the caller's General/GivenTalent
 					// switch suppressed only `vicMod *= gv` here, while this function still registered a
 					// kind="given" fold step and incremented both applied counters. With the switch OFF an export
@@ -571,37 +600,15 @@ public static partial class CompositionProbe
 						mult *= f;
 						applied++;
 						if (measure) GivenApplied++;
-						// R113 probe: the granted entry's own identity, carried on the fold step so the next
-						// session's export can decide the dedupe key from DATA instead of from this comment.
-						// Read in its own guards: a failed read leaves the key at "unreadable" (-1 / 0), it
-						// never changes the arithmetic above.
-						int gi = -1;
 						string gcond = null;
 						long gtptr = 0, gtdptr = 0;
-						if (measure || ctx != null)
-						{
-							try { gi = t.GetGiveIndex(); } catch { }
-							try { gtptr = t.Pointer.ToInt64(); } catch { }
-						}
 						if (ctx != null)
 						{
+							try { gtptr = t.Pointer.ToInt64(); } catch { }
 							try { if (td != null) gtdptr = td.Pointer.ToInt64(); } catch { }
 							gcond = GivenCondText(t, gtptr);
 							ctx.Add("vic", "given", grantedOrigin, f, grantedLabel, byUnit,
 								gi, gcond, gtptr, gtdptr);
-						}
-						if (measure)
-						{
-							// Same (type, value) applied twice in ONE hit: the shape the arena rule produces.
-							int firstGi;
-							if (appliedCopies.TryGetValue(tkey, out firstGi))
-							{
-								dupThisHit = true;
-								if (gi < 0 || firstGi < 0) GivenDupUnreadGi++;
-								else if (gi == firstGi) GivenDupSameGi++;
-								else GivenDupDiffGi++;
-							}
-							else appliedCopies[tkey] = gi;
 						}
 					}
 					if (sb.Length > 0) sb.Append('、');
@@ -709,6 +716,8 @@ public static partial class CompositionProbe
 	internal static int GivenDupDiffGi;
 	/// <summary>Duplicate hits where at least one give index could not be read (0 = unreadable).</summary>
 	internal static int GivenDupUnreadGi;
+	/// <summary>R113 (1.7.63): duplicate granted entries skipped because firstGi != gi (non-stacking copy).</summary>
+	internal static int GivenDupSkipped;
 
 
 	/// <summary>1.3.6: granted entries dropped because this hit's global-rule path already counted them.</summary>
@@ -824,6 +833,7 @@ public static partial class CompositionProbe
 		GivenDupSameGi = 0;
 		GivenDupDiffGi = 0;
 		GivenDupUnreadGi = 0;
+		GivenDupSkipped = 0;
 		_givenCondCache.Clear();
 		GivenShareRegistry.Reset();
 		GiverResolved = 0;

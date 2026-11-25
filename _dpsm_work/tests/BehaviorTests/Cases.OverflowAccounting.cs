@@ -25,10 +25,14 @@ internal static partial class Cases
 			OverflowAccountingPolicy.Landed(576015, 76015), 500000);
 		r.True("an-oversized-hit-is-oversized", OverflowAccountingPolicy.IsOversized(76015));
 		r.True("a-hit-with-no-overflow-is-not-oversized", !OverflowAccountingPolicy.IsOversized(0));
-		// TODAY's published number, pinned: it is the overflow. The fix flips THIS expectation, and that is
-		// the only place the change can hide.
-		r.Eq("today-the-published-amount-is-the-overflow",
-			OverflowAccountingPolicy.Published(576015, 76015), 76015);
+		// R114 fix (1.7.63): an oversized hit now publishes Landed = nominal - overflow (500,000),
+		// not the raw overflow return (76,015).
+		r.Eq("an-oversized-hit-publishes-nominal-minus-the-overflow",
+			OverflowAccountingPolicy.Published(576015, 76015), 500000);
+		r.Eq("a-withheld-hit-publishes-zero",
+			OverflowAccountingPolicy.Published(500000, 500000), 0);
+		r.Eq("published-never-goes-negative",
+			OverflowAccountingPolicy.Published(1000, 4000), 0);
 
 		// ---- the same battle's ordinary hit -------------------------------------------------------
 		// 397,575 with no overflow: published, nominal and landed coincide, which is why the defect is
@@ -57,6 +61,23 @@ internal static partial class Cases
 		// ---- floor ---------------------------------------------------------------------------------
 		// A return above the nominal (a fully withheld hit) must not produce a negative "landed".
 		r.Eq("landed-never-goes-negative", OverflowAccountingPolicy.Landed(1000, 4000), 0);
+
+		// ---- R116 (1.7.64): legacy counterfactual + post-hit heal/revive corroboration ------------
+		r.Eq("legacy-published-returns-overflow-on-oversized-hit",
+			OverflowAccountingPolicy.LegacyPublished(576015, 76015), 76015);
+		r.Eq("legacy-published-returns-nominal-when-hit-fits",
+			OverflowAccountingPolicy.LegacyPublished(397575, 0), 397575);
+		r.True("life-after-above-before-counts-as-healed",
+			OverflowAccountingPolicy.LifeHealedAfter(10000, 50000));
+		r.True("life-after-at-or-below-before-is-not-healed",
+			!OverflowAccountingPolicy.LifeHealedAfter(10000, 10000)
+			&& !OverflowAccountingPolicy.LifeHealedAfter(10000, 0));
+		r.True("oversized-hit-with-instant-heal-corroborates-when-landed-equals-life-before",
+			OverflowAccountingPolicy.CorroboratesOversized(10000, 50000, 15000, 5000));
+		r.True("oversized-hit-with-instant-heal-mismatches-when-landed-differs-from-life-before",
+			!OverflowAccountingPolicy.CorroboratesOversized(10000, 50000, 15000, 7000));
+		r.True("oversized-hit-on-fixed-pool-object-still-fails-corroboration",
+			!OverflowAccountingPolicy.CorroboratesOversized(500000, 500000, 576015, 76015));
 
 		// ---- R113 probe: the granted step's identity, as it reaches the export ---------------------
 		// The dedupe key for the duplicate 被伤害-50% can only be decided from these bytes, so the writer

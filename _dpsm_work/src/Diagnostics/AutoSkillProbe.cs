@@ -296,6 +296,16 @@ internal static class AutoSkillProbe
 			if (!CharacterInfo.IsAlly(player))
 			{
 				SkillTimelineProbe.NoteForeign(player, "cmd", index);
+				// P2: keep the ally F4 panel & `rows[]` untouched (R70), while capturing verified enemy
+				// auto-skill activations in the separate `enemyRows[]` list for PvP/mirror timeline analysis.
+				try
+				{
+					string enemyResolvedBy;
+					Skill esk = ResolveCommandSkill(player, index, out enemyResolvedBy);
+					if (esk != null && SkillActivationPolicy.IsActivation(StatusName(esk)))
+						SkillTimelineProbe.NoteEnemyCommandActivation(player, esk, CoolSeconds(esk));
+				}
+				catch { }
 				return;
 			}
 			string resolvedBy;

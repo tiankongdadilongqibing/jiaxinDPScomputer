@@ -11,18 +11,33 @@ case to fail. Three rules make it a real check rather than a ritual:
   3. `comment-only-control` changes PROSE only and must leave the suite GREEN, which is what proves the
      red results come from behaviour and not from "we rebuilt something".
 
-Usage: python negative_control.py [--list] [--only NAME]... [--selftest] [--keep]
+Usage: python negative_control.py [--list] [--only NAME]... [--changed] [--workers N] [--selftest] [--keep]
 ASCII-only stdout (GBK console).
 """
 from __future__ import print_function
-import argparse, io, os, re, shutil, subprocess, sys, tempfile
+import argparse, concurrent.futures, io, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 SRC = os.path.join(HERE, "..", "src")
 PROJ = os.path.join(HERE, "BehaviorTests", "BehaviorTests.csproj")
 EXE = os.path.join(HERE, "BehaviorTests", "bin", "Release", "net6.0", "BehaviorTests.exe")
-DOTNET = r"D:\dmmplayer\dotnet-sdk6\dotnet.exe"
+
+
+def _find_dotnet():
+    cands = [os.environ.get("DPSM_DOTNET"), r"D:\dmmplayer\dotnet-sdk6\dotnet.exe", shutil.which("dotnet")]
+    for cand in cands:
+        if not cand or not os.path.isfile(cand):
+            continue
+        if os.path.isdir(os.path.join(os.path.dirname(cand), "sdk")):
+            return cand
+    for cand in cands:
+        if cand and os.path.isfile(cand):
+            return cand
+    return r"D:\dmmplayer\dotnet-sdk6\dotnet.exe"
+
+
+DOTNET = _find_dotnet()
 
 MUTATIONS = [
     dict(name="clock-paused-fills-combat", file="Model/BattleSession.cs",
@@ -1641,57 +1656,109 @@ MUTATIONS = [
          find="\t\treturn nominal > 0 && result >= nominal;",
          repl="\t\treturn false;",
          expect="policy/overflow-accounting/a-return-at-or-above-the-nominal-is-withheld"),
-    dict(name="overflow-published-ignores-the-overflow", file="Policy/OverflowAccountingPolicy.cs",
-         find="\t\treturn result > 0 ? result : nominal;",
-         repl="\t\treturn nominal;",
-         expect="policy/overflow-accounting/today-the-published-amount-is-the-overflow"),
+    dict(name="overflow-published-returns-raw-overflow", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\treturn result > 0 ? Landed(nominal, result) : nominal;",
+         repl="\t\treturn result > 0 ? result : nominal;",
+         expect="policy/overflow-accounting/an-oversized-hit-publishes-nominal-minus-the-overflow"),
+    # R113 fix (1.7.63): dedupe duplicate granted copies across different give indices while keeping
+    # same-gi stacking and unreadable-gi fail-open.
+    dict(name="given-dup-copy-skips-same-gi", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn firstGiveIndex >= 0 && currentGiveIndex >= 0 && firstGiveIndex != currentGiveIndex;",
+         repl="\t\treturn firstGiveIndex >= 0 && currentGiveIndex >= 0;",
+         expect="policy/given-dup-copy/same-give-index-still-stacks"),
+    dict(name="given-dup-copy-never-skips-diff-gi", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn firstGiveIndex >= 0 && currentGiveIndex >= 0 && firstGiveIndex != currentGiveIndex;",
+         repl="\t\treturn false;",
+         expect="policy/given-dup-copy/different-give-index-is-a-duplicate-copy"),
+    dict(name="given-dup-copy-drops-unreadable-gi", file="Policy/GivenConditionPolicy.cs",
+         find="\t\treturn firstGiveIndex >= 0 && currentGiveIndex >= 0 && firstGiveIndex != currentGiveIndex;",
+         repl="\t\treturn firstGiveIndex != currentGiveIndex;",
+         expect="policy/given-dup-copy/unreadable-first-give-index-is-fail-open"),
     # R113: the granted step's probe keys are the ONLY place the duplicate 被伤害-50% key can come from, so
     # deleting them has to redden the case that pins the bytes rather than silently shipping a shapeless row.
     dict(name="giventstep-without-its-copy-identity", file="Model/FoldStep.cs",
          find="\t\tif (GiveIndex >= 0) sb.Append(\",\\\"gi\\\":\").Append(GiveIndex);",
          repl="\t\tif (false) sb.Append(\",\\\"gi\\\":\").Append(GiveIndex);",
          expect="model/fold-step/a-given-step-carries-its-copy-index-condition-and-identity"),
+    # P2 (build & survival snapshot): survival state transitions & JSON writer escaping must not drift.
+    dict(name="actor-survival-overwrites-first-death-time", file="Model/ActorProfile.cs",
+         find="\t\t\tif (s.FirstDeathTime < 0.0)\n\t\t\t\ts.FirstDeathTime = activeSeconds < 0.0 ? 0.0 : activeSeconds;",
+         repl="\t\t\tif (true)\n\t\t\t\ts.FirstDeathTime = activeSeconds < 0.0 ? 0.0 : activeSeconds;",
+         expect="policy/actor-survival/revive-and-second-death-increments-count-keeps-first-time"),
+    dict(name="actor-survival-counts-every-dead-frame", file="Model/ActorProfile.cs",
+         find="\t\tif (deadNow && !s.CurrentlyDead)",
+         repl="\t\tif (deadNow)",
+         expect="policy/actor-survival/zero-life-stamps-first-death-time-once"),
+    dict(name="actor-profile-writer-skips-equip-escaping", file="Model/ActorProfile.cs",
+         find="\t\t\t  .Append(\",\\\"name\\\":\\\"\").Append(JsonText.Str(eq.Name ?? \"\")).Append('\"')",
+         repl="\t\t\t  .Append(\",\\\"name\\\":\\\"\").Append(eq.Name ?? \"\").Append('\"')",
+         expect="export/actor-profile/profile-json-round-trips-stats-and-equips"),
+    dict(name="actor-profile-writer-skips-skill-desc-escaping", file="Model/ActorProfile.cs",
+         find="\t\t\t\tsb.Append(\",\\\"desc\\\":\\\"\").Append(JsonText.Str(sk.Desc ?? \"\")).Append(\"\\\"}\");",
+         repl="\t\t\t\tsb.Append(\",\\\"desc\\\":\\\"\").Append(sk.Desc ?? \"\").Append(\"\\\"}\");",
+         expect="export/actor-profile/profile-json-round-trips-skill-kit-and-escapes-desc"),
+    dict(name="skilltimeline-writer-drops-enemy-rows", file="Output/SkillTimelineWriter.cs",
+         find="\t\tif (enemyRows != null && enemyRows.Count > 0)",
+         repl="\t\tif (false)",
+         expect="export/actor-profile/skilltimeline-emits-and-escapes-enemy-rows-when-present"),
+    # R116 (1.7.64): legacy counterfactual + post-hit heal/revive corroboration must not drift.
+    dict(name="overflow-legacy-published-returns-landed", file="Policy/OverflowAccountingPolicy.cs",
+         find="\tpublic static long LegacyPublished(int nominal, int result)\n\t{\n\t\treturn result > 0 ? result : nominal;\n\t}",
+         repl="\tpublic static long LegacyPublished(int nominal, int result)\n\t{\n\t\treturn result > 0 ? Landed(nominal, result) : nominal;\n\t}",
+         expect="policy/overflow-accounting/legacy-published-returns-overflow-on-oversized-hit"),
+    dict(name="overflow-life-healed-treats-equal-as-healed", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\treturn lifeAfter > lifeBefore;",
+         repl="\t\treturn lifeAfter >= lifeBefore;",
+         expect="policy/overflow-accounting/life-after-at-or-below-before-is-not-healed"),
+    dict(name="overflow-corroborates-oversized-ignores-instant-heal", file="Policy/OverflowAccountingPolicy.cs",
+         find="\t\tif (LifeHealedAfter(lifeBefore, lifeAfter))\n\t\t\treturn lifeBefore >= 0 && Landed(nominal, result) == lifeBefore;",
+         repl="\t\tif (false)\n\t\t\treturn lifeBefore >= 0 && Landed(nominal, result) == lifeBefore;",
+         expect="policy/overflow-accounting/oversized-hit-with-instant-heal-corroborates-when-landed-equals-life-before"),
 ]
 
-def build_and_run(srcroot):
-    """Returns (build_ok, exit_code, stdout). Child output goes to a FILE, never through a pipe."""
-    logdir = tempfile.mkdtemp(prefix="negctl_")
-    bl = os.path.join(logdir, "build.txt")
-    rl = os.path.join(logdir, "run.txt")
+def _bump_mtime(path, min_ts=None):
+    st = os.stat(path)
+    nxt = max(time.time(), st.st_mtime, (min_ts or 0.0)) + 2.0
+    os.utime(path, (nxt, nxt))
+    return nxt
+
+
+def _build_and_run_isolated(proj_path, srcroot, no_restore):
+    pdir = os.path.dirname(proj_path)
+    bl = os.path.join(pdir, "build.txt")
+    rl = os.path.join(pdir, "run.txt")
+    # R116: disable MSBuild node reuse (`-nr:false`) so worker processes don't leak persistent
+    # MSBuild nodes, while keeping Roslyn shared compilation for fast (~90s) 354-mutant throughput.
+    cmd = [
+        DOTNET, "build", proj_path, "-c", "Release", "-v", "quiet",
+        "-nr:false",
+        "-p:SrcRoot=" + srcroot,
+    ]
+    if no_restore:
+        cmd.append("--no-restore")
     with io.open(bl, "w", encoding="utf-8") as fh:
-        rc = subprocess.call([DOTNET, "build", PROJ, "-c", "Release", "-t:Rebuild", "-v", "quiet",
-                              "-p:SrcRoot=" + srcroot], cwd=HERE, stdout=fh, stderr=subprocess.STDOUT)
+        rc = subprocess.call(cmd, cwd=pdir, stdout=fh, stderr=subprocess.STDOUT)
     if rc != 0:
         return False, -1, io.open(bl, encoding="utf-8", errors="replace").read()
+    exe = os.path.join(pdir, "bin", "Release", "net6.0", "BehaviorTests.exe")
     with io.open(rl, "w", encoding="utf-8") as fh:
-        code = subprocess.call([EXE, "--quiet"], cwd=HERE, stdout=fh, stderr=subprocess.STDOUT)
+        code = subprocess.call([exe, "--quiet"], cwd=pdir, stdout=fh, stderr=subprocess.STDOUT)
     return True, code, io.open(rl, encoding="utf-8", errors="replace").read()
 
 
-def apply_mutation(tmp, mut):
-    """Copy src/ once per run, replace EXACTLY one occurrence. Returns (srcroot, applied, detail)."""
-    if os.path.isdir(tmp):
-        shutil.rmtree(tmp)
-    shutil.copytree(SRC, tmp, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-    p = os.path.join(tmp, mut["file"].replace("/", os.sep))
-    if not os.path.isfile(p):
-        return tmp, False, "mutation target missing: " + mut["file"]
-    t = io.open(p, encoding="utf-8").read()
-    n = t.count(mut["find"])
-    if n != 1:
-        return tmp, False, "find text occurs %d times (need exactly 1)" % n
-    io.open(p, "w", encoding="utf-8").write(t.replace(mut["find"], mut["repl"]))
-    return tmp, True, "replaced 1 occurrence in " + mut["file"]
+def _persist_build_log(mut_name, out):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", mut_name)
+    path = os.path.join(tempfile.gettempdir(), "dpsm_negctl_builderr_%s_%d.log" % (safe, os.getpid()))
+    try:
+        io.open(path, "w", encoding="utf-8").write(out or "")
+        return path
+    except Exception:
+        return None
 
 
-def one(mut, keep):
-    tmp = os.path.join(tempfile.gettempdir(), "dpsm_negctl_" + re.sub(r"[^A-Za-z0-9_.-]", "_", mut["name"]))
-    srcroot, applied, detail = apply_mutation(tmp, mut)
-    if not applied:
-        print("  [FAIL] %-32s %s" % (mut["name"], detail))
-        return 1
-    ok, code, out = build_and_run(srcroot)
+def _eval_verdict(mut, detail, ok, code, out, build_log_path=None):
     expect = mut.get("expect")
+    lines = []
     # R52 FIX. Every branch used to print and then fall through to "return 0", so the summary line
     # ("N failure(s) of M") only ever counted a mutation that failed to APPLY, and the pipeline's exit
     # code said "clean" while the transcript said "did not bite". A gate whose counter cannot see its own
@@ -1699,40 +1766,156 @@ def one(mut, keep):
     # --selftest proves it with a mutation that applies, compiles and changes nothing.
     verdict = 0
     if not ok:
-        print("  [FAIL] %-32s build FAILED against the mutated copy (a mutant must still compile)" % mut["name"])
-        print("         " + " | ".join(out.strip().splitlines()[-3:])[:200])
+        # R116: report build errors with their own tag (`[BUILD-ERR]`) and preserved log path so an
+        # infrastructure/compiler failure is never confused with a mutation that failed to bite.
+        lines.append("  [BUILD-ERR] %-27s build FAILED against the mutated copy (a mutant must still compile)" % mut["name"])
+        tail = " | ".join(out.strip().splitlines()[-3:])[:200]
+        if tail:
+            lines.append("         " + tail)
+        if build_log_path:
+            lines.append("         log=" + build_log_path)
         verdict = 1
     elif expect is None:
         if code == 0:
-            print("  [PASS] %-32s prose-only mutation stays GREEN (%s)" % (mut["name"], detail))
+            lines.append("  [PASS] %-32s prose-only mutation stays GREEN (%s)" % (mut["name"], detail))
         else:
-            print("  [FAIL] %-32s prose-only mutation turned the suite RED (the suite is not reading behaviour)" % mut["name"])
-            print("         " + " | ".join(l for l in out.splitlines() if l.startswith("FAIL"))[:300])
+            lines.append("  [FAIL] %-32s prose-only mutation turned the suite RED (the suite is not reading behaviour)" % mut["name"])
+            lines.append("         " + " | ".join(l for l in out.splitlines() if l.startswith("FAIL"))[:300])
             verdict = 1
     else:
         reds = [l for l in out.splitlines() if l.startswith("FAIL ")]
         hit = any(("FAIL " + expect) in l for l in reds)
         if code != 0 and hit:
-            print("  [PASS] %-32s -> %s went red" % (mut["name"], expect))
+            lines.append("  [PASS] %-32s -> %s went red" % (mut["name"], expect))
         elif code == 0:
-            print("  [FAIL] %-32s suite stayed GREEN; %s did not bite" % (mut["name"], expect))
+            lines.append("  [FAIL] %-32s suite stayed GREEN; %s did not bite" % (mut["name"], expect))
             verdict = 1
         else:
-            print("  [FAIL] %-32s went red on the WRONG case (wanted %s)" % (mut["name"], expect))
-            print("         reds: " + " | ".join(reds)[:300])
+            lines.append("  [FAIL] %-32s went red on the WRONG case (wanted %s)" % (mut["name"], expect))
+            lines.append("         reds: " + " | ".join(reds)[:300])
             verdict = 1
     m = re.search(r"behavior tests: cases=(\d+) failed=(\d+) pinned=(\d+)", out)
     if m:
-        print("         cases=%s failed=%s pinned=%s" % (m.group(1), m.group(2), m.group(3)))
-    if not keep:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return verdict
+        lines.append("         cases=%s failed=%s pinned=%s" % (m.group(1), m.group(2), m.group(3)))
+    return verdict, lines
+
+
+def _run_worker_batch(args):
+    """Run a slice of mutations inside ONE isolated workspace (one src+test copy + incremental builds)."""
+    worker_dir, indexed_muts, keep = args
+    src_copy = os.path.join(worker_dir, "src")
+    bt_src = os.path.dirname(PROJ)
+    bt_copy = os.path.join(worker_dir, "BehaviorTests")
+    proj_copy = os.path.join(bt_copy, "BehaviorTests.csproj")
+    results = []
+    try:
+        if os.path.isdir(worker_dir):
+            shutil.rmtree(worker_dir, ignore_errors=True)
+        os.makedirs(worker_dir)
+        # R116: use `shutil.copy` (NOT `copy2`) so copied temp sources receive fresh mtime=now.
+        # Preserving old source mtimes (months old) caused Windows %TEMP% cleaners to sweep
+        # .cs files out from under long-running workers mid-batch (CSC error CS2001).
+        shutil.copytree(SRC, src_copy, copy_function=shutil.copy, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+        shutil.copytree(bt_src, bt_copy, copy_function=shutil.copy, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
+        # Warm build once (performs restore into this worker's isolated BehaviorTests/obj)
+        warm_cmd = [
+            DOTNET, "build", proj_copy, "-c", "Release", "-v", "quiet",
+            "-nr:false",
+            "-p:SrcRoot=" + src_copy,
+        ]
+        warm_log = os.path.join(bt_copy, "warm.txt")
+        with io.open(warm_log, "w", encoding="utf-8") as fh:
+            warm_rc = subprocess.call(warm_cmd, cwd=bt_copy, stdout=fh, stderr=subprocess.STDOUT)
+        warmed = (warm_rc == 0)
+        ts_floor = time.time()
+        for idx, mut in indexed_muts:
+            rel_path = mut["file"].replace("/", os.sep)
+            orig_p = os.path.join(SRC, rel_path)
+            work_p = os.path.join(src_copy, rel_path)
+            if not os.path.isfile(orig_p) or not os.path.isfile(work_p):
+                results.append((idx, 1, ["  [FAIL] %-32s mutation target missing: %s" % (mut["name"], mut["file"])]))
+                continue
+            orig_text = io.open(orig_p, encoding="utf-8").read()
+            n = orig_text.count(mut["find"])
+            if n != 1:
+                results.append((idx, 1, ["  [FAIL] %-32s find text occurs %d times (need exactly 1)" % (mut["name"], n)]))
+                continue
+            detail = "replaced 1 occurrence in " + mut["file"]
+            io.open(work_p, "w", encoding="utf-8", newline="").write(orig_text.replace(mut["find"], mut["repl"]))
+            ts_floor = _bump_mtime(work_p, ts_floor)
+            ok, code, out = _build_and_run_isolated(proj_copy, src_copy, no_restore=warmed)
+            # R116: if an incremental build fails (e.g. transient file/restore hiccup), retry once with full restore
+            # before classifying as [BUILD-ERR], and persist the failing log so root cause is never lost.
+            if not ok:
+                time.sleep(0.2)
+                ok, code, out = _build_and_run_isolated(proj_copy, src_copy, no_restore=False)
+            log_path = _persist_build_log(mut["name"], out) if not ok else None
+            verdict, lines = _eval_verdict(mut, detail, ok, code, out, build_log_path=log_path)
+            results.append((idx, verdict, lines))
+            if not keep:
+                io.open(work_p, "w", encoding="utf-8", newline="").write(orig_text)
+                ts_floor = _bump_mtime(work_p, ts_floor)
+    finally:
+        if not keep:
+            shutil.rmtree(worker_dir, ignore_errors=True)
+    return results
+
+
+def _changed_src_files():
+    """Return set of src-relative posix paths changed in git working tree/index."""
+    out = set()
+    try:
+        raw = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, stderr=subprocess.STDOUT)
+        for line in raw.decode("utf-8", "replace").splitlines():
+            p = line[3:].strip().replace("\\", "/")
+            if " -> " in p:
+                p = p.split(" -> ", 1)[1].strip()
+            if p.startswith("_dpsm_work/src/"):
+                out.add(p[len("_dpsm_work/src/"):])
+    except Exception:
+        pass
+    return out
+
+
+def run_batch(picks, workers, keep):
+    if not picks:
+        return 0
+    n_workers = max(1, min(workers, len(picks)))
+    if keep:
+        n_workers = 1
+    pid = os.getpid()
+    buckets = [[] for _ in range(n_workers)]
+    for idx, mut in enumerate(picks):
+        buckets[idx % n_workers].append((idx, mut))
+    jobs = [
+        (os.path.join(tempfile.gettempdir(), "dpsm_negctl_w%d_%d" % (pid, w)), buckets[w], keep)
+        for w in range(n_workers)
+    ]
+    all_res = []
+    if n_workers == 1:
+        all_res.extend(_run_worker_batch(jobs[0]))
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+            for chunk in pool.map(_run_worker_batch, jobs):
+                all_res.extend(chunk)
+    all_res.sort(key=lambda x: x[0])
+    bad = 0
+    for _idx, verdict, lines in all_res:
+        for l in lines:
+            print(l)
+        bad += verdict
+    return bad
 
 
 def main():
+    default_workers = max(1, min(os.cpu_count() or 4, 6))
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--only", action="append", default=[])
+    ap.add_argument("--changed", action="store_true",
+                    help="run only mutations targeting src files modified in git status")
+    ap.add_argument("--workers", type=int, default=default_workers,
+                    help="parallel worker processes (default: %d)" % default_workers)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--selftest", action="store_true", help="prove the driver itself can say no")
     a = ap.parse_args()
@@ -1760,10 +1943,10 @@ def main():
         print("negative-control driver selftest (3 case(s)):")
         cases = [
             ("a mutation whose find text does not match is a DRIVER failure",
-             one(bogus, a.keep) == 1),
-            ("a prose-only mutation stays GREEN", one(sel[0], a.keep) == 0),
+             run_batch([bogus], 1, a.keep) == 1),
+            ("a prose-only mutation stays GREEN", run_batch([sel[0]], 1, a.keep) == 0),
             ("a mutation that applies but does not bite is COUNTED as a failure",
-             one(noop, a.keep) == 1),
+             run_batch([noop], 1, a.keep) == 1),
         ]
         bad = 0
         for label, ok in cases:
@@ -1773,18 +1956,20 @@ def main():
         print("driver selftest: %d case(s), %d failed" % (len(cases), bad))
         return 1 if bad else 0
     picks = [m for m in MUTATIONS if not a.only or m["name"] in a.only]
+    if a.changed:
+        changed = _changed_src_files()
+        picks = [m for m in picks if m["file"] in changed or m["name"] == "comment-only-control"]
+        print("negative control (--changed): %d modified src file(s) -> %d mutation(s)"
+              % (len(changed), len(picks)))
     if not picks:
-        print("BLOCK: --only matched no mutation")
+        print("BLOCK: --only/--changed matched no mutation")
         return 1
-    print("negative control: %d mutation(s), temp copies of src (the real sources are never modified)" % len(picks))
-    bad = 0
-    for m in picks:
-        bad += one(m, a.keep)
-    print("negative control: %d failure(s) of %d" % (bad, len(picks)))
-    # Leave the tree consistent: the mutant builds overwrite bin/, so rebuild once against the REAL src.
-    with io.open(os.path.join(tempfile.gettempdir(), "negctl_final_build.txt"), "w", encoding="utf-8") as fh:
-        subprocess.call([DOTNET, "build", PROJ, "-c", "Release", "-t:Rebuild", "-v", "quiet"],
-                        cwd=HERE, stdout=fh, stderr=subprocess.STDOUT)
+    t0 = time.time()
+    n_workers = max(1, min(a.workers, len(picks)))
+    print("negative control: %d mutation(s), %d worker(s), isolated temp copies of src (the real sources are never modified)"
+          % (len(picks), n_workers))
+    bad = run_batch(picks, n_workers, a.keep)
+    print("negative control: %d failure(s) of %d (%.1fs)" % (bad, len(picks), time.time() - t0))
     return 1 if bad else 0
 
 

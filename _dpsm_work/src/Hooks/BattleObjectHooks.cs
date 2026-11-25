@@ -58,7 +58,10 @@ public static class DamageHook
 	{
 		try
 		{
-			int damage = (__result > 0) ? __result : __0;
+			// R114 fix (1.7.63): __result > 0 is the OVERFLOW beyond remaining Life (R76 law), so
+			// the settled damage is Landed(__0, __result) = max(0, nominal - overflow), while __0
+			// stays the game's nominal figure. See Policy/OverflowAccountingPolicy.Published.
+			int damage = (int)OverflowAccountingPolicy.Published(__0, __result);
 			Aggregator.RecordDamage(__instance, __1, __2, damage, __0);
 		}
 		catch { }

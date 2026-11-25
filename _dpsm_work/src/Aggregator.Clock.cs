@@ -491,15 +491,21 @@ public static partial class Aggregator
 			if (sec < 0) return;
 			foreach (var a in Session.OrderedActors)
 			{
-				if (!CharacterInfo.IsAllyTeam(a.Team)) continue;
 				BattleObject src = a.Source;
 				if (GameRef.IsNull(src)) continue;
+				if (a.Profile == null) ActorProfileProbe.TryCapture(a);
 				try
 				{
 					int life = src.Life;
 					int max = src.MaxLife;
-					float pct = max > 0 ? Mathf.Clamp01((float)life / max) * 100f : 100f;
-					a.AddHpPct(sec, pct);
+					bool dead = false;
+					try { dead = src.IsDead || src.IsLost; } catch { }
+					ActorSurvivalPolicy.RecordSample(a.Survival, dead, life, max, Session.ActiveSeconds);
+					if (CharacterInfo.IsAllyTeam(a.Team))
+					{
+						float pct = max > 0 ? Mathf.Clamp01((float)life / max) * 100f : 100f;
+						a.AddHpPct(sec, pct);
+					}
 				}
 				catch { }
 			}

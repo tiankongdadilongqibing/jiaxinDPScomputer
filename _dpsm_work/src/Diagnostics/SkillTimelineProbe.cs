@@ -62,6 +62,10 @@ internal static class SkillTimelineProbe
 
 	private static readonly object Gate = new object();
 	private static readonly List<SkillTimelineEvent> Events = new List<SkillTimelineEvent>();
+	/// <summary>P2: enemy/non-ally Player activations stored in a SEPARATE bounded list so the F4 panel
+	/// and `skillTimeline.rows[]` remain strictly ally-only (R70), while PvP / mirror-match exports can
+	/// still align enemy OverSkill &amp; AutoSkill casts side by side in `skillTimeline.enemyRows[]`.</summary>
+	private static readonly List<SkillTimelineEvent> EnemyEvents = new List<SkillTimelineEvent>();
 
 	/// <summary>R69: per (unit, skill, type) count of calls that did NOT execute the skill.</summary>
 	private static readonly Dictionary<string, SkillTimelineAttempt> Attempts =
@@ -153,6 +157,7 @@ internal static class SkillTimelineProbe
 		lock (Gate)
 		{
 			Events.Clear();
+			EnemyEvents.Clear();
 			Attempts.Clear();
 			CommandEvents = 0;
 			AttemptEvents = 0;
@@ -276,7 +281,12 @@ internal static class SkillTimelineProbe
 			}
 			if (Aggregator.Session == null) { lock (Gate) NoSessionSkips++; return; }
 			if (player == null) { lock (Gate) NullSkips++; return; }
-			if (!CharacterInfo.IsAlly(player)) { NoteForeign(player, "skl", 0); return; }
+			if (!CharacterInfo.IsAlly(player))
+			{
+				NoteForeign(player, "skl", 0);
+				if (accepted) NoteEnemySkillCommand(player, entry);
+				return;
+			}
 			if (!accepted) { lock (Gate) SkillCmdRejected++; return; }
 
 			Skill sk = null;
@@ -318,6 +328,55 @@ internal static class SkillTimelineProbe
 		{
 			if (Events.Count >= MaxEvents) { DroppedEvents++; return; }
 			Events.Add(new SkillTimelineEvent
+			{
+				Unit = unit, Skill = skill, Type = type, Channel = channel,
+				Wall = wall, Active = active, CoolSeconds = coolSeconds, Desc = desc,
+			});
+		}
+	}
+
+	internal static void NoteEnemyCommandActivation(Player player, Skill skill, double coolSeconds)
+	{
+		try
+		{
+			if (!On() || player == null || skill == null) return;
+			string unit = UnitLabel(player);
+			string name = SkillLabel(skill);
+			if (string.IsNullOrEmpty(unit) || string.IsNullOrEmpty(name)) return;
+			double wall, active;
+			if (!Clocks(out wall, out active)) return;
+			AddEnemy(unit, name, TypeOf(skill), SkillTimelineEvent.ChannelCommand, wall, active, coolSeconds,
+				SkillDesc(skill));
+		}
+		catch { ReadErrors++; }
+	}
+
+	private static void NoteEnemySkillCommand(Player player, string entry)
+	{
+		try
+		{
+			Skill sk = null;
+			try { sk = (entry == "special") ? player.SpecialSkill : player.ActiveSkill; }
+			catch { ReadErrors++; }
+			if (sk == null) return;
+			string unit = UnitLabel(player);
+			string name = SkillLabel(sk);
+			if (string.IsNullOrEmpty(unit) || string.IsNullOrEmpty(name)) return;
+			double wall, active;
+			if (!Clocks(out wall, out active)) return;
+			AddEnemy(unit, name, TypeOf(sk), SkillTimelineEvent.ChannelSkillCommand, wall, active, CoolSecondsOf(sk),
+				SkillDesc(sk));
+		}
+		catch { ReadErrors++; }
+	}
+
+	private static void AddEnemy(string unit, string skill, int type, string channel,
+		double wall, double active, double coolSeconds, string desc)
+	{
+		lock (Gate)
+		{
+			if (EnemyEvents.Count >= MaxEvents) return;
+			EnemyEvents.Add(new SkillTimelineEvent
 			{
 				Unit = unit, Skill = skill, Type = type, Channel = channel,
 				Wall = wall, Active = active, CoolSeconds = coolSeconds, Desc = desc,
@@ -380,6 +439,13 @@ internal static class SkillTimelineProbe
 		return groups;
 	}
 
+	internal static List<SkillTimelineGroup> EnemyGroups()
+	{
+		List<SkillTimelineEvent> copy;
+		lock (Gate) copy = new List<SkillTimelineEvent>(EnemyEvents);
+		return SkillTimelinePolicy.Group(copy);
+	}
+
 	/// <summary>R71: how far this battle's clock origin was moved onto the game's own battle start (0 when
 	/// it was not, which the `[CLOCK]` line explains). Read from the live session, so the page and the log
 	/// can never disagree about which axis the stamps are on. R101: internal, because the export's
@@ -419,6 +485,11 @@ internal static class SkillTimelineProbe
 				for (int i = 0; i < Events.Count; i++)
 				{
 					SkillTimelineEvent e = Events[i];
+					if (e != null) e.Active = ClockOriginHoldPolicy.Shift(e.Active, delta);
+				}
+				for (int i = 0; i < EnemyEvents.Count; i++)
+				{
+					SkillTimelineEvent e = EnemyEvents[i];
 					if (e != null) e.Active = ClockOriginHoldPolicy.Shift(e.Active, delta);
 				}
 			}

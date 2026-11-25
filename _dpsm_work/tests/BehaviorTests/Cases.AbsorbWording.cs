@@ -27,12 +27,12 @@ internal static partial class Cases
 	{
 		r.Group("policy/absorb-wording");
 
-		// ---- A: the two names, on the shape that started this round --------------------------------
+		// ---- A: the two names, on the shape that started this round (R114 fixed order) -------------
 
 		r.Str("an-oversized-row-names-the-overflow-and-the-remaining-life",
-			AbsorbWording.DamageTail(596363, 96363, 500000),
-			" · 超出剩余耐久(溢出) 96363 · 目标剩余耐久 500000"
-			+ "(= 游戏口径 596363 − 超出剩余耐久 96363;非吸收;是否落地看命中前后 Life,本行不断言)");
+			AbsorbWording.DamageTail(596363, 500000, 96363),
+			" · 结算落地 500000 · 超出剩余耐久(溢出) 96363"
+			+ "(= 游戏口径 596363 − 结算落地 500000;非吸收;是否落地看命中前后 Life,本行不断言)");
 
 		r.Str("a-hit-with-no-overflow-is-named-as-the-game-value",
 			AbsorbWording.DamageTail(397575, 397575, 0),
@@ -47,9 +47,9 @@ internal static partial class Cases
 		// ---- B: both suffixes on one row, and the basis they are read from -------------------------
 
 		r.Str("an-oversized-crit-row-prints-the-split-and-the-crit-together",
-			AbsorbWording.ChainTail(397575, 96363, 500000),
-			" · 超出剩余耐久(溢出) 96363 · 目标剩余耐久 500000"
-			+ "(= 游戏口径 596363 − 超出剩余耐久 96363;非吸收;是否落地看命中前后 Life,本行不断言)"
+			AbsorbWording.ChainTail(397575, 500000, 96363),
+			" · 结算落地 500000 · 超出剩余耐久(溢出) 96363"
+			+ "(= 游戏口径 596363 − 结算落地 500000;非吸收;是否落地看命中前后 Life,本行不断言)"
 			+ " · 剩余倍率 ×1.500(会心/未识别部分)");
 
 		r.Str("a-normal-row-still-prints-both-suffixes",
@@ -57,7 +57,7 @@ internal static partial class Cases
 			" · 游戏口径 397575 · 剩余倍率 ×1.000(会心/未识别部分)");
 
 		r.Eq("the-residual-basis-is-the-game-value",
-			AbsorbWording.ResidualBasis(96363, 500000), 596363);
+			AbsorbWording.ResidualBasis(500000, 96363), 596363);
 
 		// The counterfactual, and the reason the basis moved: from the published amount the SAME crit reads as a
 		// 0.242 "residual" that no game rule explains -- this is the number the old row hid (it printed the

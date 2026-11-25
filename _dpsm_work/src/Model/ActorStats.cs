@@ -94,6 +94,12 @@ public sealed class ActorStats
 	/// <summary>Battle-end talent table: only the talents that actually did something this battle.</summary>
 	public List<TalentUsage> TalentTable;
 
+	/// <summary>P2: one-shot battle-start build/stat profile (base stats, live initial stats, equipment).</summary>
+	public ActorProfile Profile;
+
+	/// <summary>P2: per-actor survival tracking (lowest HP%, end HP%, first death time, death count).</summary>
+	public readonly ActorSurvival Survival = new ActorSurvival();
+
 	/// <summary>Skill effect-id -> damage (best-effort attribution).</summary>
 	public readonly Dictionary<int, long> SkillDamage = new Dictionary<int, long>();
 

@@ -35,17 +35,18 @@ internal static class AbsorbWording
 {
 	/// <summary>
 	/// The part of the detail row's first line that names the damage split. `absorbed == 0` means the return
-	/// reported no overflow, and then the published amount is the game's own value verbatim -- so it is named
-	/// as the game's value, not as an "actual damage" the game never published.
+	/// reported no overflow, and then the published amount is the game's own value verbatim.
+	/// R114 fix (1.7.63): `published` is now the settled/landed damage (`nominal - overflow`), and
+	/// `absorbed` (`nominal - published`) is the overflow beyond remaining Life.
 	/// </summary>
 	internal static string DamageTail(int nominal, int published, int absorbed)
 	{
 		if (absorbed <= 0) return " · 游戏口径 " + N(published);
 
 		var sb = new StringBuilder(180);
-		sb.Append(" · 超出剩余耐久(溢出) ").Append(N(published));
-		sb.Append(" · 目标剩余耐久 ").Append(N(absorbed));
-		sb.Append("(= 游戏口径 ").Append(N(nominal)).Append(" − 超出剩余耐久 ").Append(N(published));
+		sb.Append(" · 结算落地 ").Append(N(published));
+		sb.Append(" · 超出剩余耐久(溢出) ").Append(N(absorbed));
+		sb.Append("(= 游戏口径 ").Append(N(nominal)).Append(" − 结算落地 ").Append(N(published));
 		sb.Append(";非吸收;是否落地看命中前后 Life,本行不断言)");
 		return sb.ToString();
 	}

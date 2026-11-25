@@ -94,6 +94,7 @@ public static partial class Aggregator
 		ActorStats victimStats = Session.GetActor(victim, create: true);
 		if (victimStats != null)
 		{
+			if (victimStats.Profile == null) ActorProfileProbe.TryCapture(victimStats);
 			// R79: 受击来源拆分 needs the victim's position, and the game can move a unit mid-battle, so it
 			// is snapshotted on the FIRST damage this unit takes and never re-read. Guarded like every other
 			// native read here: a failure must leave an explicit "unknown" (ActorStats.Position == 0, printed
@@ -120,11 +121,9 @@ public static partial class Aggregator
 			Rt.AbsorbedTotal += absorbed;
 			Rt.AbsorbedHits++;
 			// Rare by nature, and the single most confusing row in the log, so it is always logged.
-			// R78(A): renamed. On this path `damage` is the call's RETURN, MEASURED to be the overflow
-			// (Policy/AbsorbWording.cs), i.e. the part of the hit that did not fit into the victim's remaining
-			// Life -- and the difference is that remaining Life, not an absorption. Counting and export are
-			// untouched: every number in this file is what it was before this round.
-			string l2 = $"[DpsMeter][OVERFLOW] {Desc(victim)} 超出剩余耐久 {damage}(游戏口径 {nominal} = 超出剩余耐久 {damage} + 目标剩余耐久 {absorbed};非吸收)";
+			// R114 fix (1.7.63): `damage` is now the settled/landed damage (`nominal - overflow`) and
+			// `absorbed` (`nominal - damage`) is the overflow beyond remaining Life.
+			string l2 = $"[DpsMeter][OVERFLOW] {Desc(victim)} 结算落地 {damage} · 超出剩余耐久(溢出) {absorbed}(游戏口径 {nominal} = 结算落地 {damage} + 溢出 {absorbed};非吸收)";
 			Plugin.LogSource.LogInfo(l2);
 			RuntimeLog.Write(l2);
 		}
@@ -170,7 +169,11 @@ public static partial class Aggregator
 		if (!GameRef.IsNull(source))
 		{
 			actorStats = Session.GetActor(source, create: true);
-			if (actorStats != null) Accumulate(actorStats, damage, attrMode, friendly);
+			if (actorStats != null)
+			{
+				if (actorStats.Profile == null) ActorProfileProbe.TryCapture(actorStats);
+				Accumulate(actorStats, damage, attrMode, friendly);
+			}
 		}
 		else if (!ownerIsNoAttacker)
 		{
