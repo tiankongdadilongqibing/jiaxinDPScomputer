@@ -1731,7 +1731,23 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
                         if ar and ar.get("isUnique"):
                             teammate_uniques.add(ar.get("seriesId", aid))
 
-    owned_ids = set(inventory.get("ownedArtifactIds") or []) if isinstance(inventory, dict) and inventory.get("ownedArtifactIds") else None
+    raw_owned = (inventory.get("ownedArtifactIds") or []) if isinstance(inventory, dict) else []
+    has_owned_filter = isinstance(inventory, dict) and ("ownedArtifactIds" in inventory) and len(raw_owned) > 0
+    owned_ids = None
+    inv_stats = None
+    if has_owned_filter:
+        owned_ids = set()
+        for x in raw_owned:
+            try:
+                owned_ids.add(int(x))
+            except (TypeError, ValueError):
+                pass
+        top_art_ids = {r["id"] for r in (catalog.top_artifacts or [])}
+        inv_stats = {
+            "requested": len(set(raw_owned)),
+            "matchedInCatalog": sum(1 for aid in owned_ids if aid in catalog.artifacts_by_id),
+            "matchedInCandidates": sum(1 for aid in owned_ids if aid in top_art_ids),
+        }
     art_counts = (inventory.get("artifactCounts") or {}) if isinstance(inventory, dict) else {}
     max_eng_lv = int(inventory.get("maxEngravingLevel", 5)) if isinstance(inventory, dict) else 5
 
@@ -1747,6 +1763,8 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
             if owned_ids is not None and aid not in owned_ids:
                 continue
             cand_arts.append(r)
+        if inv_stats is not None:
+            inv_stats["usableAfterTeammateUnique"] = len(cand_arts)
         art_pairs = []
         if cur_loadout.artifacts:
             art_pairs.append(tuple(cur_loadout.artifacts))
@@ -1894,6 +1912,7 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
         "baselineEval": base_eval,
         "baselineScore": base_score,
         "evaluatedCount": len(candidates) + len(scored_arts) + len(scored_mains),
+        "inventory": inv_stats,
         "topCandidates": top_out,
     }
 
@@ -2692,7 +2711,7 @@ def _paired_winrate_delta(base_wins, cand_wins):
     else:
         se = 0.0
     half95 = 1.96 * se
-    sig = bool(n >= 20 and half95 > 0.0 and abs(mean_d) > half95)
+    sig = bool(n >= 20 and abs(mean_d) > half95)
     return {
         "deltaPct": round(mean_d * 100.0, 2),
         "ci95HalfPct": round(half95 * 100.0, 2),
@@ -2953,6 +2972,22 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 "pairedDelta": w_delta,
             })
 
+    inv_summary = None
+    if isinstance(inventory, dict) and inventory.get("ownedArtifactIds"):
+        raw_owned_all = inventory.get("ownedArtifactIds") or []
+        owned_int_set = set()
+        for x in raw_owned_all:
+            try:
+                owned_int_set.add(int(x))
+            except (TypeError, ValueError):
+                pass
+        top_art_ids_all = {r["id"] for r in (catalog.top_artifacts or [])}
+        inv_summary = {
+            "requested": len(set(raw_owned_all)),
+            "matchedInCatalog": sum(1 for aid in owned_int_set if aid in catalog.artifacts_by_id),
+            "matchedInCandidates": sum(1 for aid in owned_int_set if aid in top_art_ids_all),
+        }
+
     obs_res_code, has_obs_res, obs_res_lbl = _infer_observed_result(data)
     elapsed = time.time() - t0
     return {
@@ -2966,6 +3001,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
         "durationObserved": data.get("duration"),
         "elapsedSec": round(elapsed, 2),
         "environment": env,
+        "inventory": inv_summary,
         "baselineSim": base_mc,
         "backtest": run_backtest(data, catalog, env, runs=runs, seed=seed, base_mc=base_mc) if (runs > 0 and base_mc) else None,
         "optimizations": opt_results,
@@ -3071,6 +3107,7 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
         "unitsInP10P90": in_band_cnt,
         "unitsCompared": modelled_cnt,
         "unmodelledDamageUnits": unmodelled_cnt,
+        "unmodelledDamageUnitNames": [r["unit"] for r in unit_rows if not r["modelledDamage"]],
         "units": unit_rows,
     }
 
@@ -3092,6 +3129,26 @@ def render_model_markdown(res, catalog, as_section_9=False):
         f"- **建模基线**：`{res['battleFile']}`（关卡 `{res['quest']}`，模式 `{env['mode'].upper()}`，实机时长 {res['durationObserved']:.1f}s，计算耗时 {res['elapsedSec']:.2f}s）"
     )
     lines.append(f"- **场地环境识别**：{rev_s} | 非暴击残差中位数 `×{env['medianNonCritResidual']:.3f}`")
+    inv_sum = res.get("inventory")
+    if isinstance(inv_sum, dict) and inv_sum.get("requested", 0) > 0:
+        req_n = inv_sum["requested"]
+        cat_m = inv_sum.get("matchedInCatalog", 0)
+        cand_m = inv_sum.get("matchedInCandidates", 0)
+        lines.append(
+            f"- **库存神器筛选**：请求 `{req_n}` 个，其中 **{cat_m}** 个在主数据目录内、**{cand_m}** 个命中神器候选池"
+        )
+        if cat_m == 0:
+            lines.append(
+                '  - **[WARN]** 库存 id 全部不在主数据目录内，已退回"当前配装 + 刻印/变异搜索"（请核对神器 id，切勿混填 seriesId）'
+            )
+        elif cand_m == 0:
+            lines.append(
+                '  - **[WARN]** 库存 id 虽在主数据目录内，但无一进入高星神器候选池，已退回"当前配装 + 刻印/变异搜索"'
+            )
+        elif cat_m > cand_m:
+            lines.append(
+                f"  - *注：另有 {cat_m - cand_m} 个 id 属于非满阶版本，未进入满阶神器候选池（若已升满请改填满阶 id）。*"
+            )
     lines.append("")
 
     mc = res["baselineSim"]
@@ -3143,7 +3200,9 @@ def render_model_markdown(res, catalog, as_section_9=False):
         lines.append(f"{h_sub} {'9.1b' if as_section_9 else '1.5.'} L2 回测精度对照（实测战报 vs 蒙特卡洛基线）")
         lines.append("")
         unmod_n = bt.get("unmodelledDamageUnits", 0)
-        unmod_s = f"（另 {unmod_n} 人未建模直伤不计入分角色误差）" if unmod_n > 0 else ""
+        unmod_names = bt.get("unmodelledDamageUnitNames") or [r["unit"] for r in (bt.get("units") or []) if not r.get("modelledDamage", True)]
+        unmod_name_s = f"：{', '.join(unmod_names)}" if unmod_names else ""
+        unmod_s = f"（另 {unmod_n} 人未建模直伤不计入分角色误差{unmod_name_s}）" if unmod_n > 0 else ""
         lines.append(
             f"- **全队直伤回测**：实测 **{_fmt_num(bt['observedTeamDealt'])}** vs 仿真均值 **{_fmt_num(bt['simTeamDealt'])}** "
             f"（偏差 `{bt['teamRelErrorPct']:+.1f}%`）| 已建模角色 WAPE `{bt['unitWapePct']:.1f}%` | MAE `{_fmt_num(bt['unitMae'])}` | "
@@ -3202,8 +3261,13 @@ def render_model_markdown(res, catalog, as_section_9=False):
                 l2_s = ""
                 if "l2WinRate" in cand:
                     ci_h = cand.get("l2WinDeltaCi95HalfPct")
-                    if ci_h is not None and ci_h > 0.0:
-                        sig_tag = "显著" if cand.get("l2WinSignificant") else "噪声内"
+                    if ci_h is not None:
+                        if ci_h == 0.0 and abs(cand["l2WinDeltaPct"]) < 1e-9:
+                            sig_tag = "与基线无差异"
+                        elif cand.get("l2WinSignificant"):
+                            sig_tag = "显著"
+                        else:
+                            sig_tag = "噪声内"
                         l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}% ±{ci_h:.1f}%, {sig_tag})**"
                     else:
                         l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**"
@@ -3223,14 +3287,21 @@ def render_model_markdown(res, catalog, as_section_9=False):
             if w_mc and mc:
                 pd = wr.get("pairedDelta")
                 if pd and pd.get("runs", 0) > 0:
-                    sig_tag = "显著" if pd.get("significant") else ("runs偏少/置信不足" if pd["runs"] < 200 else "噪声内")
+                    if pd.get("significant"):
+                        sig_tag = "显著"
+                    elif pd["runs"] < 200:
+                        sig_tag = "runs偏少/置信不足，建议 --runs ≥1000"
+                    elif pd["runs"] < 1000:
+                        sig_tag = "噪声内，建议 --runs ≥1000"
+                    else:
+                        sig_tag = "噪声内"
                     wr_s = (
                         f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% "
                         f"({pd['deltaPct']:+.1f}% ±{pd['ci95HalfPct']:.1f}%, {sig_tag})**，均时长 {w_mc['avgDurationSec']:.1f}s"
                     )
                 else:
                     d_wr = (w_mc["winRate"] - mc["winRate"]) * 100.0
-                    wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%)**，均时长 {w_mc['avgDurationSec']:.1f}s"
+                    wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%, 非配对)**，均时长 {w_mc['avgDurationSec']:.1f}s"
             lines.append(f"- **{wr['label']}**{wr_s}")
             for ud in wr["unitDiffs"]:
                 lines.append(
@@ -3238,6 +3309,15 @@ def render_model_markdown(res, catalog, as_section_9=False):
                     f"L1 期望输出 {_fmt_num(ud['oldDmg'])} → **{_fmt_num(ud['newDmg'])}** | "
                     f"有效生命 {_fmt_num(ud['oldEhp'])} → **{_fmt_num(ud['newEhp'])}**"
                 )
+        lines.append("")
+
+    if not as_section_9:
+        lines.append("---")
+        lines.append(
+            "> *方法论参考：胜率 95% 置信区间与 CRN 配对差值口径参考 SimulationCraft（FightingVariance）；"
+            "搜索规模与库存零匹配告警参考 Fribbels HSR Optimizer；区间/概率优先于单点参考 Pokémon 伤害计算器；"
+            "代码验证（Verification）与现实回测（Validation）分离参考 Sargent。*"
+        )
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -3262,6 +3342,7 @@ def serialize_model_json(res, catalog):
         "durationObserved": res["durationObserved"],
         "elapsedSec": res["elapsedSec"],
         "environment": env_clean,
+        "inventory": res.get("inventory"),
         "baselineSim": _clean_mc(res["baselineSim"]),
         "backtest": res.get("backtest"),
         "optimizations": [],
@@ -3291,7 +3372,7 @@ def serialize_model_json(res, catalog):
                     entry["l2WinDeltaCi95HalfPct"] = round(c["l2WinDeltaCi95HalfPct"], 2)
                     entry["l2WinSignificant"] = bool(c.get("l2WinSignificant"))
             cands.append(entry)
-        out["optimizations"].append({
+        opt_entry = {
             "unit": opt["unit"],
             "objective": opt["objective"],
             "evaluatedCount": opt["evaluatedCount"],
@@ -3299,7 +3380,10 @@ def serialize_model_json(res, catalog):
             "baselineExpectedDamage": round(opt["baselineEval"]["expectedDamage"], 1),
             "baselineEhpIndex": round(opt["baselineEval"]["ehpIndex"], 1),
             "topCandidates": cands,
-        })
+        }
+        if opt.get("inventory") is not None:
+            opt_entry["inventory"] = opt["inventory"]
+        out["optimizations"].append(opt_entry)
     return out
 
 
@@ -3538,16 +3622,93 @@ def run_selftest():
 
         # Regression 5: Paired CRN delta CI, unmodelledDamage flag, and citadel observedResult inference
         pd_sig = _paired_winrate_delta([0] * 100, [1] * 25 + [0] * 75)
+        pd_full_sig = _paired_winrate_delta([0] * 50, [1] * 50)
         pd_noise = _paired_winrate_delta([0] * 100, [1, 1] + [0] * 98)
         inf_win = _infer_observed_result({"result": None, "actors": [{"team": 1, "kind": "C", "survival": {"endHpPct": 90.0}}, {"team": 2, "kind": "C", "survival": {"endHpPct": 0.0, "dead": True}}]})
         inf_none = _infer_observed_result({"result": None, "actors": []})
         crn_and_flags_ok = (
             abs(pd_sig["deltaPct"] - 25.0) < 1e-2
             and pd_sig["significant"] is True
+            and abs(pd_full_sig["deltaPct"] - 100.0) < 1e-2
+            and pd_full_sig["significant"] is True
             and pd_noise["significant"] is False
             and inf_win[0] == "Win(inferred)" and inf_win[1] is True
             and inf_none[1] is False
             and all("modelledDamage" in u and "highError" in u for u in bt["units"])
+        )
+
+        # Regression 6 (R117-d): --inventory catalog/candidate matching & zero-match warning
+        opt_inv_hit = optimize_unit_l1(syn_battle, syn_battle["actors"][0], cat, inventory={"ownedArtifactIds": [10010, 10030, 10120]})
+        opt_inv_miss = optimize_unit_l1(syn_battle, syn_battle["actors"][0], cat, inventory={"ownedArtifactIds": [999001, 999002, 999003]})
+        inv_hit = opt_inv_hit.get("inventory") or {}
+        inv_miss = opt_inv_miss.get("inventory") or {}
+        inv_check_ok = (
+            inv_hit.get("requested") == 3
+            and inv_hit.get("matchedInCatalog") == 3
+            and inv_hit.get("matchedInCandidates") == 3
+            and inv_miss.get("requested") == 3
+            and inv_miss.get("matchedInCatalog") == 0
+            and inv_miss.get("matchedInCandidates") == 0
+        )
+
+        # Regression 7 (R117-a/b/c/d/e/g): Markdown & JSON rendering checks
+        syn_res = {
+            "schemaVersion": "1.1",
+            "battleFile": "synthetic_9999.json",
+            "battlePath": "synthetic_9999.json",
+            "quest": 9999,
+            "observedResult": None,
+            "observedResultLabel": "无实机胜负对照",
+            "hasObservedResult": False,
+            "durationObserved": 30.0,
+            "elapsedSec": 0.1,
+            "environment": env,
+            "inventory": inv_miss,
+            "baselineSim": {
+                "runs": 100, "winRate": 0.10, "lossRate": 0.40, "timeoutRate": 0.50,
+                "winRateCi95": [0.05, 0.17], "avgDurationSec": 35.0, "lossReasons": {},
+                "unitStats": [
+                    {"team": 1, "name": "治疗角色", "modelledDamage": False, "meanDealt": 0.0, "p10Dealt": 0.0, "p90Dealt": 0.0, "collapseRate": 0.1, "meanFirstDeathSec": None, "meanRevivesUsed": 0.0, "meanHealNet": 50000.0, "meanRevLoss": 0.0},
+                ],
+            },
+            "backtest": {
+                "runs": 100, "seed": 42, "observedResult": None, "observedResultLabel": "无实机胜负对照",
+                "hasObservedResult": False, "simWinRate": 0.10, "observedDurationSec": 30.0, "simDurationSec": 35.0,
+                "durationErrorSec": 5.0, "durationRelErrorPct": 16.7, "observedTeamDealt": 150000.0, "simTeamDealt": 100000.0,
+                "teamRelErrorPct": -33.3, "unitMae": 0.0, "unitWapePct": 0.0, "unitsInP10P90": 1, "unitsCompared": 1,
+                "unmodelledDamageUnits": 1, "unmodelledDamageUnitNames": ["治疗角色"],
+                "units": [
+                    {"unit": "主力", "modelledDamage": True, "highError": False, "observedDealt": 100000.0, "simMeanDealt": 100000.0, "simP10": 90000.0, "simP90": 110000.0, "absError": 0.0, "relErrorPct": 0.0, "inP10P90": True},
+                    {"unit": "治疗角色", "modelledDamage": False, "highError": False, "observedDealt": 50000.0, "simMeanDealt": 0.0, "simP10": 0.0, "simP90": 0.0, "absError": 50000.0, "relErrorPct": -100.0, "inP10P90": False},
+                ],
+            },
+            "optimizations": [
+                {
+                    **opt_inv_miss,
+                    "topCandidates": [
+                        {**opt_inv_miss["topCandidates"][0], "l2WinRate": 0.10, "l2WinDeltaPct": 0.0, "l2WinDeltaCi95HalfPct": 0.0, "l2WinSignificant": False}
+                    ],
+                }
+            ],
+            "l2Verifications": [],
+            "whatifResults": [
+                {"label": "配对方案", "unitDiffs": [], "mc": {"winRate": 0.35, "avgDurationSec": 31.0}, "pairedDelta": pd_sig},
+                {"label": "回退方案", "unitDiffs": [], "mc": {"winRate": 0.15, "avgDurationSec": 33.0}, "pairedDelta": None},
+            ],
+        }
+        md_full = render_model_markdown(syn_res, cat, as_section_9=False)
+        md_sec9 = render_model_markdown(syn_res, cat, as_section_9=True)
+        js_syn = serialize_model_json(syn_res, cat)
+        render_r117_ok = (
+            "无实机胜负对照" in md_full and "模拟真实胜率" not in md_full
+            and "无实机胜负对照" in md_sec9
+            and "[WARN]" in md_full
+            and "未建模直伤(治疗/纯坦)" in md_full and "治疗角色" in md_full
+            and "±0.0%, 与基线无差异" in md_full
+            and "显著" in md_full and "(+5.0%, 非配对)" in md_full
+            and "SimulationCraft" in md_full and "SimulationCraft" not in md_sec9
+            and js_syn.get("inventory", {}).get("matchedInCatalog") == 0
+            and js_syn["optimizations"][0].get("inventory", {}).get("requested") == 3
         )
 
         checks = [
@@ -3566,6 +3727,8 @@ def run_selftest():
             ("duplicate (team, name) actor keys merged cleanly", dup_merge_ok),
             ("in-battle ASPD takes max only (only Potential & 【撃速】 stack)", aspd_max_rule_ok),
             ("paired CRN 95% CI, modelledDamage flag, and citadel result inference", crn_and_flags_ok),
+            ("inventory artifact matching & zero-match diagnostic", inv_check_ok),
+            ("Markdown/JSON rendering for R117-a/b/c/d/e/g", render_r117_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
@@ -3644,9 +3807,14 @@ def main(argv=None):
         data = json.load(f)
 
     inv = None
-    inv_path = args.inventory or (DEFAULT_INVENTORY_PATH if os.path.isfile(DEFAULT_INVENTORY_PATH) else "")
-    if inv_path and os.path.isfile(inv_path):
-        with open(inv_path, "r", encoding="utf-8") as f:
+    if args.inventory:
+        if not os.path.isfile(args.inventory):
+            print(f"ERROR: inventory file not found: {args.inventory}")
+            return 1
+        with open(args.inventory, "r", encoding="utf-8") as f:
+            inv = json.load(f)
+    elif os.path.isfile(DEFAULT_INVENTORY_PATH):
+        with open(DEFAULT_INVENTORY_PATH, "r", encoding="utf-8") as f:
             inv = json.load(f)
 
     whatif = None
@@ -3708,6 +3876,18 @@ def main(argv=None):
         json.dump(json_obj, f, ensure_ascii=False, indent=2)
 
     wr_s = f" winRate={res['baselineSim']['winRate'] * 100:.1f}%" if res["baselineSim"] else ""
+    inv_s = res.get("inventory")
+    if isinstance(inv_s, dict) and inv_s.get("requested", 0) > 0:
+        if inv_s.get("matchedInCatalog", 0) == 0:
+            print(
+                f"[WARN] inventory ownedArtifactIds: 0/{inv_s['requested']} matched in masterdata catalog; "
+                "falling back to current artifacts + engraving/mutate search."
+            )
+        elif inv_s.get("matchedInCandidates", 0) == 0:
+            print(
+                f"[WARN] inventory ownedArtifactIds: {inv_s['matchedInCatalog']}/{inv_s['requested']} matched in catalog "
+                "but 0 in candidate pool; falling back to current artifacts + engraving/mutate search."
+            )
     print(
         f"MODEL OK: quest={res['quest']} mode={res['environment']['mode']} units={len(res['optimizations'])} "
         f"runs={args.runs}{wr_s} elapsed={res['elapsedSec']:.2f}s"

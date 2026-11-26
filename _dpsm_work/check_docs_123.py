@@ -54,6 +54,8 @@ FILES = [
 
 	# 2026-10-04 第 6 轮:当前文档集(现状快照 / 路线图 / 验收 / 决策 / 普查 / 目视 / 研究 / 回退)
 	_w('PROJECT-STATUS.md'),
+	# 2026-11-27 R117:交给执行 agent 的建模核验施工单(含社区做法出处与验收命令)
+	_w('R117-战斗建模核验施工单.md'),
 	_w('CONTRIBUTION-NEXT-PHASE-ROADMAP.md'),
 	_w('RELEASE-1.7.11-ACCEPTANCE.md'),
 	_w('DECISION-REPORT-411001.md'),
