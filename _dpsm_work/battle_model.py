@@ -2679,13 +2679,64 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     }
 
 
+def _paired_winrate_delta(base_wins, cand_wins):
+    """Exact paired CRN win-rate difference and 95% normal CI from per-trial 0/1 outcomes."""
+    n = min(len(base_wins or []), len(cand_wins or []))
+    if n <= 0:
+        return {"deltaPct": 0.0, "ci95HalfPct": 0.0, "ci95RangePct": [0.0, 0.0], "significant": False, "runs": 0}
+    diffs = [(cand_wins[i] - base_wins[i]) for i in range(n)]
+    mean_d = sum(diffs) / float(n)
+    if n > 1:
+        var_d = sum((x - mean_d) ** 2 for x in diffs) / float(n - 1)
+        se = math.sqrt(var_d / float(n))
+    else:
+        se = 0.0
+    half95 = 1.96 * se
+    sig = bool(n >= 20 and half95 > 0.0 and abs(mean_d) > half95)
+    return {
+        "deltaPct": round(mean_d * 100.0, 2),
+        "ci95HalfPct": round(half95 * 100.0, 2),
+        "ci95RangePct": [round((mean_d - half95) * 100.0, 2), round((mean_d + half95) * 100.0, 2)],
+        "significant": sig,
+        "runs": n,
+    }
+
+
+def _infer_observed_result(data):
+    """Return (raw_code, has_benchmark, display_label) for battle win/loss ground truth."""
+    raw = data.get("result")
+    if raw and str(raw) not in ("None", "?", ""):
+        return str(raw), True, str(raw)
+    c1_dead = False
+    c2_dead = False
+    for a in data.get("actors") or []:
+        if a.get("kind") != "C":
+            continue
+        sv = a.get("survival") or {}
+        dead = bool(sv.get("dead")) or (sv.get("endHpPct") is not None and float(sv.get("endHpPct")) <= 0.0)
+        if a.get("team") == 1 and dead:
+            c1_dead = True
+        elif a.get("team") == 2 and dead:
+            c2_dead = True
+    if c2_dead and not c1_dead:
+        return "Win(inferred)", True, "推得:胜(敌城塞破)"
+    if c1_dead and not c2_dead:
+        return "Lose(inferred)", True, "推得:负(我城塞破)"
+    return "None", False, "无实机胜负对照"
+
+
 def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides=None):
     if runs <= 0:
         return None
     tpl = build_l2_template(data, catalog, env, loadout_overrides=loadout_overrides)
+    modelled_by_key = {
+        (u["team"], u["name"], u["key"]): (not u["isHealer"] and u["atkInterval"] < 100.0 and u["kind"] != "C")
+        for u in tpl["units"]
+    }
     wins = 0
     losses = 0
     timeouts = 0
+    trial_wins = []
     durs = []
     loss_reasons = collections.Counter()
     by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "team": 1, "name": ""})
@@ -2695,12 +2746,15 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
         durs.append(tr["duration"])
         if tr["winner"] == 1:
             wins += 1
+            trial_wins.append(1)
         elif tr["winner"] == 2:
             losses += 1
+            trial_wins.append(0)
             if tr["lossReason"]:
                 loss_reasons[tr["lossReason"]] += 1
         else:
             timeouts += 1
+            trial_wins.append(0)
             loss_reasons["timeout"] += 1
         for ur in tr["units"]:
             uk = (ur["team"], ur["name"], ur["key"])
@@ -2726,6 +2780,7 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
             "key": uk,
             "team": tm,
             "name": nm,
+            "modelledDamage": bool(modelled_by_key.get((tm, nm, uk), False) or p90 > 0.0),
             "meanDealt": statistics.mean(ds),
             "p10Dealt": p10,
             "p90Dealt": p90,
@@ -2746,6 +2801,7 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
         "avgDurationSec": round(statistics.mean(durs), 2),
         "lossReasons": dict(loss_reasons),
         "unitStats": unit_rows,
+        "_trialWins": trial_wins,
     }
 
 
@@ -2813,9 +2869,9 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
     opt_results = []
     l2_verifications = []
     mc_verify_runs = min(runs, 600) if runs > 0 else 0
-    base_verify_wr = None
+    base_verify_mc = None
     if mc_verify_runs > 0 and base_mc is not None:
-        base_verify_wr = base_mc["winRate"] if mc_verify_runs == runs else run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed)["winRate"]
+        base_verify_mc = base_mc if mc_verify_runs == runs else run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed)
 
     for a in targets:
         opt = optimize_unit_l1(
@@ -2824,29 +2880,40 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
             exclude_teammate_unique=exclude_teammate_unique,
             inventory=inventory, top_k=top_k,
         )
-        # Verify Top 2 distinct candidates in L2 with paired CRN seeds
-        if mc_verify_runs > 0 and base_verify_wr is not None:
+        # Verify Top 2 distinct candidates in L2 with paired CRN seeds + paired 95% CI
+        if mc_verify_runs > 0 and base_verify_mc is not None:
             checked = 0
             cur_lbl = opt["currentLoadout"].format_label(catalog, compact=True)
+            base_v_wins = base_verify_mc.get("_trialWins") or []
+            base_verify_wr = base_verify_mc["winRate"]
             for cand in opt["topCandidates"]:
                 c_lbl = cand["loadout"].format_label(catalog, compact=True)
                 if c_lbl == cur_lbl:
                     cand["l2WinRate"] = base_mc["winRate"]
                     cand["l2WinDeltaPct"] = 0.0
+                    cand["l2WinDeltaCi95HalfPct"] = 0.0
+                    cand["l2WinSignificant"] = False
                     continue
                 if checked >= 2:
                     break
                 checked += 1
                 mc_c = run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed,
                                           loadout_overrides={(1, opt["unit"]): cand["loadout"]})
+                pd = _paired_winrate_delta(base_v_wins, mc_c.get("_trialWins") or [])
                 cand["l2WinRate"] = mc_c["winRate"]
-                cand["l2WinDeltaPct"] = (mc_c["winRate"] - base_verify_wr) * 100.0
+                cand["l2WinDeltaPct"] = pd["deltaPct"]
+                cand["l2WinDeltaCi95HalfPct"] = pd["ci95HalfPct"]
+                cand["l2WinSignificant"] = pd["significant"]
                 l2_verifications.append({
                     "unit": opt["unit"],
                     "loadoutCompact": c_lbl,
                     "baseWinRate": base_verify_wr,
                     "candWinRate": mc_c["winRate"],
-                    "deltaWinPct": (mc_c["winRate"] - base_verify_wr) * 100.0,
+                    "deltaWinPct": pd["deltaPct"],
+                    "deltaCi95HalfPct": pd["ci95HalfPct"],
+                    "deltaCi95RangePct": pd["ci95RangePct"],
+                    "significant": pd["significant"],
+                    "runs": pd["runs"],
                     "avgDurationSec": mc_c["avgDurationSec"],
                 })
         opt_results.append(opt)
@@ -2860,7 +2927,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
             unit_l1_diffs = []
             for ov in rec.get("overrides") or []:
                 uname = ov.get("unit") or ""
-                act = next((a for a in (data.get("actors") or []) if a.get("team") == 1 and uname in (a.get("name") or "")), None)
+                act = next((a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and uname in (a.get("name") or "")), None)
                 if not act:
                     continue
                 uc = prepare_unit_l1_cache(data, act, catalog)
@@ -2878,18 +2945,24 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                     "newEhp": n_ev["ehpIndex"],
                 })
             w_mc = run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed, loadout_overrides=ov_map) if runs > 0 and ov_map else None
+            w_delta = _paired_winrate_delta(base_mc.get("_trialWins") or [], w_mc.get("_trialWins") or []) if (w_mc and base_mc) else None
             whatif_results.append({
                 "label": lbl,
                 "unitDiffs": unit_l1_diffs,
                 "mc": w_mc,
+                "pairedDelta": w_delta,
             })
 
+    obs_res_code, has_obs_res, obs_res_lbl = _infer_observed_result(data)
     elapsed = time.time() - t0
     return {
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "battleFile": os.path.basename(battle_path),
         "battlePath": battle_path,
         "quest": data.get("quest"),
+        "observedResult": obs_res_code,
+        "observedResultLabel": obs_res_lbl,
+        "hasObservedResult": has_obs_res,
         "durationObserved": data.get("duration"),
         "elapsedSec": round(elapsed, 2),
         "environment": env,
@@ -2904,6 +2977,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
 def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
     """Compare L2 Monte Carlo baseline simulation against actual observed battle telemetry."""
     mc = base_mc if base_mc is not None else run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed)
+    obs_res_code, has_obs_res, obs_res_lbl = _infer_observed_result(data)
     actors = data.get("actors") or []
     ally_non_c = {
         a.get("key"): a for a in actors
@@ -2929,8 +3003,11 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
     unit_rows = []
     obs_team = 0.0
     sim_team = 0.0
-    abs_err_sum = 0.0
+    obs_mod_team = 0.0
+    abs_err_mod_sum = 0.0
     in_band_cnt = 0
+    modelled_cnt = 0
+    unmodelled_cnt = 0
     for name in sorted(set(list(obs_by_name.keys()) + list(sim_by_name.keys()))):
         obs = float(obs_by_name.get(name, 0.0))
         su = sim_by_name.get(name) or {}
@@ -2939,16 +3016,25 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
         p90 = float(su.get("p90Dealt", 0.0))
         if obs < 1.0 and sim < 1.0:
             continue
+        modelled_dmg = bool(su.get("modelledDamage", p90 > 0.0))
         err = sim - obs
         rel_pct = (err / obs * 100.0) if obs > 0 else (0.0 if sim == 0 else 100.0)
-        in_band = (p10 <= obs <= p90) if (p90 > 0) else (abs(err) < 1.0)
-        if in_band:
-            in_band_cnt += 1
+        high_err = bool(modelled_dmg and abs(rel_pct) >= 50.0)
+        in_band = (p10 <= obs <= p90) if (modelled_dmg and p90 > 0) else False
         obs_team += obs
         sim_team += sim
-        abs_err_sum += abs(err)
+        if modelled_dmg:
+            modelled_cnt += 1
+            obs_mod_team += obs
+            abs_err_mod_sum += abs(err)
+            if in_band:
+                in_band_cnt += 1
+        else:
+            unmodelled_cnt += 1
         unit_rows.append({
             "unit": name,
+            "modelledDamage": modelled_dmg,
+            "highError": high_err,
             "observedDealt": round(obs, 1),
             "simMeanDealt": round(sim, 1),
             "simP10": round(p10, 1),
@@ -2957,12 +3043,11 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
             "relErrorPct": round(rel_pct, 2),
             "inP10P90": in_band,
         })
-    unit_rows.sort(key=lambda r: -r["observedDealt"])
-    n_units = len(unit_rows)
+    unit_rows.sort(key=lambda r: (not r["modelledDamage"], -r["observedDealt"]))
     team_err = sim_team - obs_team
     team_rel_pct = (team_err / obs_team * 100.0) if obs_team > 0 else 0.0
-    mae = (abs_err_sum / n_units) if n_units > 0 else 0.0
-    wape_pct = (abs_err_sum / obs_team * 100.0) if obs_team > 0 else 0.0
+    mae = (abs_err_mod_sum / modelled_cnt) if modelled_cnt > 0 else 0.0
+    wape_pct = (abs_err_mod_sum / obs_mod_team * 100.0) if obs_mod_team > 0 else 0.0
     obs_dur = float(data.get("duration") or 0.0)
     sim_dur = float(mc.get("avgDurationSec") or 0.0)
     dur_err = sim_dur - obs_dur
@@ -2970,7 +3055,9 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
     return {
         "runs": mc.get("runs", runs),
         "seed": seed,
-        "observedResult": data.get("result") or "?",
+        "observedResult": obs_res_code,
+        "observedResultLabel": obs_res_lbl,
+        "hasObservedResult": has_obs_res,
         "simWinRate": round(float(mc.get("winRate") or 0.0), 4),
         "observedDurationSec": round(obs_dur, 2),
         "simDurationSec": round(sim_dur, 2),
@@ -2982,7 +3069,8 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
         "unitMae": round(mae, 1),
         "unitWapePct": round(wape_pct, 2),
         "unitsInP10P90": in_band_cnt,
-        "unitsCompared": n_units,
+        "unitsCompared": modelled_cnt,
+        "unmodelledDamageUnits": unmodelled_cnt,
         "units": unit_rows,
     }
 
@@ -3007,12 +3095,18 @@ def render_model_markdown(res, catalog, as_section_9=False):
     lines.append("")
 
     mc = res["baselineSim"]
+    has_obs_res = res.get("hasObservedResult", True)
+    obs_res_lbl = res.get("observedResultLabel") or res.get("observedResult") or "无实机胜负对照"
     if mc:
         lines.append(f"{h_sub} {'9.1' if as_section_9 else '1.'} 当前阵容 L2 蒙特卡洛压测（{mc['runs']} 局随机检定模拟）")
         lines.append("")
-        ci = mc["winRateCi95"]
         lines.append(
-            f"- **模拟真实胜率**：**{mc['winRate'] * 100:.1f}%**（95% 置信区间 `{ci[0] * 100:.1f}%–{ci[1] * 100:.1f}%`）| "
+            "> *口径说明：L2 为离散时间轴随机仿真，绝对值与下一节 L1（实机逐击反事实重放）口径不同；L2 仅用于团队趋势与同场同种子 CRN 换装差值（delta）判断。*"
+        )
+        ci = mc["winRateCi95"]
+        obs_tag = f"（实机：{obs_res_lbl}）" if has_obs_res else "（无实机胜负对照，仅供参考）"
+        lines.append(
+            f"- **L2 模拟胜率**：**{mc['winRate'] * 100:.1f}%**（95% 置信区间 `{ci[0] * 100:.1f}%–{ci[1] * 100:.1f}%`）{obs_tag} | "
             f"败北率 {mc['lossRate'] * 100:.1f}% | 超时率 {mc['timeoutRate'] * 100:.1f}% | 平均结算时长 **{mc['avgDurationSec']:.1f}s**"
         )
         if mc["lossReasons"]:
@@ -3025,7 +3119,7 @@ def render_model_markdown(res, catalog, as_section_9=False):
             lr_parts = [f"{lr_map.get(k, k)}: {v}局({v * 100.0 / mc['runs']:.1f}%)" for k, v in sorted(mc["lossReasons"].items(), key=lambda x: -x[1])]
             lines.append("- **败因分布拆解**：" + "；".join(lr_parts))
         lines.append("")
-        lines.append("| 我方角色 | 期望直伤均值 (P10–P90) | 倒坦率 | 均首死时刻 | 均消耗复活 | 治疗净收益(实奶−反转扣血) |")
+        lines.append("| 我方角色 | L2 仿真直伤均值 (P10–P90) | 倒坦率 | 均首死时刻 | 均消耗复活 | 治疗净收益(实奶−反转扣血) |")
         lines.append("|---|---:|---:|---:|---:|---:|")
         for u in mc["unitStats"]:
             if u["team"] != 1:
@@ -3034,8 +3128,12 @@ def render_model_markdown(res, catalog, as_section_9=False):
                 continue
             dt_s = f"{u['meanFirstDeathSec']:.1f}s" if u["meanFirstDeathSec"] is not None else "-"
             hn_s = f"{_fmt_signed(u['meanHealNet'])}" + (f" (反噬-{_fmt_num(u['meanRevLoss'])})" if u["meanRevLoss"] > 1000 else "")
+            dmg_s = (
+                f"{_fmt_num(u['meanDealt'])} ({_fmt_num(u['p10Dealt'])}–{_fmt_num(u['p90Dealt'])})"
+                if u.get("modelledDamage", True) else "未建模直伤(治疗/纯坦)"
+            )
             lines.append(
-                f"| {u['name']} | {_fmt_num(u['meanDealt'])} ({_fmt_num(u['p10Dealt'])}–{_fmt_num(u['p90Dealt'])}) | "
+                f"| {u['name']} | {dmg_s} | "
                 f"{u['collapseRate'] * 100:.1f}% | {dt_s} | {u['meanRevivesUsed']:.2f}次 | {hn_s} |"
             )
         lines.append("")
@@ -3044,30 +3142,46 @@ def render_model_markdown(res, catalog, as_section_9=False):
     if bt:
         lines.append(f"{h_sub} {'9.1b' if as_section_9 else '1.5.'} L2 回测精度对照（实测战报 vs 蒙特卡洛基线）")
         lines.append("")
+        unmod_n = bt.get("unmodelledDamageUnits", 0)
+        unmod_s = f"（另 {unmod_n} 人未建模直伤不计入分角色误差）" if unmod_n > 0 else ""
         lines.append(
             f"- **全队直伤回测**：实测 **{_fmt_num(bt['observedTeamDealt'])}** vs 仿真均值 **{_fmt_num(bt['simTeamDealt'])}** "
-            f"（偏差 `{bt['teamRelErrorPct']:+.1f}%`）| 分角色 WAPE `{bt['unitWapePct']:.1f}%` | MAE `{_fmt_num(bt['unitMae'])}` | "
-            f"落入 P10–P90 区间 `{bt['unitsInP10P90']}/{bt['unitsCompared']}` 人"
+            f"（偏差 `{bt['teamRelErrorPct']:+.1f}%`）| 已建模角色 WAPE `{bt['unitWapePct']:.1f}%` | MAE `{_fmt_num(bt['unitMae'])}` | "
+            f"落入 P10–P90 `{bt['unitsInP10P90']}/{bt['unitsCompared']}` 人{unmod_s}"
         )
+        bt_res_lbl = bt.get("observedResultLabel") or bt.get("observedResult") or "无实机胜负对照"
         lines.append(
-            f"- **时长与胜负对照**：实测 `{bt['observedDurationSec']:.1f}s` ({bt['observedResult']}) vs "
+            f"- **时长与胜负对照**：实测 `{bt['observedDurationSec']:.1f}s`（{bt_res_lbl}）vs "
             f"仿真均值 `{bt['simDurationSec']:.1f}s` (`{bt['durationErrorSec']:+.1f}s` / `{bt['durationRelErrorPct']:+.1f}%`)，"
-            f"仿真胜率 `{bt['simWinRate'] * 100:.1f}%`"
+            f"L2 模拟胜率 `{bt['simWinRate'] * 100:.1f}%`"
         )
         lines.append("")
-        lines.append("| 我方角色 | 实测直伤 | L2 仿真均值 (P10–P90) | 相对偏差 | 落入 P10–P90 |")
+        lines.append("| 我方角色 | 实测直伤 | L2 仿真均值 (P10–P90) | 相对偏差 | 校验状态 |")
         lines.append("|---|---:|---:|---:|:---:|")
         for u in bt["units"]:
-            mark = "✓" if u["inP10P90"] else "✗"
-            lines.append(
-                f"| {u['unit']} | {_fmt_num(u['observedDealt'])} | {_fmt_num(u['simMeanDealt'])} "
-                f"({_fmt_num(u['simP10'])}–{_fmt_num(u['simP90'])}) | {u['relErrorPct']:+.1f}% | {mark} |"
-            )
+            if not u.get("modelledDamage", True):
+                lines.append(
+                    f"| {u['unit']} | {_fmt_num(u['observedDealt'])} | 未建模直伤(治疗/纯坦) | — | 未建模 |"
+                )
+            else:
+                hi = u.get("highError", False)
+                err_s = f"{u['relErrorPct']:+.1f}%" + (" ⚠" if hi else "")
+                if u["inP10P90"]:
+                    mark = "✓(宽区间/高偏差⚠)" if hi else "✓"
+                else:
+                    mark = "✗(高偏差⚠)" if hi else "✗"
+                lines.append(
+                    f"| {u['unit']} | {_fmt_num(u['observedDealt'])} | {_fmt_num(u['simMeanDealt'])} "
+                    f"({_fmt_num(u['simP10'])}–{_fmt_num(u['simP90'])}) | {err_s} | {mark} |"
+                )
         lines.append("")
 
     if res["optimizations"]:
         lines.append(f"{h_sub} {'9.2' if as_section_9 else '2.'} 分角色 L1 全词条池反事实寻优推荐")
         lines.append("")
+        lines.append(
+            "> *口径说明：L1 基于本场实机逐击记录做确定性反事实重放，当前配装期望输出严格等于本场实测直伤（与 §1 随机仿真口径独立）。*"
+        )
         obj_label = {"dps": "最大化期望输出(DPS)", "ehp": "最大化有效生存(EHP/防倒坦)", "balanced": "攻防均衡(前卫副C)"}
         for opt in res["optimizations"]:
             b_ev = opt["baselineEval"]
@@ -3085,7 +3199,14 @@ def render_model_markdown(res, catalog, as_section_9=False):
                 c_st = c_ev["stats"]
                 c_lbl = cand["loadout"].format_label(catalog, compact=True)
                 same_mark = " *(即当前配装)*" if c_lbl == cur_s else ""
-                l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**" if "l2WinRate" in cand else ""
+                l2_s = ""
+                if "l2WinRate" in cand:
+                    ci_h = cand.get("l2WinDeltaCi95HalfPct")
+                    if ci_h is not None and ci_h > 0.0:
+                        sig_tag = "显著" if cand.get("l2WinSignificant") else "噪声内"
+                        l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}% ±{ci_h:.1f}%, {sig_tag})**"
+                    else:
+                        l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**"
                 lines.append(
                     f"  - **Top {idx}**{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
                     f"有效生命 **{_fmt_num(c_ev['ehpIndex'])}** ({cand['ehpDeltaPct']:+.1f}%) | "
@@ -3100,8 +3221,16 @@ def render_model_markdown(res, catalog, as_section_9=False):
             w_mc = wr["mc"]
             wr_s = ""
             if w_mc and mc:
-                d_wr = (w_mc["winRate"] - mc["winRate"]) * 100.0
-                wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%)**，均时长 {w_mc['avgDurationSec']:.1f}s"
+                pd = wr.get("pairedDelta")
+                if pd and pd.get("runs", 0) > 0:
+                    sig_tag = "显著" if pd.get("significant") else ("runs偏少/置信不足" if pd["runs"] < 200 else "噪声内")
+                    wr_s = (
+                        f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% "
+                        f"({pd['deltaPct']:+.1f}% ±{pd['ci95HalfPct']:.1f}%, {sig_tag})**，均时长 {w_mc['avgDurationSec']:.1f}s"
+                    )
+                else:
+                    d_wr = (w_mc["winRate"] - mc["winRate"]) * 100.0
+                    wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%)**，均时长 {w_mc['avgDurationSec']:.1f}s"
             lines.append(f"- **{wr['label']}**{wr_s}")
             for ud in wr["unitDiffs"]:
                 lines.append(
@@ -3115,19 +3244,29 @@ def render_model_markdown(res, catalog, as_section_9=False):
 
 
 def serialize_model_json(res, catalog):
+    def _clean_mc(m):
+        return {k: v for k, v in m.items() if not k.startswith("_")} if isinstance(m, dict) else m
+
     env_clean = {k: v for k, v in res["environment"].items() if not k.startswith("_")}
+    whatif_clean = [
+        {**wr, "mc": _clean_mc(wr.get("mc"))}
+        for wr in (res.get("whatifResults") or [])
+    ]
     out = {
         "schemaVersion": res["schemaVersion"],
         "battleFile": res["battleFile"],
         "quest": res["quest"],
+        "observedResult": res.get("observedResult"),
+        "observedResultLabel": res.get("observedResultLabel"),
+        "hasObservedResult": res.get("hasObservedResult"),
         "durationObserved": res["durationObserved"],
         "elapsedSec": res["elapsedSec"],
         "environment": env_clean,
-        "baselineSim": res["baselineSim"],
+        "baselineSim": _clean_mc(res["baselineSim"]),
         "backtest": res.get("backtest"),
         "optimizations": [],
         "l2Verifications": res["l2Verifications"],
-        "whatifResults": res["whatifResults"],
+        "whatifResults": whatif_clean,
     }
     for opt in res["optimizations"]:
         cands = []
@@ -3148,6 +3287,9 @@ def serialize_model_json(res, catalog):
             if "l2WinRate" in c:
                 entry["l2WinRate"] = round(c["l2WinRate"], 4)
                 entry["l2WinDeltaPct"] = round(c["l2WinDeltaPct"], 2)
+                if "l2WinDeltaCi95HalfPct" in c:
+                    entry["l2WinDeltaCi95HalfPct"] = round(c["l2WinDeltaCi95HalfPct"], 2)
+                    entry["l2WinSignificant"] = bool(c.get("l2WinSignificant"))
             cands.append(entry)
         out["optimizations"].append({
             "unit": opt["unit"],
@@ -3394,6 +3536,20 @@ def run_selftest():
             and abs(hp_uc["chassis"]["passive_inbattle_aspd"] - 100.0) < 1e-2
         )
 
+        # Regression 5: Paired CRN delta CI, unmodelledDamage flag, and citadel observedResult inference
+        pd_sig = _paired_winrate_delta([0] * 100, [1] * 25 + [0] * 75)
+        pd_noise = _paired_winrate_delta([0] * 100, [1, 1] + [0] * 98)
+        inf_win = _infer_observed_result({"result": None, "actors": [{"team": 1, "kind": "C", "survival": {"endHpPct": 90.0}}, {"team": 2, "kind": "C", "survival": {"endHpPct": 0.0, "dead": True}}]})
+        inf_none = _infer_observed_result({"result": None, "actors": []})
+        crn_and_flags_ok = (
+            abs(pd_sig["deltaPct"] - 25.0) < 1e-2
+            and pd_sig["significant"] is True
+            and pd_noise["significant"] is False
+            and inf_win[0] == "Win(inferred)" and inf_win[1] is True
+            and inf_none[1] is False
+            and all("modelledDamage" in u and "highError" in u for u in bt["units"])
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -3409,6 +3565,7 @@ def run_selftest():
             ("unilateral heal reversal scoped to victim team only", unilateral_rev_ok),
             ("duplicate (team, name) actor keys merged cleanly", dup_merge_ok),
             ("in-battle ASPD takes max only (only Potential & 【撃速】 stack)", aspd_max_rule_ok),
+            ("paired CRN 95% CI, modelledDamage flag, and citadel result inference", crn_and_flags_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

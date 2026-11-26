@@ -85,7 +85,7 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
   自动将基线仿真结果与本场实测全队直伤、分角色 P10-P90 区间及战斗时长做误差对照。
 
 常用命令(在游戏根目录执行):
-  # 1. 对最新一场跑完整建模(L1 寻优 + L2 2000 局胜率仿真 + 回测)
+  # 1. 对最新一场跑完整建模(L1 寻优 + L2 2000 局胜率仿真 + 回测,含 Top-2 复验约 1-2 分钟)
   python _dpsm_work/battle_model.py --latest --runs 2000
 
   # 2. 指定某场战斗(可填路径/文件名/编号子串如 003)
@@ -97,7 +97,7 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
   # 4. 指定优化目标: auto(自动) | dps(最大输出) | ehp(最大生存防倒坦) | balanced(攻防均衡)
   python _dpsm_work/battle_model.py --latest --unit ブラヴァ --objective balanced --runs 1000
 
-  # 5. 极速纯 L1 配装寻优(不跑蒙特卡洛,1-2 秒出结果)
+  # 5. 纯 L1 配装寻优(不跑蒙特卡洛,冷启动读主表约 5-6 秒出结果)
   python _dpsm_work/battle_model.py --latest --runs 0
 
   # 6. 仅跑 L2 回测精度校验(核对模型对本场的拟合误差)
