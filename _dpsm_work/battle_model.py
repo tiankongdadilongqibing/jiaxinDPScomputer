@@ -1063,6 +1063,8 @@ def detect_battle_environment(data):
     events = data.get("events") or []
     quest = data.get("quest")
     actors = data.get("actors") or []
+    # Note: masterdata quest.json id=9999 is literally "PvP用（本番）" (Arena PvP).
+    # Legacy regression docs call 9999 "训练场 / not_comparable" only because opponent rosters vary per match.
     is_pvp = (quest == 9999) or any(a.get("team") == 2 and a.get("kind") == "P" for a in actors)
     actor_team_by_key = {a.get("key"): (1 if a.get("team") == 1 else 2) for a in actors if a.get("key") is not None}
 

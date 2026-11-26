@@ -12,7 +12,8 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
      python _dpsm_work/deploy.py --tag <标签>)
 3. 启动游戏。配置文件位于:
      BepInEx\config\dev.dpsmeter.cfg
-   (首次使用可参考 dev.dpsmeter.player.cfg.example 精简玩家模板。)
+   (首次使用可参考精简玩家模板: 发行包内 BepInEx\config\dev.dpsmeter.player.cfg.example
+    / 本地仓库内 _dpsm_work\dev.dpsmeter.player.cfg。)
 
 二、游戏内悬浮窗与快捷键
 - F8 : 显示 / 隐藏悬浮窗
@@ -153,8 +154,9 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
 4. 动态转攻联动: 自动剥离 calc.atkAdd 中的技能/队友转攻再拆解白字底盘,并联动自身与队友的
    HP/物防/魔防转攻(如 ヒメリナ 30% HP->ATK 与 [闇惑]モネモネ 4% HP->ATK)。
 5. 回复反转: 按实测受击阵营单边生效,遵循“先按缺血量实奶、再按名义治疗量×反转倍率扣血”。
-6. 读数建议: 评估某一次微调是否真涨胜率,请看“同一场战报基线内”的同种子 CRN 配对差值
-   (L2 胜率 delta),不要直接拿两场不同对手或不同快照时点的绝对胜率相减。
+6. 读数建议: L2 离散时间轴仿真按“团队趋势可信 + 同场同种子 CRN 换装差值(delta)”使用,
+   单角色的仿真均值与单场绝对胜率存在离散随机误差,只看方向、不当精确预测;评估微调收益时
+   请看“同一场战报基线内”的 L2 胜率 delta,不要直接拿两场不同对手或不同快照时点的绝对胜率相减。
 
 八、回退与卸载
 - 回退: 关闭游戏后,从 _dpsm_work\deploy-backup\ 对应备份目录将旧版 DpsMeter.dll 覆盖回
