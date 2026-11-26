@@ -9,8 +9,8 @@
     "prefix8": "66264B69",
     "sha256": "66264B694720C6DD4E8EE76A703E672F12BA3EF2D77E6946E1D72F3182736F89"
   },
-  "generatedAt": "2026-11-26T01:49:15",
-  "latestAcceptance": "acceptance_r115",
+  "generatedAt": "2026-11-26T23:04:58",
+  "latestAcceptance": "acceptance_r116",
   "liveExports": {
     "byVersion": {
       "1.7.57": 1,
@@ -19,12 +19,13 @@
       "1.7.60": 616,
       "1.7.61": 153,
       "1.7.62": 70,
-      "1.7.63": 27
+      "1.7.63": 27,
+      "1.7.64": 3
     },
     "otherQuests": 652,
     "quest411001": 31,
-    "quest9999": 303,
-    "total": 986
+    "quest9999": 306,
+    "total": 989
   },
   "schema": "status-snapshot/1",
   "source": {

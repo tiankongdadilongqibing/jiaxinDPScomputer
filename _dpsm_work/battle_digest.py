@@ -260,6 +260,7 @@ class MasterLookup:
         lines.append(
             "- **装备规则**：每名角色最多装备 **2 枚不同种类的主刻印**（同种主刻印只能佩戴一个，且两枚主刻印若存在同种属性加成则**只取最高值、不叠加**；强化等级 Lv1–Lv5），"
             "每枚主刻印附带 **2 条互不相同的变异副词条**（共最多 4 条副词条；两枚主刻印之间的同种变异副词条可正常叠加）。"
+            "**攻速特殊规则**：角色局内只能吃到最高的那个攻速乘区（神器/变异副词条/局内攻速 Buff 彼此冲突只取最高），唯二能无冲突叠加的攻速乘区只有 **潜能中的攻速** 和 **`【撃速】の刻印` (+30%)**。"
         )
         if self.engraving_abilities:
             main_items = []
@@ -827,13 +828,46 @@ def analyze_single(path, data, master):
     skill_rows = skill_tl.get("rows") or []
     enemy_skill_rows = skill_tl.get("enemyRows") or []
 
-    # Team healing totals from events (covers both sides accurately in PvP)
+    # Team healing totals & enemy->ally hitType (physical/magical/penetration) breakdown from events
     team_heal = {1: 0, 2: 0}
+    actor_ht_by_key = {a.get("key"): ((a.get("profile") or {}).get("hitType") or 0) for a in actors}
+    actor_team_by_key = {a.get("key"): a.get("team") for a in actors}
+    enemy_ht_totals = collections.defaultdict(int)       # ht_bucket -> nominal
+    enemy_ht_hits = collections.defaultdict(int)         # ht_bucket -> hits
+    vic_ht_totals = collections.defaultdict(lambda: collections.defaultdict(int))  # vicName -> {ht_bucket: nominal}
+
+    def _ht_bucket(ht):
+        if ht in (1, 5):
+            return "phys"
+        if ht == 2:
+            return "mag"
+        if ht == 3:
+            return "pen"
+        return "other"
+
     for ev in events:
-        if ev.get("type") == "heal":
+        etype = ev.get("type")
+        if etype == "heal":
             vt = ev.get("vicTeam")
             if vt in team_heal:
                 team_heal[vt] += int(ev.get("amount") or 0)
+        elif etype == "dmg" and not ev.get("friendly"):
+            at = ev.get("atkTeam") or actor_team_by_key.get(ev.get("atkKey"))
+            vt = ev.get("vicTeam") or actor_team_by_key.get(ev.get("vicKey"))
+            if at == 2 and vt == 1:
+                calc = ev.get("calc") or {}
+                ht = calc.get("hitType")
+                if ht is None:
+                    ht = ev.get("calcHitType")
+                if ht is None:
+                    ht = actor_ht_by_key.get(ev.get("atkKey"), 0)
+                bk = _ht_bucket(ht)
+                amt = int(ev.get("nominal") or ev.get("amount") or 0)
+                if amt > 0:
+                    enemy_ht_totals[bk] += amt
+                    enemy_ht_hits[bk] += 1
+                    vname = ev.get("victim") or (actor_by_key.get(ev.get("vicKey")) or {}).get("name") or f"#{ev.get('vicKey')}"
+                    vic_ht_totals[vname][bk] += amt
 
     return {
         "path": path,
@@ -872,11 +906,18 @@ def analyze_single(path, data, master):
         "hpTrace": hp_tr,
         "liveRange": live_range,
         "teamHeal": team_heal,
+        "enemyHitTypeTotals": dict(enemy_ht_totals),
+        "enemyHitTypeHits": dict(enemy_ht_hits),
+        "vicHitTypeTotals": {k: dict(v) for k, v in vic_ht_totals.items()},
     }
 
 
 def _actor_build_signature(ally_rows, master=None):
-    """Map actor name -> dict of equipped items/abilities for A/B diff."""
+    """Map actor name -> dict of equipped items/abilities for A/B diff.
+
+    Aggregates duplicate non-summon actor keys sharing the same name (e.g. mid-battle
+    re-instantiation) so totals/direct/assist/taken are summed rather than overwritten.
+    """
     sig = {}
     for r in ally_rows:
         if r["summon"]:
@@ -904,16 +945,31 @@ def _actor_build_signature(ally_rows, master=None):
             for eq in r["profile"]["equips"]:
                 eq_list.append(f"{eq.get('name') or eq.get('itemId')}(P+{eq.get('power', 0)})")
             eq_list.sort()
-        sig[name] = {
-            "abilities": ab_set,
-            "equips": eq_list,
-            "total": r["total"],
-            "direct": r["direct"],
-            "assist": r["assist"],
-            "taken": r["taken"],
-            "dps": r["dps"],
-            "survival": r["survival"],
-        }
+        weight = (1 if ab_set else 0, r["direct"] + r["taken"] + r["total"])
+        if name not in sig:
+            sig[name] = {
+                "abilities": ab_set,
+                "equips": eq_list,
+                "total": r["total"],
+                "direct": r["direct"],
+                "assist": r["assist"],
+                "taken": r["taken"],
+                "dps": r["dps"],
+                "survival": r["survival"],
+                "_primaryWeight": weight,
+            }
+        else:
+            prev = sig[name]
+            prev["total"] += r["total"]
+            prev["direct"] += r["direct"]
+            prev["assist"] += r["assist"]
+            prev["taken"] += r["taken"]
+            prev["dps"] += r["dps"]
+            if weight > prev["_primaryWeight"]:
+                prev["abilities"] = ab_set
+                prev["equips"] = eq_list
+                prev["survival"] = r["survival"]
+                prev["_primaryWeight"] = weight
     return sig
 
 
@@ -1197,7 +1253,19 @@ def render_digest_markdown(primary, waves, master, baseline=None):
     if moved_lines:
         lines.append("- **实战异常抗性波动**：" + " | ".join(moved_lines))
 
+    # Enemy physical / magical / penetration damage composition (enemy -> ally)
+    e_ht = primary.get("enemyHitTypeTotals") or {}
+    e_ht_tot = sum(e_ht.values())
+    if e_ht_tot > 0:
+        ht_labels = [("phys", "物理"), ("mag", "魔法"), ("pen", "贯通追伤"), ("other", "其他")]
+        ht_parts = [
+            f"{lbl} **{_fmt_pct(e_ht[k], e_ht_tot)}**({_fmt_num(e_ht[k])})"
+            for k, lbl in ht_labels if e_ht.get(k, 0) > 0
+        ]
+        lines.append(f"- **敌方伤害类型构成（敌→我名义伤害 {_fmt_num(e_ht_tot)}）**：" + " | ".join(ht_parts))
+
     # Taken breakdown top victims
+    vic_ht_map = primary.get("vicHitTypeTotals") or {}
     tb_actors = sorted(
         [a for a in (primary["takenBreakdown"].get("actors") or []) if a.get("ally")],
         key=lambda x: x.get("nominal", 0),
@@ -1211,8 +1279,15 @@ def render_digest_markdown(primary, waves, master, baseline=None):
             by_atk = sorted(ta.get("byAttacker") or [], key=lambda x: x.get("amount", 0), reverse=True)[:3]
             atk_s = ", ".join(f"{x.get('name')}:{_fmt_num(x.get('amount'))}" for x in by_atk)
             ff_s = f"（含友伤/反转 {_fmt_num(ta.get('friendly'))}）" if (ta.get("friendly") or 0) > 0 else ""
+            vht = vic_ht_map.get(ta.get("name")) or {}
+            vht_tot = sum(vht.values())
+            ht_s = ""
+            if vht_tot > 0:
+                vp = [f"{lbl}{vht[k] * 100.0 / vht_tot:.0f}%" for k, lbl in (("phys", "物"), ("mag", "魔"), ("pen", "贯")) if vht.get(k, 0) > 0]
+                if vp:
+                    ht_s = f" [{'/'.join(vp)}]"
             lines.append(
-                f"  - **{ta.get('name')}**({ta.get('positionLabel') or '?'})：承伤 {_fmt_num(ta.get('taken'))} / 名义 {_fmt_num(ta.get('nominal'))}{ff_s}"
+                f"  - **{ta.get('name')}**({ta.get('positionLabel') or '?'})：承伤 {_fmt_num(ta.get('taken'))} / 名义 {_fmt_num(ta.get('nominal'))}{ht_s}{ff_s}"
                 + (f" — 主要来源：{atk_s}" if atk_s else "")
             )
 
@@ -1302,12 +1377,44 @@ def render_digest_markdown(primary, waves, master, baseline=None):
         )
         ally_by_name = {}
         for r in primary["allyRows"]:
-            if not r["summon"] and (r["name"] not in ally_by_name or r["direct"] + r["taken"] + r["healGiven"] > ally_by_name[r["name"]]["direct"] + ally_by_name[r["name"]]["taken"] + ally_by_name[r["name"]]["healGiven"]):
-                ally_by_name[r["name"]] = r
+            if r["summon"]:
+                continue
+            nm = r["name"]
+            w = r["direct"] + r["taken"] + r["healGiven"]
+            if nm not in ally_by_name:
+                ally_by_name[nm] = dict(r, _w=w)
+            else:
+                prev = ally_by_name[nm]
+                if w > prev["_w"]:
+                    merged = dict(r, _w=w)
+                    merged["direct"] += prev["direct"]
+                    merged["taken"] += prev["taken"]
+                    merged["healGiven"] += prev["healGiven"]
+                    merged["total"] += prev["total"]
+                    ally_by_name[nm] = merged
+                else:
+                    prev["direct"] += r["direct"]
+                    prev["taken"] += r["taken"]
+                    prev["healGiven"] += r["healGiven"]
+                    prev["total"] += r["total"]
         enemy_by_name = {}
         for e in primary["enemyRows"]:
-            if e["name"] not in enemy_by_name or e["dealt"] + e["taken"] + e["healGiven"] > enemy_by_name[e["name"]]["dealt"] + enemy_by_name[e["name"]]["taken"] + enemy_by_name[e["name"]]["healGiven"]:
-                enemy_by_name[e["name"]] = e
+            nm = e["name"]
+            w = e["dealt"] + e["taken"] + e["healGiven"]
+            if nm not in enemy_by_name:
+                enemy_by_name[nm] = dict(e, _w=w)
+            else:
+                prev = enemy_by_name[nm]
+                if w > prev["_w"]:
+                    merged = dict(e, _w=w)
+                    merged["dealt"] += prev["dealt"]
+                    merged["taken"] += prev["taken"]
+                    merged["healGiven"] += prev["healGiven"]
+                    enemy_by_name[nm] = merged
+                else:
+                    prev["dealt"] += e["dealt"]
+                    prev["taken"] += e["taken"]
+                    prev["healGiven"] += e["healGiven"]
 
         def _brief_side(row, is_ally):
             if not row:
@@ -1583,7 +1690,10 @@ def run_selftest():
                     "critObserved": 1,
                     "calc": {"power": 20000, "effectiveDefense": 8000, "base": 12000, "dealtMult": 2.0, "takenMult": 1.5, "critDamageRate": 150, "attrMult": 1.3, "residual": 1.0},
                 }
-            ] * 12,
+            ] * 12 + [
+                {"t": 12.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "atkTeam": 2, "vicTeam": 1, "victim": "主C", "amount": 300000, "nominal": 300000, "calc": {"hitType": 1}},
+                {"t": 13.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "atkTeam": 2, "vicTeam": 1, "victim": "主C", "amount": 200000, "nominal": 200000, "calc": {"hitType": 2}},
+            ],
         }
 
         cur_exp = json.loads(json.dumps(base_exp))
@@ -1613,6 +1723,17 @@ def run_selftest():
                 {"slot": 10, "slotName": "刻印", "id": 28, "level": 1, "name": "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）", "talents": [{"i": 0, "type": 1041, "timing": "Passive", "p": [30, 0, 0]}]},
             ],
             "talents": [],
+        })
+        # Duplicate ally key sharing same name (mid-battle re-instantiation) must sum, not overwrite
+        cur_exp["actors"].append({
+            "key": 5, "name": "主C", "team": 1, "kind": "P", "summon": False,
+            "dealt": 50000, "taken": 0, "hit": 2, "maxHit": 25000,
+            "survival": {"minHpPct": 100.0, "endHpPct": 100.0, "dead": False, "deathCount": 0},
+            "abilities": [],
+            "talents": [],
+        })
+        cur_exp["contribution"]["actors"].append({
+            "key": 5, "name": "主C", "directDamage": 50000, "baseDamage": 50000, "selfAdded": 0, "assistAdded": 0, "receivedAssist": 0, "totalCredit": 50000,
         })
 
         p_base = os.path.join(exp_dir, "battle_411001_20261124_200000__B-BASE-001.json")
@@ -1644,6 +1765,8 @@ def run_selftest():
             ("enemy engravings rendered in PvP view", "【活力】Lv5" in md_cur and "敌方详细配装快照（PvP）" in md_cur),
             ("dead talent cleared when activated", "[0触发告警]" not in md_cur),
             ("AB diff shows delta and loadout swap", "A/B 对比" in md_cur and "凍結の聖杯(Lv5) -> 貫通の聖杯(Lv5)" in md_cur and "+40.0%" in md_cur and "[变异]攻撃時、攻撃力の10%の貫通ダメージを追加で与える" in md_cur),
+            ("duplicate ally keys summed in AB diff (not overwritten)", "| 主C | 60.0万 | 95.0万 | +350,000 (+58.3%) | +400,000 |" in md_cur),
+            ("enemy physical/magical hitType breakdown rendered", "敌方伤害类型构成" in md_base and "物理 **60.0%**" in md_base and "魔法 **40.0%**" in md_base and "[物60%/魔40%]" in md_base),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

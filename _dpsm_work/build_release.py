@@ -20,7 +20,6 @@ CSPROJ = os.path.join(SRC_DIR, "DpsMeter.csproj")
 BUILD_INFO = os.path.join(SRC_DIR, "BuildInfo.cs")
 BUILT_DLL = os.path.join(SRC_DIR, "bin", "Release", "DpsMeter.dll")
 TESTS_PROJ = os.path.join(HERE, "tests", "BehaviorTests", "BehaviorTests.csproj")
-INSTALL_DOC = os.path.join(ROOT, "安装说明.txt")
 USAGE_DOC = os.path.join(ROOT, "DpsMeter-使用说明-完整版.txt")
 PLAYER_CFG_TEMPLATE = os.path.join(HERE, "dev.dpsmeter.player.cfg")
 
@@ -134,7 +133,6 @@ def main():
         return 1
 
     extras = [
-        ("INSTALL.txt", INSTALL_DOC),
         ("USAGE.txt", USAGE_DOC),
         ("BepInEx/config/dev.dpsmeter.player.cfg.example", PLAYER_CFG_TEMPLATE),
     ]

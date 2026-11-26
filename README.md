@@ -79,32 +79,18 @@ BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 
   (例:2026-10-05 那一场为 8,375,105.67（4.33%，unknown_kind）与 337,906（75 击,全在ショゴス）)。
 - 插件的 masterdata 转储每次运行都会重写,可用于**逐字节回归对照**(见 _dpsm_work/batch_inputs/r42-masterdata)。
 
-## 7. 分析战斗数据的路径
+## 7. 分析战斗数据与离线建模
 
-给代理/新协作者的最短路径(每步都有权威文档,**不要从"挑最新那个文件"开始**):
-
-1. **选场**:`python _dpsm_work/battle_select.py list|resolve|compare` —— 按战斗编号
-   (`B-{启动命名空间}-{序号}`)把编号精确解析成文件清单;旧档按 `legacy:<sha256>` 引用。
-   训练场 9999 与未终局会被 `compare` 拒绝(这是设计)。详见 `_dpsm_work/REPORT-精确选场-R56.md` §7。
-2. **取证**:战斗结束默认写出自包含证据包(`BepInEx/plugins/DpsMeter/extract/`,由 `ExtractOnBattleEnd`
-   控制,默认开),用 `python _dpsm_work/extract_verify.py` 校验 manifest 与未归因普查。
-3. **AI 战后评价与配装/配队简报(手动开启)**:
-   - 生成简报(零网络,自动做同关 A/B 对比、0 触发词条与乘区瓶颈检测,并可一键复制到剪贴板):
-     `python _dpsm_work/battle_digest.py --latest --compare-prev --clip`
-   - 离线战斗建模与 L2 回测(L1 反事实全词条池寻优 + L2 蒙特卡洛胜率仿真 + `--backtest` 实测回测误差):
-     `python _dpsm_work/battle_model.py --latest --runs 2000` / `python _dpsm_work/battle_model.py --latest --backtest --runs 400`
-   - 如需手动调用 OpenAI 兼容接口出评(默认关闭,绝不自动发请求):先初始化本地配置
-     `python _dpsm_work/battle_digest.py --init-ai-config`(写入 gitignored `BepInEx/config/dpsmeter_ai.local.json`),填好后手动运行
-     `python _dpsm_work/battle_digest.py --latest --compare-prev --eval`。
-   详见 `_dpsm_work/EXTRACTION-FLOW.md`。
-3. **复算**(一手证据永远是导出文件):在 `_dpsm_work` 下跑
-   `python -m contrib.crosscheck <导出>`(文件里的 `contribution` 段 ↔ 离线核心逐字段)与
-   `python -m contrib.validate`(恒等式 I1–I10)。
-4. **引用**:字段/公式查 `_dpsm_work/CONTRIBUTION-DATA-DICTIONARY.md`;链路、字段字典、实测样例与复现命令
-   查 `_dpsm_work/CONTRIBUTION-TABLE-REPORT.md`(数据分析从它开始)。
-   **两个未归因口径永不相加**——贡献账残差与"攻击者无法识别"的会话口径,必须写明用的是哪一个(见 §6)。
-   **同队/自我伤害分两套口径**:归属侧(`contribution`,schema 1.2 起)**已排除**它,同队量由 `damageLedger.selfTeam*`
-   与 `actors[].friendly` 计数;游戏口径(`totals.dealt`/`perSecDamage`)**仍含**它(数据字典 §1.2/§1.4)。
+- **完整使用手册(唯一权威说明)**:安装、快捷键(F4/F6/F8–F12)、配置项、战报简报与离线战斗建模的完整命令/参数/`--whatif` 配方/已内置机制口径,统一维护在 **[DpsMeter-使用说明-完整版.txt](DpsMeter-使用说明-完整版.txt)**(发版 zip 同步打包该文件,不再在多处重复抄写)。
+- **常用 4 条入口命令**:
+  1. **选场**:`python _dpsm_work/battle_select.py list|resolve|compare`(按 `B-{启动命名空间}-{序号}` 精确选场,见 `_dpsm_work/REPORT-精确选场-R56.md` §7)。
+  2. **取证**:战斗结束默认写自包含证据包(`BepInEx/plugins/DpsMeter/extract/`),用 `python _dpsm_work/extract_verify.py` 校验(见 `_dpsm_work/EXTRACTION-FLOW.md`)。
+  3. **战报简报 & 离线战斗建模(零网络)**:
+     - 简报 + 同关 A/B 对比(含敌方物/魔/贯通伤害构成与 0 触发告警):`python _dpsm_work/battle_digest.py --latest --compare-prev --clip`
+     - 离线建模(L1 全词条池寻优 + L2 蒙特卡洛胜率 + `--backtest` 回测):`python _dpsm_work/battle_model.py --latest --runs 2000`
+     - 二合一导出:`python _dpsm_work/battle_digest.py --latest --compare-prev --with-model --model-runs 1000 --clip`
+  4. **复算与口径**:`_dpsm_work` 下跑 `python -m contrib.crosscheck <导出>` 与 `python -m contrib.validate`;字段字典查 `_dpsm_work/CONTRIBUTION-DATA-DICTIONARY.md` 与 `_dpsm_work/CONTRIBUTION-TABLE-REPORT.md`。**两个未归因口径永不相加**,同队/自我伤害在归属侧(`contribution` 1.2)与游戏口径(`totals.dealt`)分列统计。
+- **协作者/AI 操作铁律**:红线约束、验证循环与编码踩坑见 **[AGENTS.md](AGENTS.md)**;实时版本/哈希/用例/语料数字以 `python _dpsm_work/status_snapshot.py --markdown` 为准。
 
 ## 8. 现状与后续
 

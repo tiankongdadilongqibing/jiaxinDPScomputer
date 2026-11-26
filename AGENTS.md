@@ -31,17 +31,24 @@
     7) python _dpsm_work/n0_acceptance.py --out acceptance_<轮次>       # 必须 0 项
     8) 提交(git commit -F <消息文件>),消息里写清:改了什么、证据是什么、怎么回退
 
-## 3. 文档同步的硬规则(守卫会红)
+## 3. 文档单一事实源(SSOT)与同步硬规则
+
+为了避免同一份信息在多处漂移,每类文档只维护**唯一权威源**:
+- **玩家/离线分析使用手册**:`DpsMeter-使用说明-完整版.txt`(安装、快捷键、简报、建模全参数)
+- **项目门面与构建/部署速览**:`README.md`(不重复抄写使用手册正文)
+- **动态现状数字**(版本 / 部署哈希 / 用例与变异数 / 活语料数):`python _dpsm_work/status_snapshot.py --write --markdown`(产物 `_dpsm_work/STATUS-SNAPSHOT.json`)
+- **发布历史**:`CHANGELOG.md`;**协作者铁律**:本文件 `AGENTS.md`
 
 | 改了 | 必须同步 | 守卫 |
 |---|---|---|
-| 验收的命令数/检查数 | PROJECT-STATUS.md 与文档索引里的"44 条命令 / 76 条检查" | R9 |
-| 部署的 DLL | 索引 / HANDOFF / 报告 / PROJECT-STATUS 里的部署哈希前缀(当前 C1DBBD8F) | R3 |
-| 用例数与变异数 | PROJECT-STATUS.md 的计数行 | 人工+自测 |
-| 新增守卫脚本(.py) | 必须在 _dpsm_work/tool_registry.json 登记(含 status/outputs/expected_exit),否则 B 检查红 | 工具注册表 |
-| 新增 .md | 加进 _dpsm_work/check_docs_123.py 的 FILES 列表 | docs123 |
+| 验收的命令数/检查数 | 现状文档里的命令/检查计数(以最新 `acceptance_*` 为准) | R9 |
+| 部署的 DLL | `STATUS_DOCS`(`DpsMeter-文档索引.md` / `HANDOFF.md` / `PROJECT-STATUS.md`)里的部署哈希前缀 + `status_snapshot.py --write` | R3 |
+| 用例数与变异数 | `status_snapshot.py --write` 与 `PROJECT-STATUS.md` 计数行 | 自测 |
+| 新增守卫脚本(.py) | 必须在 `_dpsm_work/tool_registry.json` 登记(含 status/outputs/expected_exit),否则 B 检查红 | 工具注册表 |
+| 新增 .md | 加进 `_dpsm_work/check_docs_123.py` 的 FILES 列表 | docs123 |
 | 把某事项标为"未做" | 若产物已存在,R12 会红——**别说过期的话** | R12 |
 | 清单/最大 N 文件列表 | 列表条数必须与声明的 N 一致 | R11 |
+| 改动配置/脚本/主表 | 跑 `python _dpsm_work/repo_manifest.py --write --exports _dpsm_work/batch_inputs/rf0` 刷新清单 | repo_manifest |
 
 ## 4. 编码与工具约束(踩过的坑)
 

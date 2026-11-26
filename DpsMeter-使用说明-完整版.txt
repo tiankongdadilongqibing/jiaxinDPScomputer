@@ -1,58 +1,162 @@
-DpsMeter(邪神战记)悬浮窗+图表+导出分析 使用说明
-============================================
-版本:0.9.2+  适用:《邪神戦記 ルルイエ少女隊X》DMM Windows 客户端
-环境:Unity 6000.3.5 / IL2CPP / BepInEx 6(游戏目录已装好)
+DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说明
+============================================================
+版本: 1.7.64  适用: 《邪神戦記 ルルイエ少女隊X》DMM Windows 客户端
+环境: Unity 6000.3.5 / IL2CPP / BepInEx 6 (Windows)
 
 一、安装 / 更新
-1. 关闭游戏
-2. 把 DpsMeter.dll 覆盖到  BepInEx\plugins\DpsMeter\DpsMeter.dll
-   (原版备份:同目录 DpsMeter.dll.0.9.0.bak)
-3. 启动游戏;配置在 BepInEx\config\dev.dpsmeter.cfg
+1. 先完全关闭游戏。
+2. 将 DpsMeter.dll 覆盖到:
+     BepInEx\plugins\DpsMeter\DpsMeter.dll
+   (若为开发者本地仓库,推荐用一键安全脚本部署:
+     python _dpsm_work/deploy.py --dry-run --tag <标签>
+     python _dpsm_work/deploy.py --tag <标签>)
+3. 启动游戏。配置文件位于:
+     BepInEx\config\dev.dpsmeter.cfg
+   (首次使用可参考 dev.dpsmeter.player.cfg.example 精简玩家模板。)
 
-二、悬浮窗(默认 uGUI,底部居中偏下)
-- 顶部行:任务 / 时间(取自游戏战斗时长) / 我方总伤 / 承伤 / 治疗(受) / 敌方总伤 / 未归属
-- 我方栏:每角色 伤害/秒伤/最大单次/受击;治疗(受)(名义)/自回复/给予
-- 敌方栏:敌方单位输出(F11 不影响敌方栏;ShowEnemies 配置关闭)
+二、游戏内悬浮窗与快捷键
+- F8 : 显示 / 隐藏悬浮窗
+- F9 : 重置当前战斗统计
+- F10: 切换 列表视图 <-> 图表视图(累计伤害 / 剩余生命% / 敌方输出)
+- F11: 图表切换 显示双方 / 仅我方
+- F12: 图表切换 累计曲线 / 每秒瞬时 DPS
+- F4 : 技能施放时间轴页(我方技能冷却、触发次数与效果描述)
+- F6 : 受击 / 输出明细页(含受击、护盾授予/吸收、治疗、血量上限变化时间线)
+- 滚轮 / PageUp / PageDown / 方向键: 面板内滚动
 
-三、快捷键
-- F8：显示/隐藏悬浮窗
-- F9：重置当前战斗统计
-- F10：列表 ↔ 图表
-- F11：图表 显示双方 / 仅我方
-- F12：图表 累计 ↔ 每秒瞬时DPS
-- 滚轮(悬停于面板)/ PageUp/PageDown / 方向键：滚动(范围内钳制)
-
-四、图表视图(F10)三张图
-1. 我方 · 累计伤害(各角色DPS,0点左下、单调上升;F12 可切每秒DPS)
-2. 我方 · 剩余生命%(受过伤角色,纵轴0-100%,受伤下降/治疗回弹)
-3. 敌方 · 输出(敌方单位累计;游戏不提供敌方逐单位造成伤害,故为近似)
-- 均带 x 轴秒刻度数字 + 左上角纵轴上限(HP 图显 HP%),曲线2x抗锯齿
-
-五、快捷键对应配置(dev.dpsmeter.cfg)
-- [General] OverlayMode=ugui | imgui | none
-- [General] TimerUsesGameTime=false(默认现实秒| true=游戏逻辑秒,慢动作关用)
+三、主要配置项 (BepInEx\config\dev.dpsmeter.cfg)
+- [General] OverlayMode = ugui | imgui | none
+- [General] TimerUsesGameTime = false (false=现实秒 | true=游戏逻辑秒)
+- [General] ExtractOnBattleEnd = true (战后自动写出自包含证据包)
 - [Overlay] ShowEnemies / ShowSkills / ChartBothSides / WheelScrolls / ChartPerSecond
-- [Debug] VerboseEvents / TraceCandidates
+- [Debug] 诊断探针项默认建议关闭(仅排查公式/异常时开启)
 
-六、战斗数据全量导出(自动)
-- 每场战斗结束自动写:
-  BepInEx\plugins\DpsMeter\exports\battle_<任务>_<时间>.json
-- 内容:totals / actors[](名称/队伍/总伤/承伤/治疗/命中/最大/暴击 + perSecDamage/Taken/Heal + hpPct + sources/skills) / events[](逐事件:时间/类型/受害/攻击/归属/数额/来源/暴击) / unattributedByVictim
-- 注:Source/Crit 因游戏 IL2CPP 内部计算,托管层拿不到,多为空(数据限制)
+四、自动数据导出
+- 每场战斗结束自动写出战报 JSON:
+    BepInEx\plugins\DpsMeter\exports\battle_<关卡>_<时间>__<战斗编号>.json
+- 主数据只读转储目录(神器/刻印/变异词条/技能/关卡等):
+    BepInEx\plugins\DpsMeter\masterdata\
+- 伤害口径提示(1.7.63+):
+  * totals.dealt 为“实际落地伤害”(不含击杀溢出的无效部分);
+  * totals.dealtWithAbsorbed 为接近游戏战报的“含溢出名义伤害”;
+  * overflowCensus 段同时记录落地 / 游戏名义 / 旧口径反事实三组数字。
 
-七、离线精细分析(Python)
-- 依赖:pip install matplotlib numpy
-- 脚本:游戏根目录 dpsmeter_analyze.py
-- 交互窗口: python dpsmeter_analyze.py <json|目录>
-- 保存PNG:   python dpsmeter_analyze.py --save <输出目录> <json|目录>
-- 图:各角色累计/每秒伤害、我方承伤vs治疗、逐事件时间线、汇总、来源分布
-  (来源为空是数据限制;可加未归属TOP等)
-- 导出的 JSON 也可用 Excel/Power BI 等读
+五、离线战报简报 (battle_digest.py, 零网络)
+将单场 2-30MB 原始 JSON 压缩为结构化中文 Markdown 简报,默认输出到:
+    BepInEx\plugins\DpsMeter\digests\digest_<战报名>.md
 
-八、回退
-删除 BepInEx\plugins\DpsMeter\ 或用备份 DpsMeter.dll.0.9.0.bak 覆盖回旧版。
+自动包含:
+1. 战局概览、溢出统计与公式拟合可信度
+2. 我方总贡献 / 基础 / 自拐 / 辅助拐出 / 生存曲线 / 自动瓶颈告警
+3. 输出乘区与战前面板剖析(防减占比、增伤、易伤、暴伤、属倍、溢出率)
+4. 辅助拐链与 Top 10 规则贡献
+5. 配装快照、0 触发死词条检测、完整主刻印与变异词条池参考
+6. 敌方画像、**敌方物理/魔法/贯通伤害类型构成**、我方受击大头(带[物%/魔%/贯%])与护盾观测
+7. 双方技能施放轴、完整技能组快照与 5 秒峰值爆发窗口(+ PvP 敌我双边配装对照)
+8. 可选 A/B 对比表(同关两场配装变更与分角色贡献/直伤/承伤增减)
 
-九、已知限制(如实)
-- 敌方逐单位“造成伤害”:游戏官方统计对面为0,插件只能给“已归属敌方单位 + 我方输出造成的敌方承伤 + 未归属总量”;无法伪造逐单位明细
-- 暴击/伤害来源:IL2CPP 内部计算,托管层不可得(面板以“最大单次”代替)
-- 同名召唤物合并;游戏大版本更新后如需重新编译
+常用命令(在游戏根目录执行):
+  # 分析最新一场并自动对比上一场同关战报,同时复制到剪贴板
+  python _dpsm_work/battle_digest.py --latest --compare-prev --clip
+
+  # 指定两场做 A/B 对比(可填完整路径、文件名或编号子串如 003 / 002)
+  python _dpsm_work/battle_digest.py --battle 003 --compare 002 --clip
+
+  # 简报 + 离线建模二合一(把 L1/L2 建模作为第 9 节附在末尾)
+  python _dpsm_work/battle_digest.py --latest --compare-prev --with-model --model-runs 1000 --clip
+
+  # 可选: 手动调用 OpenAI 兼容接口出评(默认关闭,绝不自动联网)
+  python _dpsm_work/battle_digest.py --init-ai-config
+  # 填好 BepInEx\config\dpsmeter_ai.local.json 后手动执行:
+  python _dpsm_work/battle_digest.py --latest --compare-prev --eval
+
+六、离线战斗建模 (battle_model.py, 零网络)
+基于实机战报与主数据表提供两层建模引擎,默认输出 Markdown + JSON 到:
+    BepInEx\plugins\DpsMeter\models\model_<战报名>.md / .json
+
+- L1 反事实全词条池寻优:
+  基于本场实机逐击记录,枚举合法的 神器 + 双主刻印 + 4 条变异副词条 组合,
+  输出每位核心角色的期望输出(DPS)与有效生命指数(EHP) Top-K 推荐方案。
+- L2 离散时间轴蒙特卡洛仿真(CRN 同随机种子降方差):
+  模拟双边血量、护盾、复活、回避、暴击、冻结/即死、技能冷却与单边回复反转,
+  给出模拟理论胜率(含 95% 置信区间)、败因分布、均结算时长与换装胜率增量。
+- L2 实测回测校验:
+  自动将基线仿真结果与本场实测全队直伤、分角色 P10-P90 区间及战斗时长做误差对照。
+
+常用命令(在游戏根目录执行):
+  # 1. 对最新一场跑完整建模(L1 寻优 + L2 2000 局胜率仿真 + 回测)
+  python _dpsm_work/battle_model.py --latest --runs 2000
+
+  # 2. 指定某场战斗(可填路径/文件名/编号子串如 003)
+  python _dpsm_work/battle_model.py --battle 003 --runs 2000
+
+  # 3. 只优化某一位角色,并锁定当前神器(只搜索刻印与变异副词条)
+  python _dpsm_work/battle_model.py --battle 003 --unit レヴナント --lock-artifacts --runs 1000
+
+  # 4. 指定优化目标: auto(自动) | dps(最大输出) | ehp(最大生存防倒坦) | balanced(攻防均衡)
+  python _dpsm_work/battle_model.py --latest --unit ブラヴァ --objective balanced --runs 1000
+
+  # 5. 极速纯 L1 配装寻优(不跑蒙特卡洛,1-2 秒出结果)
+  python _dpsm_work/battle_model.py --latest --runs 0
+
+  # 6. 仅跑 L2 回测精度校验(核对模型对本场的拟合误差)
+  python _dpsm_work/battle_model.py --latest --backtest --runs 600
+
+  # 7. 只在已有库存神器 / 刻印等级上限内搜索
+  python _dpsm_work/battle_model.py --latest --inventory my_box.json --runs 1000
+  # my_box.json 示例: {"ownedArtifactIds": [10010, 10030, 10120], "maxEngravingLevel": 5}
+
+  # 8. What-if 指定配方同种子对照(精准测算单次换装的理论胜率增量)
+  python _dpsm_work/battle_model.py --battle 003 --whatif recipe.json --runs 2000
+
+  recipe.json 最小示例:
+  {
+    "label": "レヴナント双物减对照",
+    "overrides": [
+      {
+        "unit": "レヴナント",
+        "engravings": [
+          {
+            "main": "【活力】の刻印", "level": 5,
+            "mutates": [
+              "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）",
+              "物理被ダメージ-15%（前衛のみ）"
+            ]
+          },
+          {
+            "main": "【霊避】の刻印", "level": 5,
+            "mutates": [
+              "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）",
+              "物理被ダメージ-15%（前衛のみ）"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+  (支持在顶层写 "recipes": [ {...}, {...} ] 一次对照多套方案;省略 "artifacts" 时保持原神器不变。)
+
+  # 9. 其他实用参数
+  --quest 9999                  筛选 --latest 只看指定关卡(如 9999 竞技场 / 411001 讨伐)
+  --top 5                       每个角色输出的 Top 推荐方案数
+  --seed 42                     固定蒙特卡洛随机种子(便于复现)
+  --no-exclude-teammate-unique  允许搜索队友当前已佩戴的唯一神器
+  --out-md / --out-json         自定义输出路径
+  --selftest                    运行离线自检(无需战报文件)
+
+七、建模已内置的游戏机制规则与读数提示
+1. 会心率上限 50%;回避率无上限(越高越好)。
+2. 每角色最多佩戴 2 枚不同种类的主刻印(同种限 1 枚);两枚主刻印若存在同种属性加成,
+   只取最高值(max)不叠加;变异副词条、神器、角色被动正常叠加(前卫限定词条不对后排生效)。
+3. 攻速特殊规则: 角色局内只能吃到最高的那个攻速乘区(神器攻速 / 变异副词条攻速 / 局内技能与光环攻速
+   彼此冲突只取最高);唯二能无冲突叠加的攻速乘区只有“潜能中的攻速”和“【撃速】の刻印(+30%)”。
+4. 动态转攻联动: 自动剥离 calc.atkAdd 中的技能/队友转攻再拆解白字底盘,并联动自身与队友的
+   HP/物防/魔防转攻(如 ヒメリナ 30% HP->ATK 与 [闇惑]モネモネ 4% HP->ATK)。
+5. 回复反转: 按实测受击阵营单边生效,遵循“先按缺血量实奶、再按名义治疗量×反转倍率扣血”。
+6. 读数建议: 评估某一次微调是否真涨胜率,请看“同一场战报基线内”的同种子 CRN 配对差值
+   (L2 胜率 delta),不要直接拿两场不同对手或不同快照时点的绝对胜率相减。
+
+八、回退与卸载
+- 回退: 关闭游戏后,从 _dpsm_work\deploy-backup\ 对应备份目录将旧版 DpsMeter.dll 覆盖回
+  BepInEx\plugins\DpsMeter\DpsMeter.dll。
+- 卸载: 关闭游戏后删除 BepInEx\plugins\DpsMeter\ 目录即可。

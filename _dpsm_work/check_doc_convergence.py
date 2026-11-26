@@ -62,7 +62,7 @@ DOCS = [
     # It was outside this guard until the plan (section 2) pointed at three wrong numbers inside it.
     ("status", os.path.join(HERE, "PROJECT-STATUS.md")),
 ]
-STATUS_DOCS = ("index", "handoff", "report", "status")
+STATUS_DOCS = ("index", "handoff", "status")
 APPLICABILITY = os.path.join(HERE, "contribution_applicability_report.json")
 
 HIST = ["\u5386\u53f2", "\u5f53\u65f6", "\u62a5\u544a\u751f\u6210\u65f6", "\u62a5\u544a\u65f6",
@@ -195,9 +195,12 @@ def load_truth(app_path=None, exports_dir=None):
         for e in json.loads(read(rp)).get("exports", []):
             app.setdefault(str(e.get("quest")), set()).add(e.get("modelApplicability"))
     app = dict((k, sorted(v)) for k, v in app.items())
+    exp_dir = exports_dir or EXPORTS
+    is_live_exports = os.path.abspath(exp_dir) == os.path.abspath(EXPORTS)
     return {"version": version, "schema": schema, "sha": sha,
-            "exports": len(glob.glob(os.path.join(exports_dir or EXPORTS, "battle_*.json"))),
-            "exportsDir": os.path.relpath(exports_dir or EXPORTS, ROOT).replace(os.sep, "/"),
+            "exports": len(glob.glob(os.path.join(exp_dir, "battle_*.json"))),
+            "exportsDir": os.path.relpath(exp_dir, ROOT).replace(os.sep, "/"),
+            "isLiveExports": is_live_exports,
             "applicability": app, "applicabilitySource": os.path.relpath(rp, ROOT).replace(os.sep, "/"),
             "sectionVersions": export_facts(exports_dir), "acceptance": acceptance_facts(),
             "knownLimits": known_limits(c, read(REPORT_JSON))}
@@ -239,7 +242,11 @@ def audit(docs, truth):
     miss = [n for n in staters if truth["schema"] not in docs[n]]
     add("R4 schema is %s wherever it is stated (0.1-draft only on historical lines)" % truth["schema"],
         not bad and not miss, "stale=%s missing=%s" % (bad[:3], miss))
-    # R5: corpus totals only (a line that names the quest breakdown)
+    # R5: corpus totals only (a line that names the quest breakdown).
+    # On frozen snapshots (e.g. rf0), STATUS_DOCS must state the exact snapshot count.
+    # On the live-growing exports/ directory, live totals are owned by STATUS-SNAPSHOT.json
+    # (status_snapshot.py) so playing a new battle never turns hand-written Markdown red;
+    # stale/contradictory corpus-total claims in any doc still fail.
     bad = []
     pat = "(?:%s)\\s*<?\\**\\s*([0-9]+)\\s*\\u4efd" % "|".join(M_COUNT)
     for n, t in docs.items():
@@ -250,7 +257,11 @@ def audit(docs, truth):
                 if int(m.group(1)) != truth["exports"] and not is_historical(l):
                     bad.append("%s:%d says %s" % (n, i + 1, m.group(0)))
     cur = str(truth["exports"])
-    miss = [n for n in STATUS_DOCS if not re.search(cur + r"\s*\u4efd", docs.get(n, ""))]
+    miss = (
+        []
+        if truth.get("isLiveExports")
+        else [n for n in STATUS_DOCS if not re.search(cur + r"\s*\u4efd", docs.get(n, ""))]
+    )
     add("R5 a corpus total (with the quest breakdown) is %s everywhere it is stated" % cur,
         not bad and not miss, "stale=%s missing=%s" % (bad[:4], miss))
     # R6

@@ -93,7 +93,9 @@ def _empty_effect():
         "def_pct": 0.0,
         "mdef_pct": 0.0,
         "aspd_pct": 0.0,
-        "aspd_nostack": {},       # key -> pct (non-stacking duplicates ignored)
+        "main_eng_aspd": 0.0,     # 【撃速】の刻印 (+30%): stacks without conflict with potential & in-battle ASPD
+        "inbattle_aspd_max": 0.0, # Highest in-battle ASPD source (artifacts/skills/mutates take max only, never stack)
+        "aspd_nostack": {},       # legacy alias kept for compat
         "move_pct": 0.0,
         "crit_rate": 0.0,
         "crit_dmg": 0.0,
@@ -148,13 +150,17 @@ def _merge_effects(eff_list):
             "crit_rate", "crit_dmg", "pen", "heal_rate", "evasion",
             "os_first_cd_pct", "os_atk_pct", "low50_def_pct",
             "def_to_atk_pct", "mdef_to_atk_pct", "hp_to_atk_pct",
-            "as1_crit_3s", "os_crit_3s", "os_aspd_5s", "os_team_aspd_10s",
+            "as1_crit_3s", "os_crit_3s",
             "onhit_pdef_shred", "onhit_mdef_shred",
             "bonus_pen_atk_pct", "as1_bonus_phys_pct", "as1_bonus_mag_pct",
             "onhit_stun", "comeback_short_pct", "os_regen_3s_pct",
             "resist_all_9", "resist_burn",
         ):
             out[k] += e[k]
+        # In-battle ASPD buffs (artifacts / OS5s / team OS10s) and 【撃速】 never stack with same-tier copies: take max
+        for mk in ("main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s"):
+            if e[mk] > out[mk]:
+                out[mk] = e[mk]
         for nk, nv in e["aspd_nostack"].items():
             out["aspd_nostack"][nk] = max(out["aspd_nostack"].get(nk, 0.0), nv)
         for nk, nv in e["start_barrier_nostack"].items():
@@ -173,7 +179,7 @@ def _merge_effects(eff_list):
 
 
 def _total_aspd_pct(eff):
-    return eff["aspd_pct"] + sum(eff["aspd_nostack"].values())
+    return eff["main_eng_aspd"] + max(eff["inbattle_aspd_max"], eff["aspd_pct"])
 
 
 def _total_start_barrier_pct(eff):
@@ -313,10 +319,9 @@ class ModelCatalog:
             elif tid == 21:
                 eff["move_pct"] += val
             elif tid == 26:
+                eff["main_eng_aspd"] = max(eff["main_eng_aspd"], val)
                 if nostack:
                     eff["aspd_nostack"][f"eng_{eng_id}"] = val
-                else:
-                    eff["aspd_pct"] += val
             elif tid == 78:
                 eff["crit_rate"] += val
             elif tid == 80:
@@ -456,6 +461,7 @@ class ModelCatalog:
             return eff
         if "毒と火傷状態の敵" in txt:
             for v, _ in p_by_tid.get(26, []):
+                eff["inbattle_aspd_max"] = max(eff["inbattle_aspd_max"], v)
                 eff["aspd_nostack"][f"art_s{series}"] = v
             vals = [v for v, _ in p_by_tid.get(1005, [])]
             if len(vals) >= 2:
@@ -584,10 +590,9 @@ class ModelCatalog:
             elif tid == 21:
                 eff["move_pct"] += val
             elif tid == 26:
+                eff["inbattle_aspd_max"] = max(eff["inbattle_aspd_max"], val)
                 if nostack:
                     eff["aspd_nostack"][f"art_s{series}"] = val
-                else:
-                    eff["aspd_pct"] += val
             elif tid == 78:
                 eff["crit_rate"] += val
             elif tid == 80:
@@ -628,7 +633,7 @@ def _merge_main_engravings_max(main_effs):
         if not e:
             continue
         for k in (
-            "hp_pct", "atk_pct", "def_pct", "mdef_pct", "aspd_pct", "move_pct",
+            "hp_pct", "atk_pct", "def_pct", "mdef_pct", "aspd_pct", "main_eng_aspd", "move_pct",
             "crit_rate", "crit_dmg", "pen", "heal_rate", "evasion",
         ):
             if e[k] > out[k]:
@@ -762,8 +767,67 @@ def _extract_passive_pcts(actor):
     return pcts
 
 
-def extract_unit_chassis(actor, catalog, cur_loadout):
-    """Recover exact pre-gear chassis so rebuild_stats(cur_loadout) == live stats (0.00% error)."""
+def _group_non_summon_actors(data):
+    """Merge duplicate non-summon actors sharing (team, name) (e.g. mid-battle re-instantiation).
+
+    Returns list of (primary_actor, all_keys_set). Citadels (kind=='C') are kept individual.
+    """
+    groups = {}
+    order = []
+    for a in data.get("actors") or []:
+        if a.get("summon"):
+            continue
+        k = a.get("key")
+        tm = 1 if a.get("team") == 1 else 2
+        nm = a.get("name") or f"#{k}"
+        gkey = (tm, "C", k) if a.get("kind") == "C" else (tm, "U", nm)
+        if gkey not in groups:
+            groups[gkey] = []
+            order.append(gkey)
+        groups[gkey].append(a)
+
+    out = []
+    for gkey in order:
+        lst = groups[gkey]
+        primary = max(
+            lst,
+            key=lambda x: (
+                1 if (x.get("abilities") or []) else 0,
+                1 if (x.get("profile") or {}) else 0,
+                float(x.get("dealt") or 0) + float(x.get("taken") or 0) + float(x.get("healingGiven") or 0),
+            ),
+        )
+        all_keys = {x.get("key") for x in lst if x.get("key") is not None}
+        out.append((primary, all_keys))
+    return out
+
+
+def _actor_keys_for(data, actor):
+    """Return all actor keys belonging to the same non-summon (team, name) unit."""
+    k0 = actor.get("key")
+    if actor.get("summon") or actor.get("kind") == "C":
+        return {k0} if k0 is not None else set()
+    tm = 1 if actor.get("team") == 1 else 2
+    nm = actor.get("name")
+    keys = {
+        a.get("key") for a in (data.get("actors") or [])
+        if not a.get("summon") and a.get("kind") != "C"
+        and (1 if a.get("team") == 1 else 2) == tm
+        and a.get("name") == nm
+        and a.get("key") is not None
+    }
+    if k0 is not None:
+        keys.add(k0)
+    return keys
+
+
+def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=None):
+    """Recover exact pre-gear chassis so rebuild_stats(cur_loadout) == live stats (0.00% error).
+
+    When ``events`` is supplied, strips runtime ``calc.atkAdd`` buff/skill additions
+    (e.g. ヒメリナ 30% HP->ATK or [闇惑]モネモネ 4% HP->ATK) before solving ``atk_chassis``
+    so mid-buff ``profile.live.power`` snapshots never inflate ``%ATK`` sensitivity.
+    """
     prof = actor.get("profile") or {}
     base = prof.get("base") or {}
     live = prof.get("live") or {}
@@ -792,7 +856,38 @@ def extract_unit_chassis(actor, catalog, cur_loadout):
     hp_mult0 = max(0.1, 1.0 + (passives["hp"] + eff0["hp_pct"]) / 100.0)
     def_mult0 = max(0.1, 1.0 + (passives["def"] + eff0["def_pct"]) / 100.0)
     mdef_mult0 = max(0.1, 1.0 + (passives["mdef"] + eff0["mdef_pct"]) / 100.0)
-    aspd_mult0 = max(0.1, 1.0 + (passives["aspd"] + _total_aspd_pct(eff0)) / 100.0)
+
+    # Exact ASPD stacking rule:
+    # - Non-conflicting multipliers: Potential (潜在) ASPD and 【撃速】 engraving (+30%).
+    # - In-battle ASPD tier: ONLY the single highest source applies: max(passive_inbattle, artifact_aspd, os_aspd_5s, os_team_aspd_10s).
+    pot_aspd = 0.0
+    non_pot_passive_aspd = 0.0
+    for ab in actor.get("abilities") or []:
+        if (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10)):
+            continue
+        is_pot = (ab.get("slotName") == "潜在" or ab.get("slot") == 5)
+        for t in ab.get("talents") or []:
+            if t.get("cond"):
+                continue
+            if t.get("type") == 26:
+                pv = float((t.get("p") or [0])[0])
+                if is_pot:
+                    pot_aspd += pv
+                else:
+                    non_pot_passive_aspd = max(non_pot_passive_aspd, pv)
+    eng_aspd0 = eff0["main_eng_aspd"]
+    gear_inb_aspd0 = eff0["inbattle_aspd_max"]
+    base_aspd_raw = float(base.get("atkSpeed") or 0.0)
+    passive_inbattle_aspd = non_pot_passive_aspd
+    if base_aspd_raw > 0.0 and live_aspd > base_aspd_raw + 1.0:
+        obs_ratio = live_aspd / base_aspd_raw
+        # Real exports bake 【撃速】 into base.atkSpeed; synthetic fixtures may put unbuffed base.atkSpeed
+        if not (eng_aspd0 > 0.0 and gear_inb_aspd0 == 0.0 and abs(obs_ratio - (1.0 + eng_aspd0 / 100.0)) < 0.02):
+            obs_inb_pct = max(0.0, (obs_ratio / max(0.1, 1.0 + pot_aspd / 100.0) - 1.0) * 100.0)
+            if obs_inb_pct > gear_inb_aspd0 + 2.0:
+                passive_inbattle_aspd = max(passive_inbattle_aspd, obs_inb_pct)
+    inb_aspd0 = max(passive_inbattle_aspd, gear_inb_aspd0)
+    aspd_mult0 = (1.0 + pot_aspd / 100.0) * (1.0 + eng_aspd0 / 100.0) * (1.0 + inb_aspd0 / 100.0)
 
     conv0 = (
         live_def * (eff0["def_to_atk_pct"] / 100.0)
@@ -800,6 +895,57 @@ def extract_unit_chassis(actor, catalog, cur_loadout):
         + live_hp * (eff0["hp_to_atk_pct"] / 100.0)
     )
     atk_pre_conv0 = max(1.0, live_atk - conv0)
+    non_gear_atk_add0 = 0.0
+    l2_skill_hp_atk_in_live = 0.0
+
+    # Infer true %ATK-scaled base power by stripping runtime calc.atkAdd from observed hits
+    if events:
+        ak_set = set(actor_keys) if actor_keys is not None else {actor.get("key")}
+        pure_samples = []
+        for ev in events:
+            if ev.get("type") != "dmg" or ev.get("friendly") or ev.get("atkKey") not in ak_set:
+                continue
+            calc = ev.get("calc") or {}
+            ap = float(calc.get("attackPower") or 0.0)
+            adds = calc.get("atkAdd") or []
+            if ap <= 0.0 or not adds:
+                continue
+            if any(float(aa.get("rate") or 0.0) != 0.0 for aa in adds):
+                continue
+            add_sum = sum(float(aa.get("dPower") or 0.0) for aa in adds)
+            h_hp = live_hp
+            for aa in adds:
+                lbl = str(aa.get("label") or "")
+                if "refCurrentLife" in lbl:
+                    m = re.search(r"Actual\+(\d+)", lbl)
+                    dp = float(aa.get("dPower") or 0.0)
+                    if m and float(m.group(1)) > 0 and dp > 0:
+                        h_hp = dp / (float(m.group(1)) / 100.0)
+                        break
+            h_conv = (
+                live_def * (eff0["def_to_atk_pct"] / 100.0)
+                + live_mdef * (eff0["mdef_to_atk_pct"] / 100.0)
+                + h_hp * (eff0["hp_to_atk_pct"] / 100.0)
+            )
+            pure = ap - add_sum - h_conv
+            if 1.0 <= pure <= (live_atk - conv0 + 5.0):
+                pure_samples.append(pure)
+        if pure_samples:
+            est_pure = statistics.median(pure_samples)
+            if est_pure < atk_pre_conv0 - 1.0:
+                non_gear_atk_add0 = atk_pre_conv0 - est_pure
+                atk_pre_conv0 = max(1.0, est_pure)
+                # Detect if live.power snapshot already baked in self HP->ATK skill buff (avoid L2 double-count)
+                self_hp_skill_pct = 0.0
+                for sk in prof.get("skills") or []:
+                    m = re.search(r"現在耐久の(\d+)%分の値を攻撃力に加算", str(sk.get("desc") or ""))
+                    if m:
+                        self_hp_skill_pct = max(self_hp_skill_pct, float(m.group(1)))
+                if self_hp_skill_pct > 0.0:
+                    exp_sk_add = live_hp * (self_hp_skill_pct / 100.0)
+                    if non_gear_atk_add0 >= exp_sk_add * 0.85:
+                        l2_skill_hp_atk_in_live = min(non_gear_atk_add0, exp_sk_add)
+
     atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
 
     return {
@@ -809,6 +955,8 @@ def extract_unit_chassis(actor, catalog, cur_loadout):
         "live0": {
             "maxLife": live_hp,
             "power": live_atk,
+            "atkBase": atk_pre_conv0,
+            "gearConv": conv0,
             "def": live_def,
             "mdef": live_mdef,
             "atkSpeed": live_aspd,
@@ -822,9 +970,13 @@ def extract_unit_chassis(actor, catalog, cur_loadout):
         },
         "hp_chassis": live_hp / hp_mult0,
         "atk_chassis": atk_pre_conv0 / atk_mult0,
+        "non_gear_atk_add0": non_gear_atk_add0,
+        "l2_skill_hp_atk_in_live": l2_skill_hp_atk_in_live,
         "def_chassis": live_def / def_mult0,
         "mdef_chassis": live_mdef / mdef_mult0,
-        "aspd_chassis": live_aspd / aspd_mult0,
+        "aspd_chassis": live_aspd / max(0.1, aspd_mult0),
+        "pot_aspd": pot_aspd,
+        "passive_inbattle_aspd": passive_inbattle_aspd,
         "base_crit_nocap": live_crit_nocap - eff0["crit_rate"],
         "base_crit_dmg": live_crit_dmg - eff0["crit_dmg"],
         "base_pen": live_pen - eff0["pen"],
@@ -839,14 +991,18 @@ def rebuild_stats(chassis, catalog, new_loadout):
     hp = chassis["hp_chassis"] * max(0.1, 1.0 + (pas["hp"] + eff["hp_pct"]) / 100.0)
     df = chassis["def_chassis"] * max(0.1, 1.0 + (pas["def"] + eff["def_pct"]) / 100.0)
     mdf = chassis["mdef_chassis"] * max(0.1, 1.0 + (pas["mdef"] + eff["mdef_pct"]) / 100.0)
-    aspd = chassis["aspd_chassis"] * max(0.1, 1.0 + (pas["aspd"] + _total_aspd_pct(eff)) / 100.0)
+    pot_aspd = float(chassis.get("pot_aspd", 0.0))
+    passive_inb = float(chassis.get("passive_inbattle_aspd", 0.0))
+    inb_aspd = max(passive_inb, eff["inbattle_aspd_max"])
+    aspd = chassis["aspd_chassis"] * (1.0 + pot_aspd / 100.0) * (1.0 + eff["main_eng_aspd"] / 100.0) * (1.0 + inb_aspd / 100.0)
     atk_base = chassis["atk_chassis"] * max(0.1, 1.0 + (pas["atk"] + eff["atk_pct"]) / 100.0)
     conv = (
         df * (eff["def_to_atk_pct"] / 100.0)
         + mdf * (eff["mdef_to_atk_pct"] / 100.0)
         + hp * (eff["hp_to_atk_pct"] / 100.0)
     )
-    atk = max(1.0, atk_base + conv)
+    non_gear = float(chassis.get("non_gear_atk_add0", 0.0))
+    atk = max(1.0, atk_base + conv + non_gear)
     crit_nc = chassis["base_crit_nocap"] + eff["crit_rate"]
     climit = chassis["live0"]["critLimit"]
     crit = min(float(climit), max(0.0, crit_nc))
@@ -857,9 +1013,12 @@ def rebuild_stats(chassis, catalog, new_loadout):
     return {
         "maxLife": hp,
         "power": atk,
+        "atkBase": atk_base,
+        "gearConv": conv,
         "def": df,
         "mdef": mdf,
         "atkSpeed": aspd,
+        "inbattleAspdBase": inb_aspd,
         "critRate": crit,
         "critRateNoCap": crit_nc,
         "critLimit": climit,
@@ -905,8 +1064,10 @@ def detect_battle_environment(data):
     quest = data.get("quest")
     actors = data.get("actors") or []
     is_pvp = (quest == 9999) or any(a.get("team") == 2 and a.get("kind") == "P" for a in actors)
+    actor_team_by_key = {a.get("key"): (1 if a.get("team") == 1 else 2) for a in actors if a.get("key") is not None}
 
     rev_times = []
+    rev_times_by_team = {1: [], 2: []}
     rev_ratios = []
     heals_by_vic = collections.defaultdict(list)
     for ev in events:
@@ -917,6 +1078,10 @@ def detect_battle_environment(data):
             t = float(ev.get("t") or 0.0)
             rev_times.append(t)
             vk = ev.get("vicKey")
+            vt = ev.get("vicTeam")
+            if vt not in (1, 2):
+                vt = actor_team_by_key.get(vk, 1)
+            rev_times_by_team[vt].append(t)
             amt = float(ev.get("nominal") or ev.get("amount") or 0)
             # Match closest same-frame/nearby heal to infer exact reversal multiplier
             near = [h for h in heals_by_vic.get(vk, []) if abs(float(h.get("t") or 0.0) - t) <= 0.12]
@@ -926,17 +1091,24 @@ def detect_battle_environment(data):
                 if hamt > 0 and 0.5 <= (amt / hamt) <= 2.5:
                     rev_ratios.append(round(amt / hamt, 2))
 
-    rev_windows = []
-    if rev_times:
-        rev_times.sort()
-        ws, we = rev_times[0], rev_times[0]
-        for t in rev_times[1:]:
+    def _merge_windows(ts):
+        wins = []
+        if not ts:
+            return wins
+        ts = sorted(ts)
+        ws, we = ts[0], ts[0]
+        for t in ts[1:]:
             if t - we <= 4.5:
                 we = t
             else:
-                rev_windows.append((max(0.0, ws - 0.2), we + 0.5))
+                wins.append((max(0.0, ws - 0.2), we + 0.5))
                 ws, we = t, t
-        rev_windows.append((max(0.0, ws - 0.2), we + 0.5))
+        wins.append((max(0.0, ws - 0.2), we + 0.5))
+        return wins
+
+    rev_windows = _merge_windows(rev_times)
+    rev_windows_by_team = {1: _merge_windows(rev_times_by_team[1]), 2: _merge_windows(rev_times_by_team[2])}
+    rev_hits_by_team = {1: len(rev_times_by_team[1]), 2: len(rev_times_by_team[2])}
 
     rev_ratio = statistics.median(rev_ratios) if rev_ratios else (1.2 if rev_times else 0.0)
 
@@ -981,7 +1153,9 @@ def detect_battle_environment(data):
         "healReversalActive": bool(rev_times),
         "healReversalRatio": rev_ratio,
         "healReversalHits": len(rev_times),
+        "healReversalHitsByTeam": rev_hits_by_team,
         "healReversalWindows": rev_windows,
+        "healReversalWindowsByTeam": rev_windows_by_team,
         "medianNonCritResidual": round(global_res, 3),
         "_eventStats": {
             "firstAct": first_act,
@@ -1048,10 +1222,12 @@ def _taken_factor(eff, hit_type, hp_pct, in_os_3s):
 
 def prepare_unit_l1_cache(data, actor, catalog):
     key = actor.get("key")
+    all_keys = _actor_keys_for(data, actor)
     name = actor.get("name") or f"#{key}"
     team = actor.get("team", 1)
     loadout0 = extract_actor_loadout(actor, catalog)
-    chassis = extract_unit_chassis(actor, catalog, loadout0)
+    events = data.get("events") or []
+    chassis = extract_unit_chassis(actor, catalog, loadout0, events=events, actor_keys=all_keys)
     os_stamps, os_dur, as1_stamps, as1_dur = _extract_skill_windows(data, name, team)
     hp_arr = actor.get("hpPct") or []
 
@@ -1061,13 +1237,13 @@ def prepare_unit_l1_cache(data, actor, catalog):
         idx = max(0, min(len(hp_arr) - 1, int(t)))
         return hp_arr[idx] / 10.0
 
-    events = data.get("events") or []
+    live_hp0 = max(1.0, float(chassis["live0"]["maxLife"]))
     out_hits = []
     normal_hit_samples = []
     for ev in events:
         if ev.get("type") != "dmg" or ev.get("friendly"):
             continue
-        if ev.get("atkKey") != key:
+        if ev.get("atkKey") not in all_keys:
             continue
         t = float(ev.get("t") or 0.0)
         amt = float(ev.get("amount") or 0.0)
@@ -1082,13 +1258,36 @@ def prepare_unit_l1_cache(data, actor, catalog):
         vic_st = calc.get("victimStatuses") or []
         vic_blk = bool(calc.get("vicBlocking"))
 
-        # Check self HP->ATK skill conversion (e.g. ヒメリナ 30% current HP -> ATK)
-        self_hp_atk_rate = 0.0
+        # Track ALL runtime stat-to-ATK additions (both self skills like ヒメリナ 30% HP->ATK
+        # and teammate buffs like [闇惑]モネモネ 4% HP->ATK / 100% DEF+MDEF->ATK)
+        atk_add_life = 0.0
+        atk_add_def = 0.0
+        atk_add_mdef = 0.0
+        inferred_hp = None
         for aa in calc.get("atkAdd") or []:
-            if aa.get("byUnit") == name and "refCurrentLife" in str(aa.get("label") or ""):
-                m = re.search(r"Actual\+(\d+)", str(aa.get("label") or ""))
-                if m:
-                    self_hp_atk_rate += float(m.group(1)) / 100.0
+            lbl = str(aa.get("label") or "")
+            dp = float(aa.get("dPower") or 0.0)
+            if dp <= 0.0:
+                continue
+            if "refCurrentLife" in lbl:
+                atk_add_life += dp
+                if inferred_hp is None:
+                    m = re.search(r"Actual\+(\d+)", lbl)
+                    if m and float(m.group(1)) > 0:
+                        inferred_hp = dp / (float(m.group(1)) / 100.0)
+            elif "refCurrentMagicDefense" in lbl:
+                atk_add_mdef += dp
+            elif "refCurrentDefense" in lbl:
+                # Combined Defense + MagicDefense entries (e.g. モネモネ) split proportionally by live def/mdef
+                if "MagicDefense" in str(aa.get("origin") or ""):
+                    d_tot = max(1.0, chassis["live0"]["def"] + chassis["live0"]["mdef"])
+                    atk_add_def += dp * (chassis["live0"]["def"] / d_tot)
+                    atk_add_mdef += dp * (chassis["live0"]["mdef"] / d_tot)
+                else:
+                    atk_add_def += dp
+
+        hp_pct_v = hp_pct_at(t)
+        hp_scale_obs = (inferred_hp / live_hp0) if inferred_hp is not None else (hp_pct_v / 100.0)
 
         is_pen_proc = (ht == 3 and 0.08 <= ratio <= 0.12 and chassis["eff0"]["bonus_pen_atk_pct"] > 0)
         is_as1_proc = (0.18 <= ratio <= 0.22 and (chassis["eff0"]["as1_bonus_phys_pct"] > 0 or chassis["eff0"]["as1_bonus_mag_pct"] > 0))
@@ -1104,7 +1303,8 @@ def prepare_unit_l1_cache(data, actor, catalog):
             "ratio": ratio,
             "rawDef": raw_def,
             "base0": max(1.0, base0),
-            "hpPct": hp_pct_at(t),
+            "hpPct": hp_pct_v,
+            "hpScaleObs": hp_scale_obs,
             "inOs": _in_any_window(t, os_stamps, os_dur),
             "inOs3s": _in_any_window(t, os_stamps, 3.0),
             "inOs5s": _in_any_window(t, os_stamps, 5.0),
@@ -1112,7 +1312,9 @@ def prepare_unit_l1_cache(data, actor, catalog):
             "inAs13s": _in_any_window(t, as1_stamps, 3.0),
             "vicStatuses": vic_st,
             "vicBlocking": vic_blk,
-            "selfHpAtkRate": self_hp_atk_rate,
+            "atkAddLife": atk_add_life,
+            "atkAddDef": atk_add_def,
+            "atkAddMdef": atk_add_mdef,
             "isPenProc": is_pen_proc,
             "isAs1Proc": is_as1_proc,
             "isNormalCadence": is_normal_cadence,
@@ -1133,11 +1335,14 @@ def prepare_unit_l1_cache(data, actor, catalog):
             round(h["rawDef"], 0),
             round(h["base0"], 0),
             round(h["hpPct"], 0),
+            round(h["hpScaleObs"], 3),
             h["inOs"], h["inOs3s"], h["inOs5s"],
             h["inAs1"], h["inAs13s"],
             tuple(h["vicStatuses"]),
             h["vicBlocking"],
-            round(h["selfHpAtkRate"], 4),
+            round(h["atkAddLife"], 0),
+            round(h["atkAddDef"], 0),
+            round(h["atkAddMdef"], 0),
             h["isPenProc"], h["isAs1Proc"], h["isNormalCadence"],
             round(h["takenMult"], 3),
         )
@@ -1152,7 +1357,10 @@ def prepare_unit_l1_cache(data, actor, catalog):
     norm_bucket_map = {}
     norm_buckets = []
     for h in normal_hit_samples:
-        nkey = (round(h["atk0"], 0), round(h["rawDef"], 0), round(h["hpPct"], 0), h["inAs1"], round(h["selfHpAtkRate"], 4), round(h["takenMult"], 3))
+        nkey = (
+            round(h["atk0"], 0), round(h["rawDef"], 0), round(h["hpPct"], 0), round(h["hpScaleObs"], 3),
+            h["inAs1"], round(h["atkAddLife"], 0), round(h["atkAddDef"], 0), round(h["atkAddMdef"], 0), round(h["takenMult"], 3),
+        )
         if nkey in norm_bucket_map:
             norm_bucket_map[nkey]["count"] += 1.0
         else:
@@ -1164,7 +1372,7 @@ def prepare_unit_l1_cache(data, actor, catalog):
     # Incoming timeline for survival replay (dmg + heal + hpTrace + shieldTrace)
     inc_stream = []
     for ev in events:
-        if ev.get("vicKey") != key:
+        if ev.get("vicKey") not in all_keys:
             continue
         t = float(ev.get("t") or 0.0)
         if ev.get("type") == "dmg":
@@ -1182,17 +1390,17 @@ def prepare_unit_l1_cache(data, actor, catalog):
             inc_stream.append({
                 "t": t, "kind": "heal",
                 "amount": float(ev.get("nominal") or ev.get("amount") or 0.0),
-                "fromSelf": (ev.get("atkKey") == key),
+                "fromSelf": (ev.get("atkKey") in all_keys),
             })
     for u in (data.get("hpTrace") or {}).get("units") or []:
-        if u.get("key") == key:
+        if u.get("key") in all_keys:
             for ch in u.get("changes") or []:
                 f_hp = float(ch.get("from") or 1.0)
                 t_hp = float(ch.get("to") or f_hp)
                 if f_hp > 0:
                     inc_stream.append({"t": float(ch.get("t") or 0.0), "kind": "maxhp_scale", "scale": t_hp / f_hp})
     for u in (data.get("shieldTrace") or {}).get("units") or []:
-        if u.get("key") == key:
+        if u.get("key") in all_keys:
             for g in u.get("grants") or []:
                 inc_stream.append({"t": float(g.get("t") or 0.0), "kind": "barrier_set", "life": float(g.get("life") or 0.0)})
     inc_stream.sort(key=lambda x: x["t"])
@@ -1213,6 +1421,7 @@ def prepare_unit_l1_cache(data, actor, catalog):
     return {
         "actor": actor,
         "key": key,
+        "allKeys": all_keys,
         "name": name,
         "team": team,
         "duration": max(1.0, float(data.get("duration") or 30.0)),
@@ -1241,8 +1450,23 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
 
     # 1) Outgoing expected damage replay
     total_dmg = 0.0
-    d_static_atk = st1["power"] - st0["power"]
-    d_hp = st1["maxLife"] - st0["maxLife"]
+    d_base_atk = st1["atkBase"] - st0["atkBase"]
+    d_gear_conv_hp = (st1["maxLife"] * (eff1["hp_to_atk_pct"] / 100.0)) - (st0["maxLife"] * (eff0["hp_to_atk_pct"] / 100.0))
+    d_gear_conv_def = (
+        (st1["def"] * (eff1["def_to_atk_pct"] / 100.0) + st1["mdef"] * (eff1["mdef_to_atk_pct"] / 100.0))
+        - (st0["def"] * (eff0["def_to_atk_pct"] / 100.0) + st0["mdef"] * (eff0["mdef_to_atk_pct"] / 100.0))
+    )
+    hp_ratio = st1["maxLife"] / max(1.0, st0["maxLife"])
+    def_ratio = st1["def"] / max(1.0, st0["def"])
+    mdef_ratio = st1["mdef"] / max(1.0, st0["mdef"])
+
+    def _delta_atk_for_hit(h):
+        d_add = (
+            h["atkAddLife"] * (hp_ratio - 1.0)
+            + h["atkAddDef"] * (def_ratio - 1.0)
+            + h["atkAddMdef"] * (mdef_ratio - 1.0)
+        )
+        return d_base_atk + d_gear_conv_hp * h["hpScaleObs"] + d_gear_conv_def + d_add
 
     pen_copies0 = eff0["bonus_pen_atk_pct"] / 10.0
     pen_copies1 = eff1["bonus_pen_atk_pct"] / 10.0
@@ -1251,14 +1475,14 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
         if h["isPenProc"] and pen_copies0 > 0:
             if pen_copies1 <= 0:
                 continue
-            atk_scale = max(0.1, (h["atk0"] + d_static_atk) / max(1.0, h["atk0"]))
+            d_atk = _delta_atk_for_hit(h)
+            atk_scale = max(0.1, (h["atk0"] + d_atk) / max(1.0, h["atk0"]))
             aspd_s = (st1["atkSpeed"] / max(1.0, st0["atkSpeed"])) if h["isNormalCadence"] else 1.0
             total_dmg += h["amount"] * (pen_copies1 / pen_copies0) * atk_scale * aspd_s
             continue
 
         d_os_atk = ch["atk_chassis"] * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
-        d_skill_hp_atk = d_hp * (h["hpPct"] / 100.0) * h["selfHpAtkRate"]
-        atk1 = max(1.0, h["atk0"] + d_static_atk + d_os_atk + d_skill_hp_atk)
+        atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h) + d_os_atk)
         pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
 
         if h["hitType"] == 3:
@@ -1283,8 +1507,12 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
 
         aspd_ratio = 1.0
         if h["isNormalCadence"]:
-            a0 = st0["atkSpeed"] + ch["aspd_chassis"] * ((eff0["os_aspd_5s"] if h["inOs5s"] else 0.0) / 100.0)
-            a1 = st1["atkSpeed"] + ch["aspd_chassis"] * ((eff1["os_aspd_5s"] if h["inOs5s"] else 0.0) / 100.0)
+            pot_m = 1.0 + float(ch.get("pot_aspd", 0.0)) / 100.0
+            pas_inb = float(ch.get("passive_inbattle_aspd", 0.0))
+            inb0 = max(pas_inb, eff0["inbattle_aspd_max"], eff0["os_aspd_5s"] if h["inOs5s"] else 0.0)
+            inb1 = max(pas_inb, eff1["inbattle_aspd_max"], eff1["os_aspd_5s"] if h["inOs5s"] else 0.0)
+            a0 = ch["aspd_chassis"] * pot_m * (1.0 + eff0["main_eng_aspd"] / 100.0) * (1.0 + inb0 / 100.0)
+            a1 = ch["aspd_chassis"] * pot_m * (1.0 + eff1["main_eng_aspd"] / 100.0) * (1.0 + inb1 / 100.0)
             aspd_ratio = a1 / max(1.0, a0)
 
         total_dmg += h["amount"] * base_ratio * dealt_ratio * crit_ratio * aspd_ratio
@@ -1294,7 +1522,7 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
         aspd_s = st1["atkSpeed"] / max(1.0, st0["atkSpeed"])
         for h in ucache["normalSamples"]:
             cnt = h.get("count", 1.0)
-            atk1 = max(1.0, h["atk0"] + d_static_atk + d_hp * (h["hpPct"] / 100.0) * h["selfHpAtkRate"])
+            atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h))
             total_dmg += cnt * pen_copies1 * (0.10 * atk1) * max(0.2, h["takenMult"]) * aspd_s
 
     for bonus_key, b_ht in (("as1_bonus_phys_pct", 1), ("as1_bonus_mag_pct", 2)):
@@ -1304,7 +1532,7 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
                 if not h["inAs1"]:
                     continue
                 cnt = h.get("count", 1.0)
-                atk1 = max(1.0, h["atk0"] + d_static_atk)
+                atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h))
                 raw_p = atk1 * (abs(b_delta) / 100.0)
                 eff_d = math.floor(h["rawDef"] * (100.0 - st1["penetration"]) / 100.0)
                 b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * max(0.2, h["takenMult"])
@@ -1488,11 +1716,12 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
     cur_loadout = ucache["loadout0"]
     base_eval = evaluate_loadout_l1(ucache, catalog, cur_loadout)
 
-    # Build legal artifact pairs
+    # Build legal artifact pairs (ignore duplicate keys belonging to the same unit)
     teammate_uniques = set()
     if exclude_teammate_unique:
+        self_keys = ucache["allKeys"]
         for other in data.get("actors") or []:
-            if other.get("team") == actor.get("team") and other.get("key") != actor.get("key"):
+            if other.get("team") == actor.get("team") and other.get("key") not in self_keys:
                 for ab in other.get("abilities") or []:
                     if ab.get("slotName") == "神器" or ab.get("slot") == 9:
                         aid = ab.get("id")
@@ -1683,6 +1912,7 @@ def _parse_skill_spec(sk, unit_pos):
         "atkRateDur": 0.0,
         "hpToAtkDur": 0.0,
         "teamHpBuff": 0.0,
+        "vanTempHpBuff": 0.0,
         "vanHpPerm": 0.0,
         "selfHpBuff": 0.0,
         "defBuff": 0.0,
@@ -1713,9 +1943,12 @@ def _parse_skill_spec(sk, unit_pos):
     m = re.search(r"前衛全ての最大耐久が永続で(\d+)%上昇", desc)
     if m:
         spec["vanHpPerm"] = float(m.group(1))
-    m = re.search(r"(?:味方ヴァイス全て|前衛全て)の最大耐久\+(\d+)%", desc)
+    m = re.search(r"(?:味方ヴァイス全て|味方全体)の最大耐久\+(\d+)%", desc)
     if m:
         spec["teamHpBuff"] = float(m.group(1))
+    m = re.search(r"前衛全ての最大耐久\+(\d+)%", desc)
+    if m:
+        spec["vanTempHpBuff"] = float(m.group(1))
     if "効果時間無限、最大耐久+150%" in desc:
         spec["selfHpBuff"] = 150.0
         spec["duration"] = 999.0
@@ -1784,9 +2017,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
     emp_vic_tm_med = est.get("empVicTakenMult") or {}
 
     units = []
-    for a in data.get("actors") or []:
-        if a.get("summon"):
-            continue
+    events = data.get("events") or []
+    for a, all_keys in _group_non_summon_actors(data):
         k = a.get("key")
         name = a.get("name") or f"#{k}"
         team = 1 if a.get("team") == 1 else 2
@@ -1797,10 +2029,12 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
             pos = 3  # Citadel backstop
 
         cur_l = extract_actor_loadout(a, catalog)
-        ch = extract_unit_chassis(a, catalog, cur_l)
+        ch = extract_unit_chassis(a, catalog, cur_l, events=events, actor_keys=all_keys)
         cand_l = loadout_overrides.get((team, name)) or loadout_overrides.get(name) or cur_l
         st = rebuild_stats(ch, catalog, cand_l)
         eff = st["eff"]
+        # Remove self HP->ATK skill buff if it was already baked into live.power snapshot (avoid L2 double-count)
+        l2_power = max(1.0, st["power"] - float(ch.get("l2_skill_hp_atk_in_live", 0.0)))
 
         # Passive status procs from abilities (freeze / instant death / substitution 1060)
         freeze_on_hit = 0.0
@@ -1840,10 +2074,11 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
                 max_hp = max(500_000.0, taken_obs * 1.25)
 
         job = str(prof.get("job") or "")
-        h_cnt = heal_count.get(k, 0)
-        d_cnt = dmg_count.get(k, 0)
+        h_cnt = sum(heal_count.get(ak, 0) for ak in all_keys)
+        d_cnt = sum(dmg_count.get(ak, 0) for ak in all_keys)
         is_healer = ("ヒーラー" in job) or (h_cnt > d_cnt and h_cnt >= 3)
-        engage_t = min(8.0, max(1.0, first_act.get(k, 2.2 if pos == 1 else 3.0)))
+        fa_vals = [first_act[ak] for ak in all_keys if ak in first_act]
+        engage_t = min(8.0, max(1.0, min(fa_vals) if fa_vals else (2.2 if pos == 1 else 3.0)))
 
         # Calibrate base attack interval from observed cadence & live atkSpeed
         sv_obs = a.get("survival") or {}
@@ -1858,9 +2093,10 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
         else:
             atk_interval = 999.0 if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer) else max(0.6, 220.0 / max(50.0, st["atkSpeed"]))
 
-        norm_mult = emp_skill_med.get(k, 1.0 if kind == "P" else 1.2)
+        sm_vals = [emp_skill_med[ak] for ak in all_keys if ak in emp_skill_med]
+        norm_mult = statistics.median(sm_vals) if sm_vals else (1.0 if kind == "P" else 1.2)
         if kind != "P" and not prof and d_cnt > 0:
-            st["power"] = max(st["power"], float(a.get("dealt") or 0) / d_cnt * 1.25)
+            l2_power = max(l2_power, float(a.get("dealt") or 0) / d_cnt * 1.25)
 
         skills_parsed = [_parse_skill_spec(sk, pos) for sk in (prof.get("skills") or []) if sk.get("kind") in ("奥义", "自动1")]
 
@@ -1902,8 +2138,9 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
             t_hp20 *= max(0.0, 1.0 - p / 100.0)
 
         # Fallback for GC'd enemy units (abilities == []) using observed calc.takenMult & mirror unit passives
-        if not (a.get("abilities") or []) and k in emp_vic_tm_med:
-            emp_tm = emp_vic_tm_med[k]
+        tm_vals = [emp_vic_tm_med[ak] for ak in all_keys if ak in emp_vic_tm_med]
+        if not (a.get("abilities") or []) and tm_vals:
+            emp_tm = statistics.median(tm_vals)
             t_phys = emp_tm
             t_mag = emp_tm
             t_all = emp_tm
@@ -1921,7 +2158,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
             "hitType": ch["unit_ctx"]["hitType"] or 1,
             "isHealer": is_healer,
             "maxLife": max_hp,
-            "power": st["power"],
+            "power": l2_power,
             "def": st["def"],
             "mdef": st["mdef"],
             "critRate": st["critRate"],
@@ -1930,6 +2167,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
             "critMult": st["critDmg"] / 100.0,
             "penMult": (100.0 - st["penetration"]) / 100.0,
             "atkSpeed": st["atkSpeed"],
+            "inbattleAspdBase": st["inbattleAspdBase"],
             "healRateMult": st["healRate"] / 100.0,
             "evaProb": st["evasion"] / 100.0,
             "eff": eff,
@@ -1973,6 +2211,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     rev_on = env["healReversalActive"]
     rev_ratio = env["healReversalRatio"]
     rev_wins = env["healReversalWindows"]
+    rev_wins_by_team = env.get("healReversalWindowsByTeam") or {1: rev_wins, 2: rev_wins}
     arena_scale = tpl["arenaScale"]
 
     st_units = []
@@ -2033,28 +2272,33 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             if u["subBase"] > 0 or u["subOs"] > 0:
                 prot_by_team[tm].append(su)
 
-    tb1 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0]  # [hpPct, defPct, mdefPct, until, aspdPct, aspdUntil]
-    tb2 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0]
+    # [allHpPct, defPct, mdefPct, until, aspdPct, aspdUntil, vanHpPct, vanUntil]
+    tb1 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0]
+    tb2 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0]
     team_buffs = {1: tb1, 2: tb2}
 
-    def is_reversal_at(t):
+    def is_reversal_at(t, team):
         if not rev_on:
             return False
-        for ws, we in rev_wins:
+        wins = rev_wins_by_team.get(team) or []
+        if not wins:
+            return False
+        for ws, we in wins:
             if ws <= t <= we:
                 return True
-        if rev_wins and t > rev_wins[-1][1] + 4.0:
-            return ((t - rev_wins[0][0]) % 14.0) <= 6.0
+        if t > wins[-1][1] + 4.0:
+            return ((t - wins[0][0]) % 14.0) <= 6.0
         return False
 
     def refresh_max_hp(su, t):
         tb = team_buffs[su["u"]["team"]]
         t_hp = tb[0] if t <= tb[3] else 0.0
+        v_hp = (tb[6] if t <= tb[7] else 0.0) if su["u"]["pos"] == 1 else 0.0
         self_b = 0.0
         for sks in su["skills"]:
             if t <= sks[2]:
                 self_b += sks[0]["selfHpBuff"]
-        new_m = su["baseMaxHp"] * (1.0 + (su["permHpPct"] + t_hp + self_b) * 0.01)
+        new_m = su["baseMaxHp"] * (1.0 + (su["permHpPct"] + t_hp + v_hp + self_b) * 0.01)
         old_m = su["maxHp"]
         if new_m > old_m + 1.0:
             su["hp"] = min(new_m, su["hp"] + (new_m - old_m))
@@ -2197,7 +2441,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     end_t = tpl["maxSec"]
     for step in range(1, max_steps + 1):
         t = step * dt
-        rev_now = is_reversal_at(t)
+        rev_by_team = {1: is_reversal_at(t, 1), 2: is_reversal_at(t, 2)}
         check_hp_step = (step % 5 == 0)
 
         for su in st_units:
@@ -2211,7 +2455,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 refresh_max_hp(su, t)
             for iv, pct in su["u"]["eff"]["periodic_heals"]:
                 if abs((t % iv) - dt) < 1e-5 and t >= iv - 0.01:
-                    apply_heal(su, su["maxHp"] * (pct * 0.01), t, rev_now)
+                    apply_heal(su, su["maxHp"] * (pct * 0.01), t, rev_by_team[su["u"]["team"]])
 
         for su in st_units:
             if not su["alive"]:
@@ -2234,7 +2478,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     sks[4] += 3.0
                     for al in non_cits_by_team[1] + non_cits_by_team[2]:
                         if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
-                            apply_heal(al, al["maxHp"] * sp["bilateralRegenPct"], t, rev_now)
+                            apply_heal(al, al["maxHp"] * sp["bilateralRegenPct"], t, rev_by_team[al["u"]["team"]])
 
                 sks[1] -= dt
                 if sks[1] <= 0.0 and t >= u["engageT"]:
@@ -2249,8 +2493,9 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         su["os5sUntil"] = t + 5.0
                         if u["osTeamAspd10s"] > 0.0:
                             tb = team_buffs[my_team]
-                            tb[4] = u["osTeamAspd10s"]
-                            tb[5] = t + 10.0
+                            cur_ta = tb[4] if t <= tb[5] else 0.0
+                            tb[4] = max(cur_ta, u["osTeamAspd10s"])
+                            tb[5] = max(tb[5], t + 10.0) if u["osTeamAspd10s"] >= cur_ta else tb[5]
                         if sp["selfHpBuff"] > 0.0:
                             refresh_max_hp(su, t)
                     else:
@@ -2277,6 +2522,14 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         for al in non_cits_by_team[my_team]:
                             if al["alive"]:
                                 refresh_max_hp(al, t)
+                    if sp["vanTempHpBuff"] > 0.0:
+                        tb = team_buffs[my_team]
+                        act_v = (t <= tb[7])
+                        tb[6] = max(tb[6] if act_v else 0.0, sp["vanTempHpBuff"])
+                        tb[7] = max(tb[7], t + dur_s)
+                        for al in vans_by_team[my_team]:
+                            if al["alive"]:
+                                refresh_max_hp(al, t)
                     if sp["barrierAtkMult"] > 0.0:
                         b_val = cur_atk * sp["barrierAtkMult"]
                         for al in vans_by_team[my_team]:
@@ -2286,9 +2539,9 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         h_val = cur_atk * sp["healAtkMult"]
                         for al in vans_by_team[my_team]:
                             if al["alive"]:
-                                apply_heal(al, h_val, t, rev_now)
+                                apply_heal(al, h_val, t, rev_by_team[my_team])
                     if sp["healSelfMaxHpPct"] > 0.0:
-                        apply_heal(su, su["maxHp"] * sp["healSelfMaxHpPct"], t, rev_now)
+                        apply_heal(su, su["maxHp"] * sp["healSelfMaxHpPct"], t, rev_by_team[my_team])
                     if sp["healCitadelPct"] > 0.0:
                         for al in cits_by_team[my_team]:
                             if al["alive"]:
@@ -2297,7 +2550,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         sks[4] = t + 3.0
                         for al in non_cits_by_team[1] + non_cits_by_team[2]:
                             if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
-                                apply_heal(al, al["u"]["power"] * sp["bilateralTargetAtkHeal"], t, rev_now)
+                                apply_heal(al, al["u"]["power"] * sp["bilateralTargetAtkHeal"], t, rev_by_team[al["u"]["team"]])
                     if sp["atkRateNext"] > 0.0 and sp["atkRateNext"] > su["nextAtkBonusPct"]:
                         su["nextAtkBonusPct"] = sp["atkRateNext"]
 
@@ -2320,7 +2573,13 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             if t < su["lockUntil"] or u["atkInterval"] > 100.0:
                 continue
             tb_m = team_buffs[my_team]
-            dyn_aspd = 1.0 + ((tb_m[4] if t <= tb_m[5] else 0.0) + (u["osAspd5s"] if t <= su["os5sUntil"] else 0.0)) * 0.01
+            inb_base = u["inbattleAspdBase"]
+            inb_now = max(
+                inb_base,
+                tb_m[4] if t <= tb_m[5] else 0.0,
+                u["osAspd5s"] if t <= su["os5sUntil"] else 0.0,
+            )
+            dyn_aspd = (1.0 + inb_now * 0.01) / (1.0 + inb_base * 0.01)
             su["atkTimer"] -= dt * dyn_aspd
             if su["atkTimer"] <= 0.0:
                 su["atkTimer"] = u["atkInterval"]
@@ -2334,7 +2593,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                                 low_r = r_hp
                                 lowest = al
                     if lowest is not None:
-                        apply_heal(lowest, cur_atk, t, rev_now)
+                        apply_heal(lowest, cur_atk, t, rev_by_team[my_team])
                 else:
                     targets = [f for f in vans_by_team[foe_team] if f["alive"]]
                     if not targets:
@@ -2524,7 +2783,7 @@ def parse_recipe_loadout(ov, actor, catalog):
 
 
 def select_default_target_units(data):
-    allies = [a for a in (data.get("actors") or []) if a.get("team") == 1 and not a.get("summon") and a.get("kind") != "C"]
+    allies = [a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and a.get("kind") != "C"]
     dps_sorted = sorted(allies, key=lambda a: float(a.get("dealt") or 0), reverse=True)
     tank_sorted = sorted([a for a in allies if (a.get("taken") or 0) > 0], key=lambda a: float(a.get("taken") or 0), reverse=True)
     picked = []
@@ -2543,7 +2802,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
     env = detect_battle_environment(data)
 
     if unit_filter:
-        targets = [a for a in (data.get("actors") or []) if a.get("team") == 1 and not a.get("summon") and unit_filter in (a.get("name") or "")]
+        targets = [a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and a.get("kind") != "C" and unit_filter in (a.get("name") or "")]
     else:
         targets = select_default_target_units(data)
 
@@ -2733,8 +2992,10 @@ def render_model_markdown(res, catalog, as_section_9=False):
     lines.append(h_top)
     lines.append("")
     env = res["environment"]
+    rh_by_t = env.get("healReversalHitsByTeam") or {}
+    rev_side_s = f"（我方 {rh_by_t.get(1, 0)} / 敌方 {rh_by_t.get(2, 0)}）" if rh_by_t else ""
     rev_s = (
-        f"检测到回复反转（倍率 ×{env['healReversalRatio']:.2f}，实测触发 {env['healReversalHits']} 次）"
+        f"检测到回复反转（倍率 ×{env['healReversalRatio']:.2f}，实测触发 {env['healReversalHits']} 次{rev_side_s}）"
         if env["healReversalActive"] else "未检测到回复反转"
     )
     lines.append(
@@ -2918,18 +3179,22 @@ def run_selftest():
         with open(os.path.join(md_dir, "engraving.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
                 {"id": 1, "name": "【破壊】の刻印", "abilityId": 1},
+                {"id": 6, "name": "【活力】の刻印", "abilityId": 6},
                 {"id": 9, "name": "【霊避】の刻印", "abilityId": 9},
                 {"id": 10, "name": "【撃速】の刻印", "abilityId": 10},
                 {"id": 12, "name": "【瓦解】の刻印", "abilityId": 12},
                 {"id": 13, "name": "【蝶舞】の刻印", "abilityId": 13},
+                {"id": 14, "name": "【強獣】の刻印", "abilityId": 14},
             ]}, f)
         with open(os.path.join(md_dir, "engraving_ability.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
                 {"id": 1, "entries": [{"level": 5, "text": "攻撃力+30%", "talents": [{"talentId": 6, "param": [[30]]}]}]},
+                {"id": 6, "entries": [{"level": 5, "text": "耐久力+30%", "talents": [{"talentId": 1, "param": [[30]]}]}]},
                 {"id": 9, "entries": [{"level": 5, "text": "回避率+30%", "talents": [{"talentId": 90, "param": [[30]]}]}]},
                 {"id": 10, "entries": [{"level": 5, "text": "攻撃速度+30%(同効果は重複しない)", "talents": [{"talentId": 26, "param": [[30]]}]}]},
                 {"id": 12, "entries": [{"level": 5, "text": "貫通率+25%", "talents": [{"talentId": 86, "param": [[25]]}]}]},
                 {"id": 13, "entries": [{"level": 5, "text": "攻撃力+20% 回避率+20%", "talents": [{"talentId": 6, "param": [[20]]}, {"talentId": 90, "param": [[20]]}]}]},
+                {"id": 14, "entries": [{"level": 5, "text": "攻撃力+20% 耐久+20%", "talents": [{"talentId": 6, "param": [[20]]}, {"talentId": 1, "param": [[20]]}]}]},
             ]}, f)
         with open(os.path.join(md_dir, "engraving_mutate.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
@@ -3037,6 +3302,96 @@ def run_selftest():
             and bt["unitMae"] >= 0.0
         )
 
+        # Regression 1: Polluted live.power (with self 30% HP->ATK + ally 4% HP->ATK atkAdd)
+        # must strip atkAdd from atk_chassis so 【活力】/【強獣】 beat 【破壊】 on HP-scaling archer
+        hp_archer_battle = {
+            "version": "1.7.64", "quest": 9999, "duration": 25.0,
+            "actors": [
+                {
+                    "key": 10, "name": "血量射手", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 500000, "taken": 0, "hit": 10, "hpPct": [1000] * 25,
+                    "profile": {
+                        "position": 2, "hitType": 1,
+                        "base": {"life": 5320, "power": 2851, "def": 280, "mdef": 170, "atkSpeed": 227, "critDmg": 150},
+                        "live": {"maxLife": 107730, "power": 49194, "def": 280, "mdef": 170, "critRate": 40, "critRateNoCap": 40, "critRateLimit": 50, "critDmg": 185, "penetration": 0, "atkSpeed": 454, "healRate": 100, "evasion": 0},
+                        "skills": [{"kind": "奥义", "name": "零度", "firstCool": 20, "cool": 30, "duration": 15, "desc": "15秒間、現在耐久の30%分の値を攻撃力に加算"}],
+                    },
+                    "abilities": [
+                        {"slot": 5, "slotName": "潜在", "id": 1, "level": 3, "name": "潜在", "talents": [{"timing": "Status", "type": 1, "p": [25, 0, 0]}, {"timing": "Status", "type": 6, "p": [75, 0, 0]}]},
+                        {"slot": 9, "slotName": "神器", "id": 10120, "level": 1, "name": "バルザイの偃月刀"},
+                        {"slot": 10, "slotName": "刻印", "id": 10, "level": 1, "name": "【撃速】の刻印", "talents": [{"timing": "Status", "type": 26, "p": [30, 0, 0]}]},
+                        {"slot": 10, "slotName": "刻印", "id": 14, "level": 1, "name": "【強獣】の刻印", "talents": [{"timing": "Status", "type": 6, "p": [20, 0, 0]}, {"timing": "Status", "type": 1, "p": [20, 0, 0]}]},
+                    ],
+                },
+                # Duplicate actor key for same unit (must merge hits & not block own isUnique artifact)
+                {
+                    "key": 11, "name": "血量射手", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 50000, "taken": 0, "hit": 1, "hpPct": [1000] * 25,
+                    "profile": {"position": 2, "hitType": 1, "live": {"maxLife": 107730, "power": 16875, "def": 280, "mdef": 170, "atkSpeed": 454}},
+                    "abilities": [{"slot": 9, "slotName": "神器", "id": 10120, "level": 1, "name": "バルザイの偃月刀"}],
+                },
+                {"key": 12, "name": "敌坦", "team": 2, "kind": "P", "summon": False, "dealt": 0, "taken": 550000, "profile": {"position": 1, "hitType": 1, "live": {"maxLife": 500000, "power": 5000, "def": 1000, "mdef": 500, "atkSpeed": 100}}, "abilities": []},
+                {"key": 13, "name": "城塞", "team": 1, "kind": "C", "summon": False, "dealt": 0, "taken": 0, "profile": {"position": 1, "live": {"maxLife": 300000, "power": 0, "def": 1000, "mdef": 1000}}, "abilities": []},
+                {"key": 14, "name": "城塞", "team": 2, "kind": "C", "summon": False, "dealt": 0, "taken": 0, "profile": {"position": 1, "live": {"maxLife": 300000, "power": 0, "def": 1000, "mdef": 1000}}, "abilities": []},
+            ],
+            "events": [
+                {
+                    "t": 2.0, "type": "dmg", "atkKey": 11, "vicKey": 12, "source": 0, "amount": 50000, "nominal": 50000,
+                    "calc": {"hitType": 1, "attackPower": 16875, "power": 16875, "defense": 1000, "effectiveDefense": 1000, "base": 15875, "takenMult": 1.0,
+                             "atkAdd": [{"label": "攻击力加算 Actual+4(/refCurrentLife0)", "byUnit": "モネ", "dPower": 4309}, {"label": "攻击力加算 Actual+100(/refCurrentDefense0)", "origin": "CurrentDefense,CurrentMagicDefense", "byUnit": "モネ", "dPower": 450}]},
+                },
+            ] + [
+                {
+                    "t": 6.0 + i, "type": "dmg", "atkKey": 10, "vicKey": 12, "source": 0, "amount": 50000, "nominal": 50000,
+                    "calc": {"hitType": 1, "attackPower": 49194, "power": 49194, "defense": 1000, "effectiveDefense": 1000, "base": 48194, "takenMult": 1.0,
+                             "atkAdd": [{"label": "攻击力加算 Actual+30(/refCurrentLife0)", "byUnit": "血量射手", "dPower": 32319}, {"label": "攻击力加算 Actual+4(/refCurrentLife0)", "byUnit": "モネ", "dPower": 4309}, {"label": "攻击力加算 Actual+100(/refCurrentDefense0)", "origin": "CurrentDefense,CurrentMagicDefense", "byUnit": "モネ", "dPower": 450}]},
+                }
+                for i in range(10)
+            ] + [
+                # Unilateral heal reversal hitting ONLY team 2 (vicTeam=2)
+                {"t": 8.0, "type": "heal", "atkKey": 12, "vicKey": 12, "amount": 50000, "nominal": 50000},
+                {"t": 8.03, "type": "dmg", "vicKey": 12, "vicTeam": 2, "friendly": True, "amount": 60000, "nominal": 60000, "comp2": "来源 回复反噬"},
+            ],
+        }
+        hp_uc = prepare_unit_l1_cache(hp_archer_battle, hp_archer_battle["actors"][0], cat)
+        l_strong = Loadout(artifacts=[10120], engravings=[{"id": 10, "level": 5, "mutates": []}, {"id": 14, "level": 5, "mutates": []}])
+        l_destr = Loadout(artifacts=[10120], engravings=[{"id": 10, "level": 5, "mutates": []}, {"id": 1, "level": 5, "mutates": []}])
+        l_vital = Loadout(artifacts=[10120], engravings=[{"id": 10, "level": 5, "mutates": []}, {"id": 6, "level": 5, "mutates": []}])
+        ev_strong = evaluate_loadout_l1(hp_uc, cat, l_strong)
+        ev_destr = evaluate_loadout_l1(hp_uc, cat, l_destr)
+        ev_vital = evaluate_loadout_l1(hp_uc, cat, l_vital)
+        hp_archer_ok = (
+            abs(ev_strong["expectedDamage"] - 550000.0) < 1e-2
+            and ev_vital["expectedDamage"] > ev_strong["expectedDamage"] > ev_destr["expectedDamage"]
+        )
+
+        # Regression 2: Unilateral heal reversal only applies to victim team (T2), not T1
+        hp_env = detect_battle_environment(hp_archer_battle)
+        unilateral_rev_ok = (
+            hp_env["healReversalHitsByTeam"].get(1, 0) == 0
+            and hp_env["healReversalHitsByTeam"].get(2, 0) == 1
+            and len(hp_env["healReversalWindowsByTeam"].get(1, [])) == 0
+            and len(hp_env["healReversalWindowsByTeam"].get(2, [])) == 1
+        )
+
+        # Regression 3: Duplicate (team, name) merged into 1 L2 unit & own isUnique not blocked
+        hp_tpl = build_l2_template(hp_archer_battle, cat, hp_env)
+        archer_l2_cnt = sum(1 for u in hp_tpl["units"] if u["team"] == 1 and u["name"] == "血量射手")
+        dup_merge_ok = (archer_l2_cnt == 1 and abs(hp_uc["direct0"] - 550000.0) < 1e-2)
+
+        # Regression 4: In-battle ASPD takes max only; only Potential ASPD & 【撃速】 (+30%) stack unconditionally
+        # hp_archer has baseAS=227 (with 【撃速】+30%) and liveAS=454 (+100% in-battle ASPD):
+        # Adding 時の砂時計 (+25% in-battle) must NOT raise atkSpeed above 454, while removing 【撃速】 drops it to 454/1.30
+        l_hourglass = Loadout(artifacts=[10030], engravings=[{"id": 10, "level": 5, "mutates": []}, {"id": 14, "level": 5, "mutates": []}])
+        l_no_geki = Loadout(artifacts=[10030], engravings=[{"id": 14, "level": 5, "mutates": []}])
+        st_hg = rebuild_stats(hp_uc["chassis"], cat, l_hourglass)
+        st_ng = rebuild_stats(hp_uc["chassis"], cat, l_no_geki)
+        aspd_max_rule_ok = (
+            abs(st_hg["atkSpeed"] - 454.0) < 1e-2
+            and abs(st_ng["atkSpeed"] - (454.0 / 1.30)) < 1e-2
+            and abs(hp_uc["chassis"]["passive_inbattle_aspd"] - 100.0) < 1e-2
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -3048,6 +3403,10 @@ def run_selftest():
             ("heal reversal ratio 1.20x auto-detected", env_ok),
             ("L2 Monte Carlo seed reproducibility", seed_repro_ok),
             ("L2 backtest computes team/per-unit error metrics", backtest_ok),
+            ("HP-scaling archer strips polluted atkAdd (Vitality > StrongBeast > Destruction)", hp_archer_ok),
+            ("unilateral heal reversal scoped to victim team only", unilateral_rev_ok),
+            ("duplicate (team, name) actor keys merged cleanly", dup_merge_ok),
+            ("in-battle ASPD takes max only (only Potential & 【撃速】 stack)", aspd_max_rule_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
