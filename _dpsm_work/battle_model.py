@@ -2972,7 +2972,7 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
     """Probe manual OS delay timings (CRN paired) on top manual-cast ally Over Skills."""
     if runs <= 0 or not os_timing:
         return None
-    scan_runs = min(runs, 300)
+    scan_runs = min(runs, 150)
     if base_mc is not None and base_mc.get("runs") == scan_runs and base_mc.get("_trialWins"):
         base_scan_mc = base_mc
     else:
@@ -3026,7 +3026,7 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
                 continue
             if all(abs(d - prev) >= 1.5 for prev in delays):
                 delays.append(d)
-            if len(delays) >= 3:
+            if len(delays) >= 2:
                 break
 
         probes = []
@@ -3062,26 +3062,58 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
     return {"runs": scan_runs, "candidates": cand_out} if cand_out else None
 
 
+def _evaluate_l2_calibration(env, base_mc, bt):
+    """Determine whether L2 win rate is trustworthy or should be suppressed/flagged uncalibrated."""
+    is_pve = (env.get("mode") == "pve")
+    if is_pve:
+        return {
+            "calibrated": False,
+            "winRateSuppressed": True,
+            "reason": "pve_mode",
+            "message": "PvE 讨伐/副本的胜利条件与多体/分阶段 Boss 血量不适用 PvP 胜率仿真，不输出 L2 胜率；请以 L1 期望输出/EHP 为准",
+        }
+    if bt:
+        team_err = float(bt.get("teamRelErrorPct") or 0.0)
+        in_band = int(bt.get("unitsInP10P90") or 0)
+        compared = int(bt.get("unitsCompared") or 0)
+        if abs(team_err) >= 80.0 or (compared > 0 and in_band == 0):
+            return {
+                "calibrated": False,
+                "winRateSuppressed": False,
+                "reason": "backtest_uncalibrated",
+                "teamRelErrorPct": round(team_err, 2),
+                "unitsInP10P90": in_band,
+                "unitsCompared": compared,
+                "message": f"未校准（回测全队偏差 {team_err:+.1f}%，落入 P10–P90 {in_band}/{compared} 人，L2 胜率不可信）",
+            }
+    if base_mc is not None:
+        return {"calibrated": True, "winRateSuppressed": False, "reason": "ok"}
+    return None
+
+
 def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                    lock_artifacts=False, exclude_teammate_unique=True,
-                   inventory=None, whatif=None, runs=2000, seed=42, top_k=5,
-                   os_delay_scan=True):
+                   inventory=None, whatif=None, runs=400, seed=42, top_k=5,
+                   os_delay_scan=True, force_pve_l2=False):
     t0 = time.time()
     env = detect_battle_environment(data)
+    is_pve = (env.get("mode") == "pve")
+    eff_runs = runs if (runs > 0 and (not is_pve or force_pve_l2)) else 0
+    l2_skipped_reason = "pve_mode" if (runs > 0 and is_pve and not force_pve_l2) else None
 
     if unit_filter:
         targets = [a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and a.get("kind") != "C" and unit_filter in (a.get("name") or "")]
     else:
         targets = select_default_target_units(data)
 
-    base_mc = run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed) if runs > 0 else None
+    base_mc = run_monte_carlo_l2(data, catalog, env, runs=eff_runs, seed=seed) if eff_runs > 0 else None
 
     opt_results = []
     l2_verifications = []
-    mc_verify_runs = min(runs, 600) if runs > 0 else 0
+    mc_verify_runs = min(eff_runs, 300) if eff_runs > 0 else 0
     base_verify_mc = None
     if mc_verify_runs > 0 and base_mc is not None:
-        base_verify_mc = base_mc if mc_verify_runs == runs else run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed)
+        base_verify_mc = base_mc if mc_verify_runs == eff_runs else run_monte_carlo_l2(data, catalog, env, runs=mc_verify_runs, seed=seed)
 
     for a in targets:
         opt = optimize_unit_l1(
@@ -3130,8 +3162,8 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
 
     os_timing_raw = _extract_os_timing_summary(data, catalog)
     os_delay_scan_res = (
-        _scan_manual_os_delays(data, catalog, env, os_timing_raw, base_verify_mc or base_mc, runs, seed)
-        if (os_delay_scan and runs > 0 and os_timing_raw) else None
+        _scan_manual_os_delays(data, catalog, env, os_timing_raw, base_verify_mc or base_mc, eff_runs, seed)
+        if (os_delay_scan and eff_runs > 0 and os_timing_raw) else None
     )
     os_timing = [{k: v for k, v in r.items() if not k.startswith("_")} for r in os_timing_raw]
 
@@ -3199,10 +3231,10 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 unit_l1_diffs.append(diff_entry)
             w_mc = (
                 run_monte_carlo_l2(
-                    data, catalog, env, runs=runs, seed=seed,
+                    data, catalog, env, runs=eff_runs, seed=seed,
                     loadout_overrides=ov_map, os_delay_overrides=os_delay_map,
                 )
-                if runs > 0 and (ov_map or os_delay_map) else None
+                if eff_runs > 0 and (ov_map or os_delay_map) else None
             )
             w_delta = _paired_winrate_delta(base_mc.get("_trialWins") or [], w_mc.get("_trialWins") or []) if (w_mc and base_mc) else None
             whatif_results.append({
@@ -3231,6 +3263,8 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
         }
 
     obs_res_code, has_obs_res, obs_res_lbl = _infer_observed_result(data)
+    bt_res = run_backtest(data, catalog, env, runs=eff_runs, seed=seed, base_mc=base_mc) if (eff_runs > 0 and base_mc) else None
+    l2_cal = _evaluate_l2_calibration(env, base_mc, bt_res)
     elapsed = time.time() - t0
     return {
         "schemaVersion": "1.1",
@@ -3244,8 +3278,10 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
         "elapsedSec": round(elapsed, 2),
         "environment": env,
         "inventory": inv_summary,
+        "l2SkippedReason": l2_skipped_reason,
+        "l2Calibration": l2_cal,
         "baselineSim": base_mc,
-        "backtest": run_backtest(data, catalog, env, runs=runs, seed=seed, base_mc=base_mc) if (runs > 0 and base_mc) else None,
+        "backtest": bt_res,
         "osTiming": os_timing,
         "osDelayScan": os_delay_scan_res,
         "optimizations": opt_results,
@@ -3393,9 +3429,16 @@ def render_model_markdown(res, catalog, as_section_9=False):
             lines.append(
                 f"  - *注：另有 {cat_m - cand_m} 个 id 属于非满阶版本，未进入满阶神器候选池（若已升满请改填满阶 id）。*"
             )
+    if res.get("l2SkippedReason") == "pve_mode":
+        lines.append(
+            f"- **L2 仿真说明**：PvE 讨伐/副本（关卡 `{res['quest']}`）的胜利条件与多体/分阶段 Boss 血量不适用 PvP 胜率仿真，"
+            "已默认跳过 L2 仅输出 L1 配装寻优（如需强制查看 L2 回测偏差，请加 `--force-pve-l2` 或 `--backtest`）。"
+        )
     lines.append("")
 
     mc = res["baselineSim"]
+    bt = res.get("backtest")
+    l2_cal = res.get("l2Calibration") if res.get("l2Calibration") is not None else _evaluate_l2_calibration(env, mc, bt)
     has_obs_res = res.get("hasObservedResult", True)
     obs_res_lbl = res.get("observedResultLabel") or res.get("observedResult") or "无实机胜负对照"
     if mc:
@@ -3406,10 +3449,21 @@ def render_model_markdown(res, catalog, as_section_9=False):
         )
         ci = mc["winRateCi95"]
         obs_tag = f"（实机：{obs_res_lbl}）" if has_obs_res else "（无实机胜负对照，仅供参考）"
-        lines.append(
-            f"- **L2 模拟胜率**：**{mc['winRate'] * 100:.1f}%**（95% 置信区间 `{ci[0] * 100:.1f}%–{ci[1] * 100:.1f}%`）{obs_tag} | "
-            f"败北率 {mc['lossRate'] * 100:.1f}% | 超时率 {mc['timeoutRate'] * 100:.1f}% | 平均结算时长 **{mc['avgDurationSec']:.1f}s**"
-        )
+        if l2_cal and l2_cal.get("winRateSuppressed"):
+            lines.append(
+                f"- **L2 模拟胜率**：**不适用（PvE 模式）**{obs_tag} — PvE 胜利条件与多体 Boss 血量不适用 PvP 胜率模型，请以 §2 L1 期望输出/EHP 为准 | "
+                f"仿真平均时长 **{mc['avgDurationSec']:.1f}s**"
+            )
+        elif l2_cal and not l2_cal.get("calibrated", True):
+            lines.append(
+                f"- **L2 模拟胜率**：**{l2_cal.get('message', '未校准（胜率不可信）')}**（原始参考值 `{mc['winRate'] * 100:.1f}%`）{obs_tag} | "
+                f"平均结算时长 **{mc['avgDurationSec']:.1f}s**"
+            )
+        else:
+            lines.append(
+                f"- **L2 模拟胜率**：**{mc['winRate'] * 100:.1f}%**（95% 置信区间 `{ci[0] * 100:.1f}%–{ci[1] * 100:.1f}%`）{obs_tag} | "
+                f"败北率 {mc['lossRate'] * 100:.1f}% | 超时率 {mc['timeoutRate'] * 100:.1f}% | 平均结算时长 **{mc['avgDurationSec']:.1f}s**"
+            )
         if mc["lossReasons"]:
             lr_map = {
                 "vanguard_collapsed_citadel_broken": "前卫全灭/城塞被破",
@@ -3439,7 +3493,6 @@ def render_model_markdown(res, catalog, as_section_9=False):
             )
         lines.append("")
 
-    bt = res.get("backtest")
     if bt:
         lines.append(f"{h_sub} {'9.1b' if as_section_9 else '1.5.'} L2 回测精度对照（实测战报 vs 蒙特卡洛基线）")
         lines.append("")
@@ -3453,10 +3506,19 @@ def render_model_markdown(res, catalog, as_section_9=False):
             f"落入 P10–P90 `{bt['unitsInP10P90']}/{bt['unitsCompared']}` 人{unmod_s}"
         )
         bt_res_lbl = bt.get("observedResultLabel") or bt.get("observedResult") or "无实机胜负对照"
+        bt_wr_s = (
+            "PvE 模式不计 L2 胜率"
+            if (l2_cal and l2_cal.get("winRateSuppressed"))
+            else (
+                f"L2 模拟胜率 `未校准`（参考值 {bt['simWinRate'] * 100:.1f}%）"
+                if (l2_cal and not l2_cal.get("calibrated", True))
+                else f"L2 模拟胜率 `{bt['simWinRate'] * 100:.1f}%`"
+            )
+        )
         lines.append(
             f"- **时长与胜负对照**：实测 `{bt['observedDurationSec']:.1f}s`（{bt_res_lbl}）vs "
             f"仿真均值 `{bt['simDurationSec']:.1f}s` (`{bt['durationErrorSec']:+.1f}s` / `{bt['durationRelErrorPct']:+.1f}%`)，"
-            f"L2 模拟胜率 `{bt['simWinRate'] * 100:.1f}%`"
+            f"{bt_wr_s}"
         )
         lines.append("")
         lines.append("| 我方角色 | 实测直伤 | L2 仿真均值 (P10–P90) | 相对偏差 | 校验状态 |")
@@ -3633,6 +3695,8 @@ def serialize_model_json(res, catalog):
         "elapsedSec": res["elapsedSec"],
         "environment": env_clean,
         "inventory": res.get("inventory"),
+        "l2SkippedReason": res.get("l2SkippedReason"),
+        "l2Calibration": res.get("l2Calibration"),
         "baselineSim": _clean_mc(res["baselineSim"]),
         "backtest": res.get("backtest"),
         "osTiming": res.get("osTiming"),
@@ -4058,6 +4122,36 @@ def run_selftest():
             and isinstance(os_js.get("osTiming"), list) and os_js.get("osDelayScan") is not None
         )
 
+        # Regression 10 & 11 (R118-a): PvE skips L2 by default / suppresses winRate when forced; uncalibrated PvP gate
+        pve_battle = copy.deepcopy(syn_battle)
+        pve_battle["quest"] = 411001
+        pve_battle["result"] = "Lose"
+        pve_battle["actors"][2]["kind"] = "Boss"
+        pve_battle["actors"] = [a for a in pve_battle["actors"] if a.get("kind") != "C"]
+        pve_res_def = run_full_model("pve_411001.json", pve_battle, cat, runs=50, seed=7, force_pve_l2=False)
+        pve_md_def = render_model_markdown(pve_res_def, cat, as_section_9=False)
+        pve_res_frc = run_full_model("pve_411001.json", pve_battle, cat, runs=20, seed=7, force_pve_l2=True)
+        pve_md_frc = render_model_markdown(pve_res_frc, cat, as_section_9=False)
+        pve_gate_ok = (
+            pve_res_def["baselineSim"] is None
+            and pve_res_def["l2SkippedReason"] == "pve_mode"
+            and "已默认跳过 L2" in pve_md_def
+            and pve_res_frc["baselineSim"] is not None
+            and pve_res_frc["l2Calibration"]["winRateSuppressed"] is True
+            and "不适用（PvE 模式）" in pve_md_frc
+            and "PvE 模式不计 L2 胜率" in pve_md_frc
+        )
+
+        uncal_res = copy.deepcopy(syn_res)
+        uncal_res["backtest"]["teamRelErrorPct"] = -95.0
+        uncal_res["backtest"]["unitsInP10P90"] = 0
+        uncal_res["backtest"]["unitsCompared"] = 3
+        uncal_md = render_model_markdown(uncal_res, cat, as_section_9=False)
+        uncal_gate_ok = (
+            "未校准（回测全队偏差 -95.0%" in uncal_md
+            and "L2 模拟胜率 `未校准`" in uncal_md
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -4078,6 +4172,8 @@ def run_selftest():
             ("Markdown/JSON rendering for R117-a/b/c/d/e/g", render_r117_ok),
             ("manual OS delay what-if applied & autoActivate=1 OS delay rejected with WARN", os_whatif_ok),
             ("OS timing calibration, auto/manual tagging, and manual OS delay scan", os_scan_ok),
+            ("R118-a PvE skips L2 by default and suppresses winRate when forced", pve_gate_ok),
+            ("R118-a uncalibrated backtest gate flags untrustworthy PvP winRate", uncal_gate_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
@@ -4119,10 +4215,11 @@ def main(argv=None):
     ap.add_argument("--lock-artifacts", action="store_true", help="Lock equipped artifacts and optimize only engravings + mutates.")
     ap.add_argument("--no-exclude-teammate-unique", action="store_true", help="Allow testing unique artifacts currently worn by teammates.")
     ap.add_argument("--no-os-delay-scan", action="store_true", help="Skip automatic L2 manual Over Skill delay sensitivity scan.")
+    ap.add_argument("--force-pve-l2", action="store_true", help="Force L2 simulation on PvE battles (by default PvE runs L1-only because PvE boss HP/win rules differ from PvP).")
     ap.add_argument("--inventory", default="", help="Optional JSON path listing owned artifact IDs/counts.")
     ap.add_argument("--whatif", default="", help="Optional JSON recipe path for explicit A/B modeling.")
     ap.add_argument("--top", type=int, default=5, help="Number of top L1 candidates to output per unit.")
-    ap.add_argument("--runs", type=int, default=2000, help="Number of L2 Monte Carlo trials (0 for L1-only).")
+    ap.add_argument("--runs", type=int, default=400, help="Number of L2 Monte Carlo trials (0 for L1-only; default 400 fast preset; 2000 for high-precision PvP).")
     ap.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for L2 Monte Carlo.")
     ap.add_argument("--exports-dir", default=EXPORTS_DIR, help="Override exports directory.")
     ap.add_argument("--masterdata-dir", default=MASTERDATA_DIR, help="Override masterdata directory.")
@@ -4178,13 +4275,14 @@ def main(argv=None):
         env = detect_battle_environment(data)
         bt = run_backtest(data, catalog, env, runs=max(1, args.runs), seed=args.seed)
         elapsed = time.time() - t0
+        bt_wr_cli = "N/A(pve)" if env["mode"] == "pve" else f"{bt['simWinRate'] * 100:.1f}%"
         print(
             f"BACKTEST OK: quest={data.get('quest')} mode={env['mode']} runs={bt['runs']} "
             f"obsTeam={bt['observedTeamDealt']:.0f} simTeam={bt['simTeamDealt']:.0f} "
             f"teamErr={bt['teamRelErrorPct']:+.1f}% wape={bt['unitWapePct']:.1f}% "
             f"inBand={bt['unitsInP10P90']}/{bt['unitsCompared']} "
             f"durObs={bt['observedDurationSec']:.1f}s durSim={bt['simDurationSec']:.1f}s "
-            f"winRate={bt['simWinRate'] * 100:.1f}% elapsed={elapsed:.2f}s"
+            f"winRate={bt_wr_cli} elapsed={elapsed:.2f}s"
         )
         if args.out_json:
             parent = os.path.dirname(os.path.abspath(args.out_json))
@@ -4206,6 +4304,7 @@ def main(argv=None):
         seed=args.seed,
         top_k=args.top,
         os_delay_scan=not args.no_os_delay_scan,
+        force_pve_l2=args.force_pve_l2,
     )
 
     md_text = render_model_markdown(res, catalog, as_section_9=False)
@@ -4226,7 +4325,16 @@ def main(argv=None):
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(json_obj, f, ensure_ascii=False, indent=2)
 
-    wr_s = f" winRate={res['baselineSim']['winRate'] * 100:.1f}%" if res["baselineSim"] else ""
+    cal_cli = res.get("l2Calibration") or {}
+    if res["baselineSim"]:
+        if cal_cli.get("winRateSuppressed"):
+            wr_s = " winRate=N/A(pve)"
+        elif not cal_cli.get("calibrated", True):
+            wr_s = f" winRate=UNCALIBRATED({res['baselineSim']['winRate'] * 100:.1f}%)"
+        else:
+            wr_s = f" winRate={res['baselineSim']['winRate'] * 100:.1f}%"
+    else:
+        wr_s = " l2=SKIPPED(pve)" if res.get("l2SkippedReason") == "pve_mode" else ""
     inv_s = res.get("inventory")
     if isinstance(inv_s, dict) and inv_s.get("requested", 0) > 0:
         if inv_s.get("matchedInCatalog", 0) == 0:

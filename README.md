@@ -57,6 +57,10 @@ BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 
 
 当前部署信息与实时计数以单源脚本输出为准:`python _dpsm_work/status_snapshot.py --markdown`(产物 `_dpsm_work/STATUS-SNAPSHOT.json`)。
 
+**线上 DLL 与源码一致性校验**：游戏热更重建 `BepInEx/interop/*.dll` 后，Roslyn 确定性构建的 PE/CLI 构建戳与 MVID（共 72–80 字节）会随之变化，导致重编译产物的原始 SHA-256 与线上部署 DLL 不同，但 IL 指令与元数据 100% 一致。核对线上 DLL 是否确为当前 HEAD 源码产物，请运行（`repo_manifest.py --verify` 亦自动执行该检查）：
+
+    python _dpsm_work/repo_manifest.py --check-dll
+
 ## 5. 验证(改完必须跑的)
 
 | 层 | 命令 | 规模 |
@@ -87,7 +91,7 @@ BepInEx IL2CPP 插件,游戏内叠加层实时显示总伤害 / 秒伤 / 承伤 
   2. **取证**:战斗结束默认写自包含证据包(`BepInEx/plugins/DpsMeter/extract/`),用 `python _dpsm_work/extract_verify.py` 校验(见 `_dpsm_work/EXTRACTION-FLOW.md`)。
   3. **战报简报 & 离线战斗建模(零网络)**:
      - 简报 + 同关 A/B 对比(含敌方物/魔/贯通伤害构成与 0 触发告警):`python _dpsm_work/battle_digest.py --latest --compare-prev --clip`
-     - 离线建模(L1 全词条池寻优 + L2 蒙特卡洛胜率 + `--backtest` 回测):`python _dpsm_work/battle_model.py --latest --runs 2000`
+     - 离线建模(L1 全词条池寻优 + L2 蒙特卡洛胜率 + `--backtest` 回测，默认 `--runs 400` 快速档，精测可传 `--runs 2000`):`python _dpsm_work/battle_model.py --latest`
      - 二合一导出:`python _dpsm_work/battle_digest.py --latest --compare-prev --with-model --model-runs 1000 --clip`
   4. **复算与口径**:`_dpsm_work` 下跑 `python -m contrib.crosscheck <导出>` 与 `python -m contrib.validate`;字段字典查 `_dpsm_work/CONTRIBUTION-DATA-DICTIONARY.md` 与 `_dpsm_work/CONTRIBUTION-TABLE-REPORT.md`。**两个未归因口径永不相加**,同队/自我伤害在归属侧(`contribution` 1.2)与游戏口径(`totals.dealt`)分列统计。
 - **协作者/AI 操作铁律**:红线约束、验证循环与编码踩坑见 **[AGENTS.md](AGENTS.md)**;实时版本/哈希/用例/语料数字以 `python _dpsm_work/status_snapshot.py --markdown` 为准。

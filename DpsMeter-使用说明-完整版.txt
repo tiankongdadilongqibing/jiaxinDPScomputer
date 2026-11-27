@@ -85,23 +85,23 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
   自动将基线仿真结果与本场实测全队直伤、分角色 P10-P90 区间及战斗时长做误差对照。
 
 常用命令(在游戏根目录执行):
-  # 1. 对最新一场跑完整建模(L1 寻优 + L2 2000 局胜率仿真 + 回测,含 Top-2 复验约 1-2 分钟)
-  python _dpsm_work/battle_model.py --latest --runs 2000
+  # 1. 对最新一场跑完整建模(默认 --runs 400 快速档:8人竞技场约 1-2 分钟;PvE 讨伐默认仅跑 L1 约 5-6 秒)
+  python _dpsm_work/battle_model.py --latest
 
-  # 2. 指定某场战斗(可填路径/文件名/编号子串如 003)
+  # 2. 高精度压测档(8人竞技场 --runs 2000 含 Top-2 复验与扫轴约 5-15 分钟,视 CPU 负载;小场数秒)
   python _dpsm_work/battle_model.py --battle 003 --runs 2000
 
   # 3. 只优化某一位角色,并锁定当前神器(只搜索刻印与变异副词条)
-  python _dpsm_work/battle_model.py --battle 003 --unit レヴナント --lock-artifacts --runs 1000
+  python _dpsm_work/battle_model.py --battle 003 --unit レヴナント --lock-artifacts --runs 300
 
   # 4. 指定优化目标: auto(自动) | dps(最大输出) | ehp(最大生存防倒坦) | balanced(攻防均衡)
-  python _dpsm_work/battle_model.py --latest --unit ブラヴァ --objective balanced --runs 1000
+  python _dpsm_work/battle_model.py --latest --unit ブラヴァ --objective balanced --runs 300
 
-  # 5. 纯 L1 配装寻优(不跑蒙特卡洛,冷启动读主表约 5-6 秒出结果)
+  # 5. 纯 L1 配装寻优(不跑蒙特卡洛,冷启动读主表约 5-6 秒出结果;PvE 讨伐推荐此模式或直接用默认档)
   python _dpsm_work/battle_model.py --latest --runs 0
 
   # 6. 仅跑 L2 回测精度校验(核对模型对本场的拟合误差)
-  python _dpsm_work/battle_model.py --latest --backtest --runs 600
+  python _dpsm_work/battle_model.py --latest --backtest --runs 300
 
   # 7. 只在已有库存神器 / 刻印等级上限内搜索
   python _dpsm_work/battle_model.py --latest --inventory my_box.json --runs 1000
@@ -145,6 +145,7 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
   --seed 42                     固定蒙特卡洛随机种子(便于复现)
   --no-exclude-teammate-unique  允许搜索队友当前已佩戴的唯一神器
   --no-os-delay-scan            跳过非自动奥义的 L2 自动延后扫轴
+  --force-pve-l2                PvE 场次强制运行 L2 回测(默认 PvE 仅跑 L1,不输出胜率)
   --out-md / --out-json         自定义输出路径
   --selftest                    运行离线自检(无需战报文件)
 
@@ -160,9 +161,12 @@ DpsMeter(邪神战记) 悬浮窗 + 战报简报 + 离线战斗建模 使用说�
 6. 奥义手动延后规则: 读取 over_skill.json 的 autoActivate 区分“[自动]”(到点自动释放、不可延后)与
    “[可延后]”(可手动延后释放对齐爆发/血量 Buff 或错开回复反转窗口),并在报告 §1.6 自动对照实机
    首放时刻与扫描延后档位;简报与 --whatif 均自动拦截对自动奥义的延后建议。
-7. 读数建议: L2 离散时间轴仿真按“团队趋势可信 + 同场同种子 CRN 换装差值(delta)”使用,
-   单角色的仿真均值与单场绝对胜率存在离散随机误差,只看方向、不当精确预测;评估微调收益时
-   请看“同一场战报基线内”的 L2 胜率 delta,不要直接拿两场不同对手或不同快照时点的绝对胜率相减。
+7. 读数建议与校准门槛:
+   - PvE 讨伐/副本因多体/分阶段 Boss 血量与限时得分机制不适用 PvP 胜率模型,默认仅跑 L1 输出/EHP
+     (约 5-6 秒),不打印 L2 胜率;
+   - PvP 场次若回测全队偏差 |teamRelErrorPct| >= 80% 或 0 人落入 P10-P90,胜率行自动降级为“未校准”;
+   - L2 离散时间轴仿真按“团队趋势可信 + 同场同种子 CRN 换装差值(delta)”使用,日常建议用默认
+     --runs 400(或快速档 --runs 300),确认关键改动时再用 --runs 2000 精测(8人场约 5-15 分钟)。
 
 八、回退与卸载
 - 回退: 关闭游戏后,从 _dpsm_work\deploy-backup\ 对应备份目录将旧版 DpsMeter.dll 覆盖回
