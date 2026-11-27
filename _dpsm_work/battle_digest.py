@@ -95,6 +95,8 @@ class MasterLookup:
         self.equipments = {}
         self.tribes = {}
         self.jobs = {}
+        self.over_skills = {}
+        self.over_skills_by_name = {}
         self.loaded_tables = []
         self._load_all()
 
@@ -154,6 +156,20 @@ class MasterLookup:
         for r in self._read_rows("job"):
             if isinstance(r.get("id"), int):
                 self.jobs[r["id"]] = r
+        for r in self._read_rows("over_skill"):
+            if isinstance(r.get("id"), int):
+                self.over_skills[r["id"]] = r
+            nm = (r.get("name") or "").strip()
+            if nm and nm not in self.over_skills_by_name:
+                self.over_skills_by_name[nm] = r
+
+    def is_auto_over_skill(self, skill_id=None, skill_name="", desc=""):
+        row = self.over_skills.get(skill_id) if isinstance(skill_id, int) else None
+        if row is None and skill_name:
+            row = self.over_skills_by_name.get(str(skill_name).strip())
+        if row is not None:
+            return bool(row.get("autoActivate"))
+        return "自動で発動" in str(desc or "")
 
     def is_main_engraving(self, ab):
         if not isinstance(ab, dict):
@@ -1325,8 +1341,12 @@ def render_digest_markdown(primary, waves, master, baseline=None):
             try_s = f" / 尝试{tries}次" if tries > (sr.get("n") or 0) else ""
             desc = " ".join(str(sr.get("desc") or "").split())
             desc_s = f" — {desc[:160]}" if desc else ""
+            kind_lbl = sr.get("kind") or ""
+            if kind_lbl == "奥义":
+                is_auto_os = master.is_auto_over_skill(sr.get("id"), sr.get("skill") or "", desc)
+                kind_lbl = "奥义·自动" if is_auto_os else "奥义·可延后"
             lines.append(
-                f"  - `{sr.get('unit')}` [{sr.get('kind')}] **{sr.get('skill')}**（CD {sr.get('cool', 0):.0f}s）："
+                f"  - `{sr.get('unit')}` [{kind_lbl}] **{sr.get('skill')}**（CD {sr.get('cool', 0):.0f}s）："
                 f"施放 {sr.get('n', 0)} 次{try_s} [{stamps}]{desc_s}"
             )
 
@@ -1355,11 +1375,16 @@ def render_digest_markdown(primary, waves, master, baseline=None):
                 cd = sk.get("cool") or 0
                 dur_s = sk.get("duration") or 0
                 meta = f"Lv{sk.get('level', 0)} 初动{fc:g}s/CD{cd:g}s" + (f"/持续{dur_s:g}s" if dur_s else "")
-                parts.append(f"[{sk.get('kind')}] **{sk.get('name')}**({meta}): {desc[:200]}")
+                k_lbl = sk.get("kind") or ""
+                if k_lbl == "奥义":
+                    is_auto_os = master.is_auto_over_skill(sk.get("id"), sk.get("name") or "", desc)
+                    k_lbl = "奥义·自动" if is_auto_os else "奥义·可延后"
+                parts.append(f"[{k_lbl}] **{sk.get('name')}**({meta}): {desc[:200]}")
             if parts:
                 kit_lines.append(f"  - `{side_tag}` **{r['name']}**：" + "；".join(parts))
     if kit_lines:
         lines.append("- **双方角色完整技能组快照（含未发动技能，P2）**：")
+        lines.append("  - *奥义释放规则：`[奥义·自动]` 由系统到点自动释放，不可手动延后；`[奥义·可延后]` 可在实机中手动延后释放时机（用于对齐爆发/血量 Buff 或避开回复反转窗口）。*")
         lines.extend(kit_lines[:20])
     lines.append("")
 
@@ -1611,6 +1636,11 @@ def run_selftest():
                 {"id": 28, "text": "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）", "conditionCategory": 1},
                 {"id": 16, "text": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "conditionCategory": 0},
             ]}, f)
+        with open(os.path.join(md_dir, "over_skill.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 501, "name": "氷結斬", "autoActivate": 0},
+                {"id": 502, "name": "破防领域", "autoActivate": 1},
+            ]}, f)
 
         base_exp = {
             "version": "1.7.63",
@@ -1767,6 +1797,7 @@ def run_selftest():
             ("AB diff shows delta and loadout swap", "A/B 对比" in md_cur and "凍結の聖杯(Lv5) -> 貫通の聖杯(Lv5)" in md_cur and "+40.0%" in md_cur and "[变异]攻撃時、攻撃力の10%の貫通ダメージを追加で与える" in md_cur),
             ("duplicate ally keys summed in AB diff (not overwritten)", "| 主C | 60.0万 | 95.0万 | +350,000 (+58.3%) | +400,000 |" in md_cur),
             ("enemy physical/magical hitType breakdown rendered", "敌方伤害类型构成" in md_base and "物理 **60.0%**" in md_base and "魔法 **40.0%**" in md_base and "[物60%/魔40%]" in md_base),
+            ("over_skill auto/manual tags rendered", "[奥义·自动] **破防领域**" in md_base and "[奥义·可延后] **氷結斬**" in md_base),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

@@ -198,6 +198,8 @@ class ModelCatalog:
         self.mutates = {}             # id -> row
         self.mutates_by_text = {}
         self.quests = {}
+        self.over_skills = {}         # id -> row
+        self.over_skills_by_name = {} # name -> row
         self.crit_limit_default = 50
         self._load()
 
@@ -224,6 +226,12 @@ class ModelCatalog:
         for r in self._read_rows("quest"):
             if isinstance(r.get("id"), int):
                 self.quests[r["id"]] = r
+        for r in self._read_rows("over_skill"):
+            if isinstance(r.get("id"), int):
+                self.over_skills[r["id"]] = r
+            nm = (r.get("name") or "").strip()
+            if nm and nm not in self.over_skills_by_name:
+                self.over_skills_by_name[nm] = r
         by_series = collections.defaultdict(list)
         for r in self._read_rows("artifact"):
             aid = r.get("id")
@@ -259,6 +267,14 @@ class ModelCatalog:
                 txt = " ".join(str(r.get("text") or "").split())
                 if txt:
                     self.mutates_by_text[txt] = mid
+
+    def is_auto_over_skill(self, skill_id=None, skill_name="", desc=""):
+        row = self.over_skills.get(skill_id) if isinstance(skill_id, int) else None
+        if row is None and skill_name:
+            row = self.over_skills_by_name.get(str(skill_name).strip())
+        if row is not None:
+            return bool(row.get("autoActivate"))
+        return "自動で発動" in str(desc or "")
 
     def is_main_engraving_ab(self, ab):
         if not isinstance(ab, dict):
@@ -1921,11 +1937,20 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
 # 5. L2 Discrete-Event Timeline Monte Carlo Simulator (CRN Variance-Reduced)
 # ---------------------------------------------------------------------------
 
-def _parse_skill_spec(sk, unit_pos):
+def _parse_skill_spec(sk, unit_pos, catalog=None):
     desc = str(sk.get("desc") or "")
+    kind = sk.get("kind") or "自动1"
+    name = sk.get("name") or ""
+    auto_act = (
+        bool(catalog.is_auto_over_skill(sk.get("id"), name, desc))
+        if (kind == "奥义" and catalog is not None)
+        else ("自動で発動" in desc)
+    )
     spec = {
-        "kind": sk.get("kind") or "自动1",
-        "name": sk.get("name") or "",
+        "id": sk.get("id"),
+        "kind": kind,
+        "name": name,
+        "autoActivate": auto_act,
         "firstCool": max(0.5, float(sk.get("firstCool") or 8.0)),
         "cool": max(1.5, float(sk.get("cool") or 12.0)),
         "duration": float(sk.get("duration") or 0.0),
@@ -2024,9 +2049,10 @@ def _parse_skill_spec(sk, unit_pos):
     return spec
 
 
-def build_l2_template(data, catalog, env, loadout_overrides=None):
+def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overrides=None):
     """Extract bilateral actor templates calibrated from the battle export."""
     loadout_overrides = loadout_overrides or {}  # (team, name) or name -> Loadout
+    os_delay_overrides = os_delay_overrides or {}  # (team, name) or name -> {"delaySec": float, "firstCastSec": float|None}
     dur_obs = max(10.0, float(data.get("duration") or 35.0))
     max_sim_sec = min(120.0, max(45.0, dur_obs * 1.45)) if env["isPvp"] else max(60.0, dur_obs)
 
@@ -2119,7 +2145,14 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
         if kind != "P" and not prof and d_cnt > 0:
             l2_power = max(l2_power, float(a.get("dealt") or 0) / d_cnt * 1.25)
 
-        skills_parsed = [_parse_skill_spec(sk, pos) for sk in (prof.get("skills") or []) if sk.get("kind") in ("奥义", "自动1")]
+        skills_parsed = [_parse_skill_spec(sk, pos, catalog=catalog) for sk in (prof.get("skills") or []) if sk.get("kind") in ("奥义", "自动1")]
+        os_ov = os_delay_overrides.get((team, name)) or os_delay_overrides.get(name) or {}
+        os_delay_sec = max(0.0, float(os_ov.get("delaySec") or 0.0)) if isinstance(os_ov, dict) else max(0.0, float(os_ov or 0.0))
+        os_first_cast_sec = (
+            float(os_ov["firstCastSec"])
+            if (isinstance(os_ov, dict) and os_ov.get("firstCastSec") is not None)
+            else None
+        )
 
         # Precompute fast scalar multipliers for L2 inner loop
         d_all = 1.0
@@ -2196,6 +2229,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None):
             "atkInterval": atk_interval,
             "normMult": norm_mult,
             "skills": skills_parsed,
+            "osDelaySec": os_delay_sec,
+            "osFirstCastSec": os_first_cast_sec,
             "freezeOnHit": freeze_on_hit,
             "execOnHit": exec_on_hit,
             "subBase": sub_base,
@@ -2248,6 +2283,13 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         sk_states = []
         for sk in u["skills"]:
             fc = sk["firstCool"] * (1.0 - os_cd_red) if sk["kind"] == "奥义" else sk["firstCool"]
+            if sk["kind"] == "奥义" and not sk.get("autoActivate", False):
+                fc_abs = u.get("osFirstCastSec")
+                if fc_abs is not None:
+                    fc = max(fc, float(fc_abs))
+                d_sec = max(0.0, float(u.get("osDelaySec") or 0.0))
+                if d_sec > 0.0:
+                    fc += d_sec
             sk_states.append([sk, fc, -1.0, 0, -1.0])  # [spec, cd, activeUntil, fired, subTick]
         su = {
             "u": u,
@@ -2744,10 +2786,10 @@ def _infer_observed_result(data):
     return "None", False, "无实机胜负对照"
 
 
-def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides=None):
+def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides=None, os_delay_overrides=None):
     if runs <= 0:
         return None
-    tpl = build_l2_template(data, catalog, env, loadout_overrides=loadout_overrides)
+    tpl = build_l2_template(data, catalog, env, loadout_overrides=loadout_overrides, os_delay_overrides=os_delay_overrides)
     modelled_by_key = {
         (u["team"], u["name"], u["key"]): (not u["isHealer"] and u["atkInterval"] < 100.0 and u["kind"] != "C")
         for u in tpl["units"]
@@ -2872,9 +2914,158 @@ def select_default_target_units(data):
     return picked
 
 
+def _extract_os_timing_summary(data, catalog):
+    """Extract ally Over Skill auto/manual flags, estimated ready times, and observed first-cast timestamps."""
+    st = data.get("skillTimeline") or {}
+    obs_by_unit = {}
+    for sr in (st.get("rows") or []):
+        if sr.get("kind") != "奥义":
+            continue
+        uname = sr.get("unit") or ""
+        ts = [float(x) for x in (sr.get("t") or []) if x is not None]
+        if uname and ts:
+            prev = obs_by_unit.get(uname)
+            if prev is None or min(ts) < prev["firstT"]:
+                obs_by_unit[uname] = {"firstT": min(ts), "count": len(ts)}
+
+    rows = []
+    for a, _ in _group_non_summon_actors(data):
+        if a.get("team") != 1 or a.get("kind") == "C":
+            continue
+        prof = a.get("profile") or {}
+        os_sk = next((sk for sk in (prof.get("skills") or []) if sk.get("kind") == "奥义"), None)
+        if not os_sk:
+            continue
+        uname = a.get("name") or f"#{a.get('key')}"
+        pos = prof.get("position") or 1
+        sp = _parse_skill_spec(os_sk, pos, catalog=catalog)
+        cur_l = extract_actor_loadout(a, catalog)
+        ch = extract_unit_chassis(a, catalog, cur_l)
+        eff = rebuild_stats(ch, catalog, cur_l)["eff"]
+        os_cd_red = min(0.6, eff["os_first_cd_pct"] / 100.0)
+        ready_est = round(sp["firstCool"] * (1.0 - os_cd_red), 1)
+        obs_info = obs_by_unit.get(uname)
+        obs_t = round(obs_info["firstT"], 2) if obs_info else None
+        obs_cnt = obs_info["count"] if obs_info else 0
+        obs_delay = round(obs_t - ready_est, 1) if obs_t is not None else None
+        appears_delayed = bool((not sp["autoActivate"]) and obs_delay is not None and obs_delay >= 3.5)
+        rows.append({
+            "unit": uname,
+            "skill": sp["name"],
+            "skillId": sp.get("id"),
+            "autoActivate": bool(sp["autoActivate"]),
+            "firstCool": sp["firstCool"],
+            "cool": sp["cool"],
+            "readyEstSec": ready_est,
+            "observedFirstT": obs_t,
+            "observedCastCount": obs_cnt,
+            "observedDelayEstSec": obs_delay,
+            "appearsManuallyDelayed": appears_delayed,
+            "_spec": sp,
+            "_impact": float(a.get("dealt") or 0.0) + float(a.get("healingGiven") or 0.0) + float(a.get("taken") or 0.0),
+        })
+    rows.sort(key=lambda r: (r["observedFirstT"] if r["observedFirstT"] is not None else 999.0, r["readyEstSec"], r["unit"]))
+    return rows
+
+
+def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
+    """Probe manual OS delay timings (CRN paired) on top manual-cast ally Over Skills."""
+    if runs <= 0 or not os_timing:
+        return None
+    scan_runs = min(runs, 300)
+    if base_mc is not None and base_mc.get("runs") == scan_runs and base_mc.get("_trialWins"):
+        base_scan_mc = base_mc
+    else:
+        base_scan_mc = run_monte_carlo_l2(data, catalog, env, runs=scan_runs, seed=seed)
+    if not base_scan_mc or not base_scan_mc.get("_trialWins"):
+        return None
+    base_wins = base_scan_mc["_trialWins"]
+
+    # Find ally team HP-buff OS ready times for burst-alignment probes
+    team_buff_times = [
+        r["readyEstSec"] for r in os_timing
+        if (r.get("_spec") or {}).get("teamHpBuff", 0.0) > 0.0 or (r.get("_spec") or {}).get("vanTempHpBuff", 0.0) > 0.0
+    ]
+    ally_rev_wins = (env.get("healReversalWindowsByTeam") or {}).get(1) or []
+
+    def _has_l2_os_effect(sp):
+        return any(
+            sp.get(k, 0.0) > 0.0 for k in (
+                "atkRateNext", "atkRateDur", "hpToAtkDur", "teamHpBuff", "vanTempHpBuff",
+                "selfHpBuff", "barrierAtkMult", "barrierMaxHpPct", "healAtkMult",
+                "healSelfMaxHpPct", "bilateralTargetAtkHeal", "stopSec",
+            )
+        ) or sp.get("hits", 1) > 1
+
+    manual_cands = [r for r in os_timing if (not r["autoActivate"]) and _has_l2_os_effect(r.get("_spec") or {})]
+    manual_cands.sort(key=lambda r: r.get("_impact", 0.0), reverse=True)
+    manual_cands = manual_cands[:3]
+    if not manual_cands:
+        return None
+
+    cand_out = []
+    for r in manual_cands:
+        sp = r.get("_spec") or {}
+        ready = r["readyEstSec"]
+        raw_delays = []
+        # Context probe 1: align DPS OS with a later ally team-HP buff OS
+        if sp.get("atkRateDur", 0.0) > 0.0 or sp.get("hpToAtkDur", 0.0) > 0.0 or sp.get("hits", 1) > 1:
+            for bt_t in team_buff_times:
+                if bt_t > ready + 1.5:
+                    raw_delays.append(round((bt_t - ready) * 2.0) / 2.0)
+        # Context probe 2: delay heal OS past an overlapping ally heal-reversal window
+        if sp.get("healAtkMult", 0.0) > 0.0 or sp.get("bilateralTargetAtkHeal", 0.0) > 0.0 or sp.get("healSelfMaxHpPct", 0.0) > 0.0:
+            for w0, w1 in ally_rev_wins:
+                if (w0 - 1.5) <= ready <= (w1 + 0.5):
+                    raw_delays.append(round((w1 - ready + 1.0) * 2.0) / 2.0)
+        raw_delays.extend([3.0, 6.0, 10.0])
+
+        delays = []
+        for d in raw_delays:
+            if d < 1.5 or d > 25.0:
+                continue
+            if all(abs(d - prev) >= 1.5 for prev in delays):
+                delays.append(d)
+            if len(delays) >= 3:
+                break
+
+        probes = []
+        for d in delays:
+            mc_d = run_monte_carlo_l2(
+                data, catalog, env, runs=scan_runs, seed=seed,
+                os_delay_overrides={(1, r["unit"]): {"delaySec": d}},
+            )
+            pd = _paired_winrate_delta(base_wins, mc_d.get("_trialWins") or [])
+            probes.append({
+                "delaySec": d,
+                "winRate": round(mc_d["winRate"], 4),
+                "deltaPct": pd["deltaPct"],
+                "ci95HalfPct": pd["ci95HalfPct"],
+                "significant": pd["significant"],
+            })
+        if not probes:
+            continue
+        best = max(probes, key=lambda x: (x["significant"] and x["deltaPct"] > 0, x["deltaPct"]))
+        cand_out.append({
+            "unit": r["unit"],
+            "skill": r["skill"],
+            "readyEstSec": ready,
+            "bestDelaySec": best["delaySec"],
+            "bestWinRate": best["winRate"],
+            "deltaPct": best["deltaPct"],
+            "ci95HalfPct": best["ci95HalfPct"],
+            "significant": best["significant"],
+            "recommended": bool(best["significant"] and best["deltaPct"] > 0.0),
+            "probes": probes,
+        })
+
+    return {"runs": scan_runs, "candidates": cand_out} if cand_out else None
+
+
 def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                    lock_artifacts=False, exclude_teammate_unique=True,
-                   inventory=None, whatif=None, runs=2000, seed=42, top_k=5):
+                   inventory=None, whatif=None, runs=2000, seed=42, top_k=5,
+                   os_delay_scan=True):
     t0 = time.time()
     env = detect_battle_environment(data)
 
@@ -2937,13 +3128,22 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 })
         opt_results.append(opt)
 
+    os_timing_raw = _extract_os_timing_summary(data, catalog)
+    os_delay_scan_res = (
+        _scan_manual_os_delays(data, catalog, env, os_timing_raw, base_verify_mc or base_mc, runs, seed)
+        if (os_delay_scan and runs > 0 and os_timing_raw) else None
+    )
+    os_timing = [{k: v for k, v in r.items() if not k.startswith("_")} for r in os_timing_raw]
+
     whatif_results = []
     if isinstance(whatif, dict):
         recipes = whatif.get("recipes") if isinstance(whatif.get("recipes"), list) else [whatif]
         for rec in recipes:
             lbl = rec.get("label") or "What-if 方案"
             ov_map = {}
+            os_delay_map = {}
             unit_l1_diffs = []
+            warnings = []
             for ov in rec.get("overrides") or []:
                 uname = ov.get("unit") or ""
                 act = next((a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and uname in (a.get("name") or "")), None)
@@ -2954,7 +3154,38 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 new_l = parse_recipe_loadout(ov, act, catalog)
                 n_ev = evaluate_loadout_l1(uc, catalog, new_l)
                 ov_map[(1, act["name"])] = new_l
-                unit_l1_diffs.append({
+
+                os_delay_note = ""
+                raw_delay = ov.get("osDelaySec")
+                raw_first = ov.get("osFirstCastSec")
+                has_os_req = (raw_delay is not None and float(raw_delay) > 0.0) or (raw_first is not None)
+                if has_os_req:
+                    prof_a = act.get("profile") or {}
+                    os_sk = next((sk for sk in (prof_a.get("skills") or []) if sk.get("kind") == "奥义"), None)
+                    os_nm = (os_sk.get("name") or "") if os_sk else ""
+                    os_desc = (os_sk.get("desc") or "") if os_sk else ""
+                    is_auto = (
+                        catalog.is_auto_over_skill(os_sk.get("id"), os_nm, os_desc)
+                        if os_sk else False
+                    )
+                    if os_sk is None:
+                        warnings.append(f"[WARN] {act['name']} 未找到奥义技能信息，已忽略奥义延后设定")
+                    elif is_auto:
+                        warnings.append(
+                            f"[WARN] {act['name']} 的奥义《{os_nm}》为自动释放(autoActivate=1)，不可手动延后，已忽略该延后设定"
+                        )
+                    else:
+                        d_val = max(0.0, float(raw_delay or 0.0))
+                        f_val = float(raw_first) if raw_first is not None else None
+                        os_delay_map[(1, act["name"])] = {"delaySec": d_val, "firstCastSec": f_val}
+                        n_parts = []
+                        if f_val is not None:
+                            n_parts.append(f"奥义首放≥{f_val:g}s")
+                        if d_val > 0.0:
+                            n_parts.append(f"奥义延后+{d_val:g}s")
+                        os_delay_note = " / ".join(n_parts)
+
+                diff_entry = {
                     "unit": act["name"],
                     "oldLabel": uc["loadout0"].format_label(catalog, compact=True),
                     "newLabel": new_l.format_label(catalog, compact=True),
@@ -2962,12 +3193,23 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                     "newDmg": n_ev["expectedDamage"],
                     "oldEhp": b_ev["ehpIndex"],
                     "newEhp": n_ev["ehpIndex"],
-                })
-            w_mc = run_monte_carlo_l2(data, catalog, env, runs=runs, seed=seed, loadout_overrides=ov_map) if runs > 0 and ov_map else None
+                }
+                if os_delay_note:
+                    diff_entry["osDelayNote"] = os_delay_note
+                unit_l1_diffs.append(diff_entry)
+            w_mc = (
+                run_monte_carlo_l2(
+                    data, catalog, env, runs=runs, seed=seed,
+                    loadout_overrides=ov_map, os_delay_overrides=os_delay_map,
+                )
+                if runs > 0 and (ov_map or os_delay_map) else None
+            )
             w_delta = _paired_winrate_delta(base_mc.get("_trialWins") or [], w_mc.get("_trialWins") or []) if (w_mc and base_mc) else None
             whatif_results.append({
                 "label": lbl,
                 "unitDiffs": unit_l1_diffs,
+                "warnings": warnings,
+                "osDelays": {k[1]: v for k, v in os_delay_map.items()},
                 "mc": w_mc,
                 "pairedDelta": w_delta,
             })
@@ -3004,6 +3246,8 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
         "inventory": inv_summary,
         "baselineSim": base_mc,
         "backtest": run_backtest(data, catalog, env, runs=runs, seed=seed, base_mc=base_mc) if (runs > 0 and base_mc) else None,
+        "osTiming": os_timing,
+        "osDelayScan": os_delay_scan_res,
         "optimizations": opt_results,
         "l2Verifications": l2_verifications,
         "whatifResults": whatif_results,
@@ -3235,6 +3479,49 @@ def render_model_markdown(res, catalog, as_section_9=False):
                 )
         lines.append("")
 
+    os_timing = res.get("osTiming") or []
+    os_scan = res.get("osDelayScan")
+    if os_timing:
+        lines.append(f"{h_sub} {'9.1c' if as_section_9 else '1.6.'} 奥义释放轴观测与手动延后敏感性")
+        lines.append("")
+        lines.append(
+            "> *机制说明：`[自动]` 奥义（`autoActivate=1`）到点自动释放，不可手动延后；`[可延后]` 奥义（`autoActivate=0`）可在实机中手动延后释放，用于对齐爆发/血量 Buff 或错开敌方回复反转窗口。*"
+        )
+        scan_by_unit = {c["unit"]: c for c in ((os_scan or {}).get("candidates") or [])}
+        recs = [c for c in scan_by_unit.values() if c.get("recommended")]
+        if recs:
+            rec_parts = [
+                f"**{c['unit']}** 延后 `+{c['bestDelaySec']:g}s`（L2 胜率 `{c['deltaPct']:+.1f}% ±{c['ci95HalfPct']:.1f}%`, 显著）"
+                for c in recs
+            ]
+            lines.append(f"- **手动延后显著推荐**（CRN 配对 {os_scan['runs']} 局）：" + "；".join(rec_parts))
+        elif os_scan and os_scan.get("candidates"):
+            lines.append(
+                f"- **自动扫轴结论**（CRN 配对 {os_scan['runs']} 局）：未检出在 95% CI 内显著优于准点释放的延后档位（可在 `--whatif` 中用 `osDelaySec` 配合更高 `--runs` 精测）。"
+            )
+        lines.append("")
+        lines.append("| 我方角色 | 奥义名称 | 释放类型 | 主表初动 / 估算就绪 | 实机首放 | 自动扫轴最佳延后 (L2 胜率Δ) |")
+        lines.append("|---|---|---:|---:|---:|---|")
+        for r in os_timing:
+            t_lbl = "[自动]" if r["autoActivate"] else "[可延后]"
+            fc_s = f"{r['firstCool']:g}s / {r['readyEstSec']:g}s"
+            if r["observedFirstT"] is not None:
+                d_obs = r.get("observedDelayEstSec")
+                d_tag = f" (+{d_obs:g}s 疑似延后)" if r.get("appearsManuallyDelayed") else ""
+                obs_s = f"{r['observedFirstT']:.1f}s{d_tag}"
+            else:
+                obs_s = "未施放"
+            sc = scan_by_unit.get(r["unit"])
+            if r["autoActivate"]:
+                sc_s = "自动释放（不可延后）"
+            elif sc:
+                tag = "推荐·显著" if sc["recommended"] else ("显著负向" if sc["significant"] else "噪声内")
+                sc_s = f"+{sc['bestDelaySec']:g}s → `{sc['deltaPct']:+.1f}% ±{sc['ci95HalfPct']:.1f}%` ({tag})"
+            else:
+                sc_s = "—"
+            lines.append(f"| {r['unit']} | {r['skill']} | {t_lbl} | {fc_s} | {obs_s} | {sc_s} |")
+        lines.append("")
+
     if res["optimizations"]:
         lines.append(f"{h_sub} {'9.2' if as_section_9 else '2.'} 分角色 L1 全词条池反事实寻优推荐")
         lines.append("")
@@ -3303,9 +3590,12 @@ def render_model_markdown(res, catalog, as_section_9=False):
                     d_wr = (w_mc["winRate"] - mc["winRate"]) * 100.0
                     wr_s = f" → **L2 模拟胜率 {w_mc['winRate'] * 100:.1f}% ({d_wr:+.1f}%, 非配对)**，均时长 {w_mc['avgDurationSec']:.1f}s"
             lines.append(f"- **{wr['label']}**{wr_s}")
+            for w_msg in (wr.get("warnings") or []):
+                lines.append(f"  - **{w_msg}**")
             for ud in wr["unitDiffs"]:
+                os_note = f" | ⏱ {ud['osDelayNote']}" if ud.get("osDelayNote") else ""
                 lines.append(
-                    f"  - `{ud['unit']}`：`{ud['oldLabel']}` → `{ud['newLabel']}` | "
+                    f"  - `{ud['unit']}`：`{ud['oldLabel']}` → `{ud['newLabel']}`{os_note} | "
                     f"L1 期望输出 {_fmt_num(ud['oldDmg'])} → **{_fmt_num(ud['newDmg'])}** | "
                     f"有效生命 {_fmt_num(ud['oldEhp'])} → **{_fmt_num(ud['newEhp'])}**"
                 )
@@ -3345,6 +3635,8 @@ def serialize_model_json(res, catalog):
         "inventory": res.get("inventory"),
         "baselineSim": _clean_mc(res["baselineSim"]),
         "backtest": res.get("backtest"),
+        "osTiming": res.get("osTiming"),
+        "osDelayScan": res.get("osDelayScan"),
         "optimizations": [],
         "l2Verifications": res["l2Verifications"],
         "whatifResults": whatif_clean,
@@ -3397,6 +3689,11 @@ def run_selftest():
         os.makedirs(md_dir)
         with open(os.path.join(md_dir, "battle_define.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [{"define": "Parameter_CriticalRateLimit", "value": "50"}]}, f)
+        with open(os.path.join(md_dir, "over_skill.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 901, "name": "狙撃", "autoActivate": 0},
+                {"id": 902, "name": "自動障壁", "autoActivate": 1},
+            ]}, f)
         with open(os.path.join(md_dir, "artifact.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
                 {"id": 10010, "seriesId": 1, "grade": 4, "isUnique": False, "name": "帝国騎士の手甲", "text": "会心率+20%、会心ダメージ率+10%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[10]]}]},
@@ -3445,7 +3742,7 @@ def run_selftest():
                         "position": 2, "hitType": 1,
                         "base": {"life": 10000, "power": 10000, "def": 300, "mdef": 200, "atkSpeed": 100, "critDmg": 150},
                         "live": {"maxLife": 100000, "power": 26000, "def": 300, "mdef": 200, "critRate": 20, "critRateNoCap": 20, "critRateLimit": 50, "critDmg": 160, "penetration": 0, "atkSpeed": 130, "healRate": 100, "evasion": 0},
-                        "skills": [{"kind": "奥义", "name": "狙撃", "firstCool": 10, "cool": 20, "duration": 8, "desc": "8秒間、攻撃力+100%"}],
+                        "skills": [{"id": 901, "kind": "奥义", "name": "狙撃", "firstCool": 10, "cool": 20, "duration": 8, "desc": "8秒間、攻撃力+100%"}],
                     },
                     "abilities": [
                         {"slot": 9, "slotName": "神器", "id": 10010, "level": 1, "name": "帝国騎士の手甲"},
@@ -3711,6 +4008,56 @@ def run_selftest():
             and js_syn["optimizations"][0].get("inventory", {}).get("requested") == 3
         )
 
+        # Regression 8 & 9: Manual OS delay what-if / auto-OS rejection + OS timing summary & delay scan
+        os_battle = copy.deepcopy(syn_battle)
+        os_battle["actors"].append({
+            "key": 5, "name": "自動坦", "team": 1, "kind": "P", "summon": False,
+            "dealt": 0, "taken": 10000, "hit": 0,
+            "profile": {
+                "position": 1, "hitType": 1,
+                "base": {"life": 10000, "power": 5000, "def": 1000, "mdef": 1000, "atkSpeed": 100, "critDmg": 150},
+                "live": {"maxLife": 120000, "power": 5000, "def": 1000, "mdef": 1000, "critRate": 0, "critRateNoCap": 0, "critRateLimit": 50, "critDmg": 150, "penetration": 0, "atkSpeed": 100, "healRate": 100, "evasion": 0},
+                "skills": [{"id": 902, "kind": "奥义", "name": "自動障壁", "firstCool": 8, "cool": 20, "duration": 10, "desc": "自動で発動し、前衛全ての最大耐久が永続で40%上昇"}],
+            },
+            "abilities": [],
+        })
+        os_battle["skillTimeline"] = {
+            "rows": [
+                {"unit": "射手主C", "skill": "狙撃", "kind": "奥义", "t": [16.5]},
+                {"unit": "自動坦", "skill": "自動障壁", "kind": "奥义", "t": [8.5]},
+            ]
+        }
+        os_whatif = {
+            "recipes": [
+                {"label": "手动延后射手奥义", "overrides": [{"unit": "射手主C", "osDelaySec": 6.0}]},
+                {"label": "错误延后自动奥义", "overrides": [{"unit": "自動坦", "osDelaySec": 6.0}]},
+            ]
+        }
+        os_res = run_full_model("os_syn.json", os_battle, cat, whatif=os_whatif, runs=30, seed=7, os_delay_scan=True)
+        os_md = render_model_markdown(os_res, cat, as_section_9=False)
+        os_js = serialize_model_json(os_res, cat)
+        wf_man, wf_auto = os_res["whatifResults"][0], os_res["whatifResults"][1]
+        os_whatif_ok = (
+            "射手主C" in (wf_man.get("osDelays") or {})
+            and not (wf_man.get("warnings") or [])
+            and "自動坦" not in (wf_auto.get("osDelays") or {})
+            and any("[WARN]" in w and "autoActivate=1" in w for w in (wf_auto.get("warnings") or []))
+            and wf_auto["pairedDelta"]["deltaPct"] == 0.0
+            and "奥义延后+6s" in os_md
+        )
+        os_t_by_u = {r["unit"]: r for r in (os_res.get("osTiming") or [])}
+        os_scan_ok = (
+            os_t_by_u.get("射手主C", {}).get("autoActivate") is False
+            and os_t_by_u.get("射手主C", {}).get("appearsManuallyDelayed") is True
+            and os_t_by_u.get("自動坦", {}).get("autoActivate") is True
+            and os_t_by_u.get("自動坦", {}).get("appearsManuallyDelayed") is False
+            and bool((os_res.get("osDelayScan") or {}).get("candidates"))
+            and all(c["unit"] != "自動坦" for c in (os_res.get("osDelayScan") or {}).get("candidates", []))
+            and "奥义释放轴观测与手动延后敏感性" in os_md
+            and "[自动]" in os_md and "[可延后]" in os_md
+            and isinstance(os_js.get("osTiming"), list) and os_js.get("osDelayScan") is not None
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -3729,6 +4076,8 @@ def run_selftest():
             ("paired CRN 95% CI, modelledDamage flag, and citadel result inference", crn_and_flags_ok),
             ("inventory artifact matching & zero-match diagnostic", inv_check_ok),
             ("Markdown/JSON rendering for R117-a/b/c/d/e/g", render_r117_ok),
+            ("manual OS delay what-if applied & autoActivate=1 OS delay rejected with WARN", os_whatif_ok),
+            ("OS timing calibration, auto/manual tagging, and manual OS delay scan", os_scan_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
@@ -3769,6 +4118,7 @@ def main(argv=None):
     ap.add_argument("--objective", default="auto", choices=["auto", "dps", "ehp", "balanced"], help="L1 optimization objective.")
     ap.add_argument("--lock-artifacts", action="store_true", help="Lock equipped artifacts and optimize only engravings + mutates.")
     ap.add_argument("--no-exclude-teammate-unique", action="store_true", help="Allow testing unique artifacts currently worn by teammates.")
+    ap.add_argument("--no-os-delay-scan", action="store_true", help="Skip automatic L2 manual Over Skill delay sensitivity scan.")
     ap.add_argument("--inventory", default="", help="Optional JSON path listing owned artifact IDs/counts.")
     ap.add_argument("--whatif", default="", help="Optional JSON recipe path for explicit A/B modeling.")
     ap.add_argument("--top", type=int, default=5, help="Number of top L1 candidates to output per unit.")
@@ -3855,6 +4205,7 @@ def main(argv=None):
         runs=args.runs,
         seed=args.seed,
         top_k=args.top,
+        os_delay_scan=not args.no_os_delay_scan,
     )
 
     md_text = render_model_markdown(res, catalog, as_section_9=False)
