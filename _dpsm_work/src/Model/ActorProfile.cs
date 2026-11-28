@@ -104,6 +104,9 @@ public sealed class ActorProfile
 	public readonly List<ActorEquipItem> Equips = new List<ActorEquipItem>();
 
 	public readonly List<ActorSkillItem> Skills = new List<ActorSkillItem>();
+
+	/// <summary>1.7.65: 18-slot initial status resistance snapshot (in UnitStateProbe.Types order).</summary>
+	public int[] StatusResist;
 }
 
 /// <summary>
@@ -290,6 +293,16 @@ public static class ActorProfileWriter
 				  .Append(",\"stock\":").Append(sk.Stock);
 				if (sk.HasOverCharge) sb.Append(",\"overCharge\":true");
 				sb.Append(",\"desc\":\"").Append(JsonText.Str(sk.Desc ?? "")).Append("\"}");
+			}
+			sb.Append(']');
+		}
+		if (p.StatusResist != null && p.StatusResist.Length > 0)
+		{
+			sb.Append(",\"statusResist\":[");
+			for (int i = 0; i < p.StatusResist.Length; i++)
+			{
+				if (i > 0) sb.Append(',');
+				sb.Append(p.StatusResist[i]);
 			}
 			sb.Append(']');
 		}

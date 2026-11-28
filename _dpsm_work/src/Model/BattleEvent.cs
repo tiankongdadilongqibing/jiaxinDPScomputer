@@ -56,6 +56,10 @@ public sealed class BattleEvent
 	/// Read from the damage-detail record, so it also covers hits the composition could not pair.</summary>
 	public int CalcEffectId;
 
+	/// <summary>1.7.65: active skill state of the attacker at hit time ("as1" | "as2" | "os" | "sp" |
+	/// "bom_sp" | "bom_as" | "normal", or empty when unreadable / non-player).</summary>
+	public string SkillKind;
+
 	/// <summary>
 	/// True when the game itself classified this calc as a heal (eDamageCalcType.Heal).
 	/// This is a first-class signal, unlike guessing from the damage-source string.

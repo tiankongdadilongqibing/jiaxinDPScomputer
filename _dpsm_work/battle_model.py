@@ -88,10 +88,14 @@ def _wilson_ci95(wins, n):
 
 def _empty_effect():
     return {
-        "hp_pct": 0.0,
-        "atk_pct": 0.0,
+        "hp_pct": 0.0,            # In-battle %HP (artifacts/passives)
+        "main_eng_hp_pct": 0.0,   # Out-of-battle main engraving %HP (【活力】/【強獣】: multiplies in-battle %HP)
+        "atk_pct": 0.0,           # In-battle %ATK (artifacts/skills: additive with in-battle Rate+%)
+        "main_eng_atk_pct": 0.0,  # Out-of-battle main engraving %ATK (【破壊】/【強獣】/【蝶舞】: multiplies in-battle Rate+%)
         "def_pct": 0.0,
+        "main_eng_def_pct": 0.0,
         "mdef_pct": 0.0,
+        "main_eng_mdef_pct": 0.0,
         "aspd_pct": 0.0,
         "main_eng_aspd": 0.0,     # 【撃速】の刻印 (+30%): stacks without conflict with potential & in-battle ASPD
         "inbattle_aspd_max": 0.0, # Highest in-battle ASPD source (artifacts/skills/mutates take max only, never stack)
@@ -157,8 +161,8 @@ def _merge_effects(eff_list):
             "resist_all_9", "resist_burn",
         ):
             out[k] += e[k]
-        # In-battle ASPD buffs (artifacts / OS5s / team OS10s) and 【撃速】 never stack with same-tier copies: take max
-        for mk in ("main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s"):
+        # In-battle ASPD buffs, 【撃速】, and out-of-battle main-engraving % stats take max (never stack across main engravings)
+        for mk in ("main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct", "main_eng_mdef_pct", "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s"):
             if e[mk] > out[mk]:
                 out[mk] = e[mk]
         for nk, nv in e["aspd_nostack"].items():
@@ -325,13 +329,13 @@ class ModelCatalog:
             tid = t.get("talentId")
             val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
             if tid == 1:
-                eff["hp_pct"] += val
+                eff["main_eng_hp_pct"] = max(eff["main_eng_hp_pct"], val)
             elif tid == 6:
-                eff["atk_pct"] += val
+                eff["main_eng_atk_pct"] = max(eff["main_eng_atk_pct"], val)
             elif tid == 11:
-                eff["def_pct"] += val
+                eff["main_eng_def_pct"] = max(eff["main_eng_def_pct"], val)
             elif tid == 16:
-                eff["mdef_pct"] += val
+                eff["main_eng_mdef_pct"] = max(eff["main_eng_mdef_pct"], val)
             elif tid == 21:
                 eff["move_pct"] += val
             elif tid == 26:
@@ -649,7 +653,9 @@ def _merge_main_engravings_max(main_effs):
         if not e:
             continue
         for k in (
-            "hp_pct", "atk_pct", "def_pct", "mdef_pct", "aspd_pct", "main_eng_aspd", "move_pct",
+            "hp_pct", "main_eng_hp_pct", "atk_pct", "main_eng_atk_pct",
+            "def_pct", "main_eng_def_pct", "mdef_pct", "main_eng_mdef_pct",
+            "aspd_pct", "main_eng_aspd", "move_pct",
             "crit_rate", "crit_dmg", "pen", "heal_rate", "evasion",
         ):
             if e[k] > out[k]:
@@ -869,9 +875,9 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     live_heal = float(live.get("healRate") if live.get("healRate") is not None else 100)
     live_eva = float(live.get("evasion") or 0)
 
-    hp_mult0 = max(0.1, 1.0 + (passives["hp"] + eff0["hp_pct"]) / 100.0)
-    def_mult0 = max(0.1, 1.0 + (passives["def"] + eff0["def_pct"]) / 100.0)
-    mdef_mult0 = max(0.1, 1.0 + (passives["mdef"] + eff0["mdef_pct"]) / 100.0)
+    hp_mult0 = max(0.1, 1.0 + eff0["main_eng_hp_pct"] / 100.0) * max(0.1, 1.0 + (passives["hp"] + eff0["hp_pct"]) / 100.0)
+    def_mult0 = max(0.1, 1.0 + eff0["main_eng_def_pct"] / 100.0) * max(0.1, 1.0 + (passives["def"] + eff0["def_pct"]) / 100.0)
+    mdef_mult0 = max(0.1, 1.0 + eff0["main_eng_mdef_pct"] / 100.0) * max(0.1, 1.0 + (passives["mdef"] + eff0["mdef_pct"]) / 100.0)
 
     # Exact ASPD stacking rule:
     # - Non-conflicting multipliers: Potential (潜在) ASPD and 【撃速】 engraving (+30%).
@@ -962,7 +968,9 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
                     if non_gear_atk_add0 >= exp_sk_add * 0.85:
                         l2_skill_hp_atk_in_live = min(non_gear_atk_add0, exp_sk_add)
 
-    atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
+    panel_atk_mult0 = max(0.1, 1.0 + eff0["main_eng_atk_pct"] / 100.0)
+    inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
+    atk_mult0 = panel_atk_mult0 * inb_atk_mult0
 
     return {
         "unit_ctx": unit_ctx,
@@ -1004,14 +1012,17 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
 def rebuild_stats(chassis, catalog, new_loadout):
     eff = new_loadout.combined_effect(catalog, chassis["unit_ctx"])
     pas = chassis["passives"]
-    hp = chassis["hp_chassis"] * max(0.1, 1.0 + (pas["hp"] + eff["hp_pct"]) / 100.0)
-    df = chassis["def_chassis"] * max(0.1, 1.0 + (pas["def"] + eff["def_pct"]) / 100.0)
-    mdf = chassis["mdef_chassis"] * max(0.1, 1.0 + (pas["mdef"] + eff["mdef_pct"]) / 100.0)
+    hp = chassis["hp_chassis"] * max(0.1, 1.0 + eff["main_eng_hp_pct"] / 100.0) * max(0.1, 1.0 + (pas["hp"] + eff["hp_pct"]) / 100.0)
+    df = chassis["def_chassis"] * max(0.1, 1.0 + eff["main_eng_def_pct"] / 100.0) * max(0.1, 1.0 + (pas["def"] + eff["def_pct"]) / 100.0)
+    mdf = chassis["mdef_chassis"] * max(0.1, 1.0 + eff["main_eng_mdef_pct"] / 100.0) * max(0.1, 1.0 + (pas["mdef"] + eff["mdef_pct"]) / 100.0)
     pot_aspd = float(chassis.get("pot_aspd", 0.0))
     passive_inb = float(chassis.get("passive_inbattle_aspd", 0.0))
     inb_aspd = max(passive_inb, eff["inbattle_aspd_max"])
     aspd = chassis["aspd_chassis"] * (1.0 + pot_aspd / 100.0) * (1.0 + eff["main_eng_aspd"] / 100.0) * (1.0 + inb_aspd / 100.0)
-    atk_base = chassis["atk_chassis"] * max(0.1, 1.0 + (pas["atk"] + eff["atk_pct"]) / 100.0)
+    panel_atk_mult = max(0.1, 1.0 + eff["main_eng_atk_pct"] / 100.0)
+    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + eff["atk_pct"]) / 100.0)
+    panel_atk = chassis["atk_chassis"] * panel_atk_mult
+    atk_base = panel_atk * inb_atk_mult
     conv = (
         df * (eff["def_to_atk_pct"] / 100.0)
         + mdf * (eff["mdef_to_atk_pct"] / 100.0)
@@ -1256,6 +1267,18 @@ def prepare_unit_l1_cache(data, actor, catalog):
         return hp_arr[idx] / 10.0
 
     live_hp0 = max(1.0, float(chassis["live0"]["maxLife"]))
+    actors_all = data.get("actors") or []
+    is_pve_boss = any(a.get("kind") == "Boss" for a in actors_all) and not any(
+        a.get("team") == 2 and a.get("kind") == "P" for a in actors_all
+    )
+    has_onhit_dot_trait = (
+        "デバッファー" in str((actor.get("profile") or {}).get("job") or "")
+        or any(
+            (ab.get("slot") == 2 or ab.get("slotName") == "职业特性")
+            and any(t.get("type") == 1093 and t.get("timing") == "Attack" for t in (ab.get("talents") or []))
+            for ab in (actor.get("abilities") or [])
+        )
+    )
     out_hits = []
     normal_hit_samples = []
     for ev in events:
@@ -1266,6 +1289,7 @@ def prepare_unit_l1_cache(data, actor, catalog):
         t = float(ev.get("t") or 0.0)
         amt = float(ev.get("amount") or 0.0)
         nom = float(ev.get("nominal") or amt)
+        basis_dmg = nom if is_pve_boss else amt
         calc = ev.get("calc") or {}
         ht = int(calc.get("hitType") if calc.get("hitType") is not None else (ev.get("calcHitType") or chassis["unit_ctx"]["hitType"] or 1))
         atk0 = float(calc.get("attackPower") or chassis["live0"]["power"] or 1.0)
@@ -1281,12 +1305,17 @@ def prepare_unit_l1_cache(data, actor, catalog):
         atk_add_life = 0.0
         atk_add_def = 0.0
         atk_add_mdef = 0.0
+        atk_add_rate = 0.0
         inferred_hp = None
         for aa in calc.get("atkAdd") or []:
             lbl = str(aa.get("label") or "")
             dp = float(aa.get("dPower") or 0.0)
             if dp <= 0.0:
                 continue
+            r_v = float(aa.get("rate") or 0.0)
+            if r_v != 0.0:
+                b_v = float(aa.get("base") or 0.0)
+                atk_add_rate += (b_v * r_v / 100.0) if b_v > 0.0 else dp
             if "refCurrentLife" in lbl:
                 atk_add_life += dp
                 if inferred_hp is None:
@@ -1309,12 +1338,20 @@ def prepare_unit_l1_cache(data, actor, catalog):
 
         is_pen_proc = (ht == 3 and 0.08 <= ratio <= 0.12 and chassis["eff0"]["bonus_pen_atk_pct"] > 0)
         is_as1_proc = (0.18 <= ratio <= 0.22 and (chassis["eff0"]["as1_bonus_phys_pct"] > 0 or chassis["eff0"]["as1_bonus_mag_pct"] > 0))
-        is_normal_cadence = (ev.get("source", 0) == 0 and ratio <= 3.5 and not is_pen_proc and not is_as1_proc)
+        is_debuffer_trait_proc = bool(has_onhit_dot_trait and ev.get("source") == 14)
+        # source=0 (normal) and source=1 (passive/OS-modified normal attacks, ratio<=2.5) both follow ASPD cadence
+        is_normal_cadence = (
+            ev.get("source", 0) in (0, 1)
+            and ratio <= 2.5
+            and not is_pen_proc
+            and not is_as1_proc
+        )
 
         rec = {
             "t": t,
             "amount": amt,
             "nominal": nom,
+            "basisDmg": basis_dmg,
             "hitType": ht,
             "atk0": atk0,
             "pow0": pow0,
@@ -1327,14 +1364,18 @@ def prepare_unit_l1_cache(data, actor, catalog):
             "inOs3s": _in_any_window(t, os_stamps, 3.0),
             "inOs5s": _in_any_window(t, os_stamps, 5.0),
             "inAs1": _in_any_window(t, as1_stamps, as1_dur),
+            "inAs1Trail": _in_any_window(t, as1_stamps, as1_dur + 4.0),
             "inAs13s": _in_any_window(t, as1_stamps, 3.0),
             "vicStatuses": vic_st,
             "vicBlocking": vic_blk,
             "atkAddLife": atk_add_life,
             "atkAddDef": atk_add_def,
             "atkAddMdef": atk_add_mdef,
+            "atkAddRate": atk_add_rate,
+            "dealtMult0": float(calc.get("dealtMult") or 1.0),
             "isPenProc": is_pen_proc,
             "isAs1Proc": is_as1_proc,
+            "isDebufferTraitProc": is_debuffer_trait_proc,
             "isNormalCadence": is_normal_cadence,
             "takenMult": float(calc.get("takenMult") or 1.0),
         }
@@ -1355,18 +1396,21 @@ def prepare_unit_l1_cache(data, actor, catalog):
             round(h["hpPct"], 0),
             round(h["hpScaleObs"], 3),
             h["inOs"], h["inOs3s"], h["inOs5s"],
-            h["inAs1"], h["inAs13s"],
+            h["inAs1"], h["inAs1Trail"], h["inAs13s"],
             tuple(h["vicStatuses"]),
             h["vicBlocking"],
             round(h["atkAddLife"], 0),
             round(h["atkAddDef"], 0),
             round(h["atkAddMdef"], 0),
-            h["isPenProc"], h["isAs1Proc"], h["isNormalCadence"],
+            round(h["atkAddRate"], 0),
+            round(h["dealtMult0"], 3),
+            h["isPenProc"], h["isAs1Proc"], h["isDebufferTraitProc"], h["isNormalCadence"],
             round(h["takenMult"], 3),
         )
         if bkey in bucket_map:
             bucket_map[bkey]["amount"] += h["amount"]
             bucket_map[bkey]["nominal"] += h["nominal"]
+            bucket_map[bkey]["basisDmg"] += h["basisDmg"]
         else:
             clone = dict(h)
             bucket_map[bkey] = clone
@@ -1376,8 +1420,12 @@ def prepare_unit_l1_cache(data, actor, catalog):
     norm_buckets = []
     for h in normal_hit_samples:
         nkey = (
+            h["hitType"],
             round(h["atk0"], 0), round(h["rawDef"], 0), round(h["hpPct"], 0), round(h["hpScaleObs"], 3),
-            h["inAs1"], round(h["atkAddLife"], 0), round(h["atkAddDef"], 0), round(h["atkAddMdef"], 0), round(h["takenMult"], 3),
+            h["inAs1"], h["inAs13s"], h["inOs3s"], h["inOs5s"],
+            tuple(h["vicStatuses"]), h["vicBlocking"],
+            round(h["atkAddLife"], 0), round(h["atkAddDef"], 0), round(h["atkAddMdef"], 0),
+            round(h["atkAddRate"], 0), round(h["dealtMult0"], 3), round(h["takenMult"], 3),
         )
         if nkey in norm_bucket_map:
             norm_bucket_map[nkey]["count"] += 1.0
@@ -1453,7 +1501,9 @@ def prepare_unit_l1_cache(data, actor, catalog):
         "as1Stamps": as1_stamps,
         "as1Dur": as1_dur,
         "passiveRevives": passive_revives,
-        "direct0": sum(h["amount"] for h in out_hits),
+        "useNominal": is_pve_boss,
+        "hasDebufferTrait": has_onhit_dot_trait,
+        "direct0": sum(h["basisDmg"] for h in out_hits),
         "taken0": float(actor.get("taken") or 0.0),
     }
 
@@ -1477,29 +1527,77 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
     hp_ratio = st1["maxLife"] / max(1.0, st0["maxLife"])
     def_ratio = st1["def"] / max(1.0, st0["def"])
     mdef_ratio = st1["mdef"] / max(1.0, st0["mdef"])
+    # Main engraving %ATK (【破壊】/【強獣】/【蝶舞】) scales out-of-battle panel ATK, multiplying ALL in-battle Rate+% buffs
+    panel_atk_ratio = (1.0 + eff1["main_eng_atk_pct"] / 100.0) / max(0.1, 1.0 + eff0["main_eng_atk_pct"] / 100.0)
 
     def _delta_atk_for_hit(h):
         d_add = (
             h["atkAddLife"] * (hp_ratio - 1.0)
             + h["atkAddDef"] * (def_ratio - 1.0)
             + h["atkAddMdef"] * (mdef_ratio - 1.0)
+            + h.get("atkAddRate", 0.0) * (panel_atk_ratio - 1.0)
         )
         return d_base_atk + d_gear_conv_hp * h["hpScaleObs"] + d_gear_conv_def + d_add
 
+    def _aspd_ratio_for_hit(h):
+        pot_m = 1.0 + float(ch.get("pot_aspd", 0.0)) / 100.0
+        pas_inb = float(ch.get("passive_inbattle_aspd", 0.0))
+        inb0 = max(pas_inb, eff0["inbattle_aspd_max"], eff0["os_aspd_5s"] if h["inOs5s"] else 0.0)
+        inb1 = max(pas_inb, eff1["inbattle_aspd_max"], eff1["os_aspd_5s"] if h["inOs5s"] else 0.0)
+        a0 = ch["aspd_chassis"] * pot_m * (1.0 + eff0["main_eng_aspd"] / 100.0) * (1.0 + inb0 / 100.0)
+        a1 = ch["aspd_chassis"] * pot_m * (1.0 + eff1["main_eng_aspd"] / 100.0) * (1.0 + inb1 / 100.0)
+        return a1 / max(1.0, a0)
+
     pen_copies0 = eff0["bonus_pen_atk_pct"] / 10.0
     pen_copies1 = eff1["bonus_pen_atk_pct"] / 10.0
+    as1_copies0 = (eff0["as1_bonus_phys_pct"] + eff0["as1_bonus_mag_pct"]) / 20.0
+    as1_copies1 = (eff1["as1_bonus_phys_pct"] + eff1["as1_bonus_mag_pct"]) / 20.0
 
     for h in ucache["outHits"]:
+        h_dmg = h.get("basisDmg", h["amount"])
         if h["isPenProc"] and pen_copies0 > 0:
             if pen_copies1 <= 0:
                 continue
             d_atk = _delta_atk_for_hit(h)
             atk_scale = max(0.1, (h["atk0"] + d_atk) / max(1.0, h["atk0"]))
-            aspd_s = (st1["atkSpeed"] / max(1.0, st0["atkSpeed"])) if h["isNormalCadence"] else 1.0
-            total_dmg += h["amount"] * (pen_copies1 / pen_copies0) * atk_scale * aspd_s
+            # Penetration bonus hits (hitType=3) inherit ALL general dealtMult (e.g. 腐食/HP>=80%/毒), takenMult, crit, and ASPD
+            df0_p = _dealt_factor(eff0, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            df1_p = _dealt_factor(eff1, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            dealt_r_p = df1_p / max(1e-6, df0_p)
+            c0_p = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
+            c1_p = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
+            ec0_p = 1.0 + (c0_p / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
+            ec1_p = 1.0 + (c1_p / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+            crit_r_p = ec1_p / max(1e-6, ec0_p)
+            aspd_s = _aspd_ratio_for_hit(h)
+            total_dmg += h_dmg * (pen_copies1 / pen_copies0) * atk_scale * dealt_r_p * crit_r_p * aspd_s
             continue
 
-        d_os_atk = ch["atk_chassis"] * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
+        if h["isAs1Proc"] and as1_copies0 > 0:
+            if as1_copies1 <= 0:
+                continue
+            d_os_atk = ch["atk_chassis"] * (1.0 + eff1["main_eng_atk_pct"] / 100.0) * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
+            atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h) + d_os_atk)
+            pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
+            shred_pct = eff1["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff1["onhit_mdef_shred"]
+            shred0_pct = eff0["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff0["onhit_mdef_shred"]
+            raw_d = h["rawDef"] * max(0.5, 1.0 - (shred_pct - shred0_pct) / 100.0)
+            eff_d1 = math.floor(raw_d * (100.0 - st1["penetration"]) / 100.0)
+            base1 = max(math.floor(pow1 * 0.05), pow1 - eff_d1)
+            base_ratio = max(0.05, base1 / h["base0"])
+            df0_a = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            df1_a = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            dealt_r_a = df1_a / max(1e-6, df0_a)
+            c0_a = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
+            c1_a = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
+            ec0_a = 1.0 + (c0_a / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
+            ec1_a = 1.0 + (c1_a / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+            crit_r_a = ec1_a / max(1e-6, ec0_a)
+            aspd_s = _aspd_ratio_for_hit(h)
+            total_dmg += h_dmg * (as1_copies1 / as1_copies0) * base_ratio * dealt_r_a * crit_r_a * aspd_s
+            continue
+
+        d_os_atk = ch["atk_chassis"] * (1.0 + eff1["main_eng_atk_pct"] / 100.0) * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
         atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h) + d_os_atk)
         pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
 
@@ -1523,38 +1621,49 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
         ec1 = 1.0 + (c1 / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
         crit_ratio = ec1 / max(1e-6, ec0)
 
-        aspd_ratio = 1.0
-        if h["isNormalCadence"]:
-            pot_m = 1.0 + float(ch.get("pot_aspd", 0.0)) / 100.0
-            pas_inb = float(ch.get("passive_inbattle_aspd", 0.0))
-            inb0 = max(pas_inb, eff0["inbattle_aspd_max"], eff0["os_aspd_5s"] if h["inOs5s"] else 0.0)
-            inb1 = max(pas_inb, eff1["inbattle_aspd_max"], eff1["os_aspd_5s"] if h["inOs5s"] else 0.0)
-            a0 = ch["aspd_chassis"] * pot_m * (1.0 + eff0["main_eng_aspd"] / 100.0) * (1.0 + inb0 / 100.0)
-            a1 = ch["aspd_chassis"] * pot_m * (1.0 + eff1["main_eng_aspd"] / 100.0) * (1.0 + inb1 / 100.0)
-            aspd_ratio = a1 / max(1.0, a0)
+        aspd_ratio = _aspd_ratio_for_hit(h) if (h["isNormalCadence"] or h.get("isDebufferTraitProc")) else 1.0
+        # Debuffer class trait (type=1093, 4x50% on-attack): both #16 pen-proc and #10/#11 AS1-proc trigger 4x50%
+        # (AS1-proc ticks inherit the AS1 ATK snapshot and land up to 4s after AS1 ends)
+        if h.get("isDebufferTraitProc"):
+            in_as1_win = bool(h.get("inAs1") or h.get("inAs1Trail"))
+            as1_c0 = as1_copies0 if in_as1_win else 0.0
+            as1_c1 = as1_copies1 if in_as1_win else 0.0
+            trait_proc_ratio = (1.0 + pen_copies1 + as1_c1) / max(1.0, 1.0 + pen_copies0 + as1_c0)
+        else:
+            trait_proc_ratio = 1.0
 
-        total_dmg += h["amount"] * base_ratio * dealt_ratio * crit_ratio * aspd_ratio
+        total_dmg += h_dmg * base_ratio * dealt_ratio * crit_ratio * aspd_ratio * trait_proc_ratio
 
     # Synthesize newly added #16 / #10 / #11 bonus hits when baseline had 0 copies
     if pen_copies0 == 0 and pen_copies1 > 0 and ucache["normalSamples"]:
-        aspd_s = st1["atkSpeed"] / max(1.0, st0["atkSpeed"])
         for h in ucache["normalSamples"]:
             cnt = h.get("count", 1.0)
             atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h))
-            total_dmg += cnt * pen_copies1 * (0.10 * atk1) * max(0.2, h["takenMult"]) * aspd_s
+            df0_norm = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            non_gear_dm = max(1.0, h.get("dealtMult0", 1.0) / max(1e-6, df0_norm))
+            df1_pen = _dealt_factor(eff1, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+            c1_p = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
+            ec1_p = 1.0 + (c1_p / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+            aspd_s = _aspd_ratio_for_hit(h)
+            total_dmg += cnt * pen_copies1 * (0.10 * atk1) * (non_gear_dm * df1_pen) * max(0.2, h["takenMult"]) * ec1_p * aspd_s
 
     for bonus_key, b_ht in (("as1_bonus_phys_pct", 1), ("as1_bonus_mag_pct", 2)):
-        b_delta = eff1[bonus_key] - eff0[bonus_key]
-        if abs(b_delta) > 1e-6 and ucache["normalSamples"]:
+        if eff0[bonus_key] <= 0.0 and eff1[bonus_key] > 0.0 and ucache["normalSamples"]:
             for h in ucache["normalSamples"]:
                 if not h["inAs1"]:
                     continue
                 cnt = h.get("count", 1.0)
                 atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h))
-                raw_p = atk1 * (abs(b_delta) / 100.0)
+                raw_p = atk1 * (eff1[bonus_key] / 100.0)
                 eff_d = math.floor(h["rawDef"] * (100.0 - st1["penetration"]) / 100.0)
-                b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * max(0.2, h["takenMult"])
-                total_dmg += b_dmg if b_delta > 0 else -b_dmg
+                df0_norm = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+                non_gear_dm = max(1.0, h.get("dealtMult0", 1.0) / max(1e-6, df0_norm))
+                df1_b = _dealt_factor(eff1, b_ht, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
+                c1_b = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
+                ec1_b = 1.0 + (c1_b / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+                aspd_s = _aspd_ratio_for_hit(h)
+                b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * (non_gear_dm * df1_b) * max(0.2, h["takenMult"]) * ec1_b * aspd_s
+                total_dmg += b_dmg
     total_dmg = max(0.0, total_dmg)
 
     # 2) Survival & HP trajectory replay
@@ -1820,11 +1929,14 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
             mut_scores.append((_score_candidate(ev, base_eval, obj), mid))
         mut_scores.sort(reverse=True)
         top_muts = [mid for _, mid in mut_scores[:9]]
-        # Always include HP%->ATK (#25) and DEF->ATK (#23/#24) in pool to preserve stat-conversion synergies
-        for special_m in (25, 23, 24, 16, 2, 1, 5, 28):
+        # Always include HP%->ATK (#25), DEF->ATK (#23/#24), and AS1+20% (#10/#11) when relevant
+        special_pool = [25, 23, 24, 16, 2, 1, 5, 28]
+        if ucache.get("hasDebufferTrait") or ucache.get("as1Stamps"):
+            special_pool.extend([10, 11])
+        for special_m in special_pool:
             if special_m in legal_muts and special_m not in top_muts:
                 top_muts.append(special_m)
-        top_muts = top_muts[:11]
+        top_muts = top_muts[:12]
     else:
         top_muts = []
 
@@ -3587,8 +3699,9 @@ def render_model_markdown(res, catalog, as_section_9=False):
     if res["optimizations"]:
         lines.append(f"{h_sub} {'9.2' if as_section_9 else '2.'} 分角色 L1 全词条池反事实寻优推荐")
         lines.append("")
+        pve_basis_note = "；PvE Boss 模式按**标称含溢出**口径计分（与实机讨伐结算一致）" if env.get("mode") == "pve" else ""
         lines.append(
-            "> *口径说明：L1 基于本场实机逐击记录做确定性反事实重放，当前配装期望输出严格等于本场实测直伤（与 §1 随机仿真口径独立）。*"
+            f"> *口径说明：L1 基于本场实机逐击记录做确定性反事实重放，当前配装期望输出严格等于本场实测直伤（与 §1 随机仿真口径独立{pve_basis_note}）。*"
         )
         obj_label = {"dps": "最大化期望输出(DPS)", "ehp": "最大化有效生存(EHP/防倒坦)", "balanced": "攻防均衡(前卫副C)"}
         for opt in res["optimizations"]:
@@ -3788,6 +3901,7 @@ def run_selftest():
         with open(os.path.join(md_dir, "engraving_mutate.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
                 {"id": 2, "text": "物理与ダメージ+10%", "conditionCategory": 0},
+                {"id": 11, "text": "オートスキル1発動中、攻撃に攻撃力の20%の魔法ダメージを追加で与える", "conditionCategory": 0},
                 {"id": 16, "text": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "conditionCategory": 0},
                 {"id": 5, "text": "現在耐久が20%以下の場合、被ダメージ-40%（前衛のみ）", "conditionCategory": 1},
                 {"id": 28, "text": "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）", "conditionCategory": 1},
@@ -4152,6 +4266,146 @@ def run_selftest():
             and "L2 模拟胜率 `未校准`" in uncal_md
         )
 
+        # Regression 12 & 13: Out-of-battle 【破壊】 multiplies in-battle Rate+% AND 10% pen proc inherits dealtMult+crit+ASPD
+        mult_battle = copy.deepcopy(syn_battle)
+        mult_battle["actors"][0]["profile"]["live"]["power"] = 13000  # base 10000 * 1.30 (【破壊】)
+        mult_battle["actors"][0]["profile"]["live"]["critRate"] = 0
+        mult_battle["actors"][0]["profile"]["live"]["critRateNoCap"] = 0
+        mult_battle["actors"][0]["profile"]["live"]["critDmg"] = 150
+        mult_battle["actors"][0]["abilities"] = [
+            {"slot": 10, "slotName": "刻印", "id": 1, "level": 5, "name": "【破壊】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 16, "level": 1, "name": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+        ]
+        # 10 normal hits with Rate+400% (atk = 13000 + 52000 = 65000) + 10 pen proc hits (hitType=3, pow=6500)
+        mult_battle["events"] = [
+            {
+                "t": 2.0 + i, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 65000, "nominal": 65000,
+                "calc": {
+                    "hitType": 1, "attackPower": 65000, "power": 65000, "defense": 0, "effectiveDefense": 0,
+                    "base": 65000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0,
+                    "atkAdd": [{"rate": 400, "base": 13000, "dPower": 52000, "label": "攻击力加算 Rate+400"}],
+                },
+            }
+            for i in range(10)
+        ] + [
+            {
+                "t": 2.0 + i, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 1, "amount": 6500, "nominal": 6500,
+                "calc": {
+                    "hitType": 3, "attackPower": 65000, "power": 6500, "defense": 0, "effectiveDefense": 0,
+                    "base": 6500, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0,
+                    "atkAdd": [{"rate": 400, "base": 13000, "dPower": 52000, "label": "攻击力加算 Rate+400"}],
+                },
+            }
+            for i in range(10)
+        ]
+        m_uc = prepare_unit_l1_cache(mult_battle, mult_battle["actors"][0], cat)
+        ev_m_base = evaluate_loadout_l1(m_uc, cat, m_uc["loadout0"])
+        l_no_destr = Loadout(artifacts=[], engravings=[{"id": 6, "level": 5, "mutates": [16]}])  # removes 【破壊】+30%
+        ev_m_nod = evaluate_loadout_l1(m_uc, cat, l_no_destr)
+        # Removing 【破壊】+30% must drop total damage by exact 1/1.30 (not just 3000/65000!)
+        destr_mult_ok = (
+            abs(ev_m_base["expectedDamage"] - 715000.0) < 1e-2
+            and abs(ev_m_nod["expectedDamage"] - (715000.0 / 1.30)) < 50.0
+        )
+        # Adding general dealt+5% (妖星の刀) & crit (帝国騎士の手甲 +20%/+10%) must also scale pen proc hits!
+        l_pen_boost = Loadout(artifacts=[10010, 10140], engravings=[{"id": 1, "level": 5, "mutates": [16]}])
+        ev_m_pb = evaluate_loadout_l1(m_uc, cat, l_pen_boost)
+        exp_pb = 715000.0 * 1.05 * (1.0 + 0.20 * 0.60)  # both normal & pen hits get *1.05 dealt & crit +20%@160%
+        pen_inherits_ok = abs(ev_m_pb["expectedDamage"] - exp_pb) < 50.0
+
+        # Regression 14: Debuffer class trait (4x50% source=14) inherits #16 pen procs & ASPD cadence
+        deb_battle = copy.deepcopy(mult_battle)
+        deb_battle["actors"][0]["profile"]["job"] = "デバッファー"
+        deb_battle["actors"][0]["profile"]["hitType"] = 2
+        deb_battle["actors"][0]["abilities"] = [
+            {"slot": 2, "slotName": "职业特性", "id": 12070, "name": "デバッファー", "talents": [{"i": 0, "type": 1093, "timing": "Attack", "p": [1, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 1, "level": 5, "name": "【破壊】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 10, "level": 5, "name": "【撃速】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 16, "level": 1, "name": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 16, "level": 1, "name": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+        ]
+        # 1 attack (100%) + 2 pen procs (20%) + 12 trait ticks (600% = 60,000) = 72,000 total
+        deb_battle["events"] = [
+            {"t": 2.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 10000, "nominal": 10000,
+             "calc": {"hitType": 2, "attackPower": 10000, "power": 10000, "defense": 0, "effectiveDefense": 0, "base": 10000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+            {"t": 2.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 1, "amount": 1000, "nominal": 1000,
+             "calc": {"hitType": 3, "attackPower": 10000, "power": 1000, "defense": 0, "effectiveDefense": 0, "base": 1000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+            {"t": 2.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 1, "amount": 1000, "nominal": 1000,
+             "calc": {"hitType": 3, "attackPower": 10000, "power": 1000, "defense": 0, "effectiveDefense": 0, "base": 1000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+            {"t": 2.5, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 14, "amount": 60000, "nominal": 60000,
+             "calc": {"hitType": 2, "attackPower": 10000, "power": 5000, "defense": 0, "effectiveDefense": 0, "base": 5000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+        ]
+        d_uc = prepare_unit_l1_cache(deb_battle, deb_battle["actors"][0], cat)
+        ev_deb_base = evaluate_loadout_l1(d_uc, cat, d_uc["loadout0"])
+        l_deb_nopen = Loadout(artifacts=[], engravings=[{"id": 1, "level": 5, "mutates": []}, {"id": 10, "level": 5, "mutates": []}])
+        ev_deb_nopen = evaluate_loadout_l1(d_uc, cat, l_deb_nopen)
+        l_deb_nospeed = Loadout(artifacts=[], engravings=[{"id": 1, "level": 5, "mutates": [16]}, {"id": 6, "level": 5, "mutates": [16]}])
+        ev_deb_nospeed = evaluate_loadout_l1(d_uc, cat, l_deb_nospeed)
+        # Removing 2x pen procs drops 72,000 -> 30,000 (100% + 200%); removing 【撃速】 drops 72,000 -> 72,000 / 1.30
+        debuffer_trait_ok = (
+            abs(ev_deb_base["expectedDamage"] - 72000.0) < 1e-2
+            and abs(ev_deb_nopen["expectedDamage"] - 30000.0) < 1e-2
+            and abs(ev_deb_nospeed["expectedDamage"] - (72000.0 / 1.30)) < 10.0
+        )
+
+        # Regression 15: PvE Boss L1 uses nominal damage (including overflow), whereas PvP uses landed amount
+        ov_boss = copy.deepcopy(mult_battle)
+        ov_boss["quest"] = 411001
+        ov_boss["actors"] = [a for a in ov_boss["actors"] if a.get("kind") != "C"]
+        for a in ov_boss["actors"]:
+            if a.get("team") == 2:
+                a["kind"] = "Boss"
+        ov_boss["actors"][0]["abilities"] = []
+        ov_boss["events"] = [
+            {"t": 2.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 500000, "nominal": 800000,
+             "calc": {"hitType": 1, "attackPower": 10000, "power": 10000, "defense": 0, "effectiveDefense": 0, "base": 10000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}}
+        ]
+        ov_pvp = copy.deepcopy(ov_boss)
+        ov_pvp["quest"] = 9999
+        for a in ov_pvp["actors"]:
+            if a.get("team") == 2:
+                a["kind"] = "P"
+        uc_ov_boss = prepare_unit_l1_cache(ov_boss, ov_boss["actors"][0], cat)
+        uc_ov_pvp = prepare_unit_l1_cache(ov_pvp, ov_pvp["actors"][0], cat)
+        ev_ov_boss = evaluate_loadout_l1(uc_ov_boss, cat, uc_ov_boss["loadout0"])
+        ev_ov_pvp = evaluate_loadout_l1(uc_ov_pvp, cat, uc_ov_pvp["loadout0"])
+        pve_nominal_ok = (
+            uc_ov_boss["useNominal"] is True
+            and uc_ov_pvp["useNominal"] is False
+            and abs(ev_ov_boss["expectedDamage"] - 800000.0) < 1e-2
+            and abs(ev_ov_pvp["expectedDamage"] - 500000.0) < 1e-2
+        )
+
+        # Regression 16: Debuffer AS1+20% (#11) scales both AS1-proc hits AND AS1-window (+4s trail) 4x50% trait ticks
+        as1_deb = copy.deepcopy(deb_battle)
+        as1_deb["actors"][0]["profile"]["skills"] = [
+            {"id": 701, "kind": "自动1", "name": "体液噴出", "firstCool": 5, "cool": 10, "duration": 5, "desc": "5秒間攻撃力+200%"}
+        ]
+        as1_deb["skillTimeline"] = {"rows": [{"unit": "射手主C", "kind": "自动1", "skill": "体液噴出", "t": [5.0]}]}
+        as1_deb["actors"][0]["abilities"] = [
+            {"slot": 2, "slotName": "职业特性", "id": 12070, "name": "デバッファー", "talents": [{"i": 0, "type": 1093, "timing": "Attack", "p": [1, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 1, "level": 5, "name": "【破壊】の刻印", "talents": [{"timing": "Status", "p": [30, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 11, "level": 1, "name": "オートスキル1発動中、攻撃に攻撃力の20%の魔法ダメージを追加で与える", "talents": [{"timing": "Attack", "p": [20, 0, 0]}]},
+        ]
+        # Inside AS1 (t=6.0): 1 normal hit (10000) + 1 AS1 20% hit (2000) + 4s trailing trait ticks (t=11.5, within 5+5+4=14s): 40000 (20000 normal + 20000 from AS1 20% proc)
+        as1_deb["events"] = [
+            {"t": 6.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 10000, "nominal": 10000,
+             "calc": {"hitType": 2, "attackPower": 10000, "power": 10000, "defense": 0, "effectiveDefense": 0, "base": 10000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+            {"t": 6.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 1, "amount": 2000, "nominal": 2000,
+             "calc": {"hitType": 2, "attackPower": 10000, "power": 2000, "defense": 0, "effectiveDefense": 0, "base": 2000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+            {"t": 11.5, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 14, "amount": 40000, "nominal": 40000,
+             "calc": {"hitType": 2, "attackPower": 10000, "power": 5000, "defense": 0, "effectiveDefense": 0, "base": 5000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}},
+        ]
+        uc_as1 = prepare_unit_l1_cache(as1_deb, as1_deb["actors"][0], cat)
+        ev_as1_base = evaluate_loadout_l1(uc_as1, cat, uc_as1["loadout0"])
+        l_no_as1 = Loadout(artifacts=[], engravings=[{"id": 1, "level": 5, "mutates": []}])
+        ev_as1_rem = evaluate_loadout_l1(uc_as1, cat, l_no_as1)
+        # Removing #11 must drop 52,000 -> 30,000 (removes 2,000 direct + half of 40,000 trailing trait ticks!)
+        as1_debuffer_ok = (
+            abs(ev_as1_base["expectedDamage"] - 52000.0) < 1e-2
+            and abs(ev_as1_rem["expectedDamage"] - 30000.0) < 1e-2
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -4174,6 +4428,11 @@ def run_selftest():
             ("OS timing calibration, auto/manual tagging, and manual OS delay scan", os_scan_ok),
             ("R118-a PvE skips L2 by default and suppresses winRate when forced", pve_gate_ok),
             ("R118-a uncalibrated backtest gate flags untrustworthy PvP winRate", uncal_gate_ok),
+            ("out-of-battle 【破壊】%ATK multiplies in-battle Rate+% atkAdd", destr_mult_ok),
+            ("10% penetration bonus hits inherit general dealtMult, crit, and ASPD", pen_inherits_ok),
+            ("Debuffer 4x50% class trait inherits #16 pen procs and ASPD cadence", debuffer_trait_ok),
+            ("PvE Boss L1 uses nominal damage (with overflow); PvP uses landed", pve_nominal_ok),
+            ("Debuffer AS1+20% (#11) scales AS1 proc hits and trailing 4x50% trait ticks", as1_debuffer_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

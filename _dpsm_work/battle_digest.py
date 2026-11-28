@@ -32,6 +32,7 @@ import glob
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -496,11 +497,50 @@ def _actor_survival_view(actor, duration):
     }
 
 
-def _collect_event_metrics(events, ally_keys):
-    """Per-attacker formula & crit/defense/multiplier breakdown from events[]."""
+def _classify_hit_crit(ev):
+    """Return (is_crit, crit_mult, source) where source is 'obs', 'inf', or 'none'.
+
+    Prefers real runtime crit telemetry (critObserved in 1/2 or crit==True from v1.7.65+);
+    for legacy exports where critObserved==0, infers from nominal/theory (avoiding Boss HP-bar
+    overflow clamping on residual = applied/theory).
+    """
+    calc = ev.get("calc") if isinstance(ev.get("calc"), dict) else {}
+    cd_raw = calc.get("critDamageRate")
+    cd_mult = (float(cd_raw) / 100.0) if isinstance(cd_raw, (int, float)) and cd_raw > 100 else 1.5
+
+    co = int(ev.get("critObserved") or 0)
+    if co in (1, 2):
+        is_c = (co == 2)
+        return is_c, (cd_mult if is_c else 1.0), "obs"
+    if ev.get("crit") is True:
+        return True, cd_mult, "obs"
+
+    theory = calc.get("theory")
+    nom = ev.get("nominal")
+    if nom is None:
+        nom = ev.get("amount")
+    crit_rate = calc.get("critRate")
+    if (
+        isinstance(theory, (int, float)) and theory > 0
+        and isinstance(nom, (int, float)) and nom > 0
+        and cd_mult > 1.05
+        and (crit_rate is None or crit_rate > 0)
+    ):
+        ratio = float(nom) / float(theory)
+        if max(1.35, cd_mult * 0.85) <= ratio <= cd_mult * 1.25:
+            return True, cd_mult, "inf"
+        if 0.70 <= ratio <= 1.25:
+            return False, 1.0, "inf"
+    return False, 1.0, "none"
+
+
+def _collect_event_metrics(events, ally_keys, actor_by_key=None):
+    """Per-attacker formula & crit/defense/multiplier breakdown + 20s buckets from events[]."""
     by_atk = collections.defaultdict(lambda: {
         "crit_yes": 0,
         "crit_obs": 0,
+        "crit_inf_yes": 0,
+        "crit_inf_obs": 0,
         "powers": [],
         "def_ratios": [],
         "dealt_mults": [],
@@ -510,12 +550,18 @@ def _collect_event_metrics(events, ally_keys):
         "residuals": [],
         "nominal_sum": 0,
         "amount_sum": 0,
+        "no_crit_nom_sum": 0.0,
+        "crit_bonus_nom_sum": 0.0,
         "overflow_sum": 0,
         "overflow_hits": 0,
         "min_guarantee_hits": 0,
         "calc_hits": 0,
+        "hit_count": 0,
         "fold_kinds": collections.Counter(),
+        "skill_kind_nom": collections.Counter(),
     })
+    buckets_20s = {}
+    crit_src_counts = collections.Counter()
 
     for ev in events:
         if ev.get("type") != "dmg":
@@ -530,15 +576,43 @@ def _collect_event_metrics(events, ally_keys):
         nom = int(ev.get("nominal") or amt)
         st["amount_sum"] += amt
         st["nominal_sum"] += nom
+        st["hit_count"] += 1
         if nom > amt:
             st["overflow_sum"] += (nom - amt)
             st["overflow_hits"] += 1
 
-        co = int(ev.get("critObserved") or 0)
-        if co in (1, 2):
+        skind = ev.get("skillKind")
+        if skind:
+            st["skill_kind_nom"][skind] += nom
+
+        is_c, c_mult, c_src = _classify_hit_crit(ev)
+        crit_src_counts[c_src] += 1
+        if c_src == "obs":
             st["crit_obs"] += 1
-            if co == 2:
+            if is_c:
                 st["crit_yes"] += 1
+        elif c_src == "inf":
+            st["crit_inf_obs"] += 1
+            if is_c:
+                st["crit_inf_yes"] += 1
+
+        no_crit_nom = (nom / c_mult) if (is_c and c_mult > 1.0) else float(nom)
+        crit_bonus_nom = float(nom) - no_crit_nom
+        st["no_crit_nom_sum"] += no_crit_nom
+        st["crit_bonus_nom_sum"] += crit_bonus_nom
+
+        t_val = float(ev.get("t") or 0.0)
+        b_start = int(max(0.0, t_val) // 20) * 20
+        bk = buckets_20s.get(b_start)
+        if bk is None:
+            bk = {"nom": 0.0, "noCrit": 0.0, "critBonus": 0.0, "hits": 0, "byUnit": collections.Counter()}
+            buckets_20s[b_start] = bk
+        bk["nom"] += nom
+        bk["noCrit"] += no_crit_nom
+        bk["critBonus"] += crit_bonus_nom
+        bk["hits"] += 1
+        uname = ev.get("attacker") or ((actor_by_key or {}).get(ak) or {}).get("name") or f"#{ak}"
+        bk["byUnit"][uname] += no_crit_nom
 
         calc = ev.get("calc")
         if isinstance(calc, dict):
@@ -571,7 +645,344 @@ def _collect_event_metrics(events, ally_keys):
                 if isinstance(fstep, dict):
                     k = fstep.get("kind") or "?"
                     st["fold_kinds"][k] += 1
-    return by_atk
+    return by_atk, buckets_20s, crit_src_counts
+
+
+def _fold_label_matches_status(label, st_name):
+    """True if a calc.fold label describes a conditional bonus tied to status `st_name`."""
+    if not label or st_name not in label:
+        return False
+    # Avoid false match on artifact names like [腐食の毒薬] when st_name == '毒'
+    return any(
+        tok in label
+        for tok in (f"{st_name}状態", f"{st_name}/", f"/{st_name}", f"{st_name}と", f"と{st_name}", f"{st_name}・", f"・{st_name}")
+    )
+
+
+def _analyze_status_and_block_gaps(events, ally_keys, enemy_actors, duration):
+    """Compute damage-weighted uptime, >=0.4s gap windows, and non-crit team damage lost
+    for key ailments (毒/凍結/火傷) and frontline block-granted vulnerability (vicGiveApplied).
+    """
+    boss_keys = {a.get("key") for a in enemy_actors if a.get("kind") == "Boss"}
+    hits = []
+    seen_statuses = set()
+    give_samples = []  # (vicGiveApplied, give_mult)
+    # Per-(status, atkKey) observed conditional multiplier samples from calc.fold
+    status_mult_samples = collections.defaultdict(lambda: collections.defaultdict(list))
+
+    for ev in events:
+        if ev.get("type") != "dmg" or ev.get("friendly"):
+            continue
+        ak = ev.get("atkKey")
+        if ak is None or ak not in ally_keys:
+            continue
+        vk = ev.get("vicKey")
+        if boss_keys and vk not in boss_keys:
+            continue
+        calc = ev.get("calc")
+        if not isinstance(calc, dict):
+            continue
+        t = float(ev.get("t") or 0.0)
+        nom = float(ev.get("nominal") or ev.get("amount") or 0.0)
+        if nom <= 0:
+            continue
+        is_c, c_mult, _ = _classify_hit_crit(ev)
+        no_crit = (nom / c_mult) if (is_c and c_mult > 1.0) else nom
+        vsts = set(calc.get("victimStatuses") or [])
+        seen_statuses.update(vsts)
+        vg = int(calc.get("vicGiveApplied") or 0)
+
+        # Extract exact multipliers from calc.fold for active statuses & block-granted debuffs
+        fold = calc.get("fold") or []
+        if vsts and fold:
+            for st_name in vsts:
+                if st_name not in ("毒", "凍結", "火傷"):
+                    continue
+                m_st = 1.0
+                for fs in fold:
+                    if not isinstance(fs, dict):
+                        continue
+                    lbl = str(fs.get("label") or "")
+                    if not _fold_label_matches_status(lbl, st_name):
+                        continue
+                    fac = float(fs.get("factor") or 1.0)
+                    if fac <= 1.0:
+                        continue
+                    if "それぞれ" in lbl:
+                        pm = re.search(r"\+(\d+(?:\.\d+)?)[%％]", lbl)
+                        if pm:
+                            m_st *= (1.0 + float(pm.group(1)) / 100.0)
+                        else:
+                            n_act = max(1, sum(1 for s0 in ("毒", "凍結", "火傷") if s0 in vsts and _fold_label_matches_status(lbl, s0)))
+                            m_st *= (fac ** (1.0 / n_act))
+                    else:
+                        m_st *= fac
+                if m_st > 1.001:
+                    status_mult_samples[st_name][ak].append(m_st)
+
+        if vg > 0:
+            g_mult = 1.0
+            for fs in fold:
+                if isinstance(fs, dict) and fs.get("side") == "vic" and "(赋予)" in str(fs.get("label") or ""):
+                    fac = float(fs.get("factor") or 1.0)
+                    if fac > 1.0:
+                        g_mult *= fac
+            if g_mult <= 1.001:
+                g_mult = 1.1 ** vg
+            give_samples.append((vg, g_mult))
+
+        hits.append((t, ak, no_crit, vsts, vg))
+
+    if len(hits) < 10:
+        return []
+    hits.sort(key=lambda x: x[0])
+
+    # Median per-attacker multiplier for each status
+    status_atk_mult = {}
+    for st_name, by_a in status_mult_samples.items():
+        status_atk_mult[st_name] = {ak: statistics.median(vals) for ak, vals in by_a.items() if vals}
+
+    results = []
+
+    def _eval_condition(cond_name, pred_fn, mult_fn):
+        first_idx = next((i for i, h in enumerate(hits) if pred_fn(h)), None)
+        if first_idx is None:
+            return None
+        first_t = hits[first_idx][0]
+        tail = hits[first_idx:]
+        tot_nc = 0.0
+        cov_nc = 0.0
+        cov_hits = 0
+        total_lost = 0.0
+        gaps = []
+        in_gap = False
+        g_start = 0.0
+        g_end = 0.0
+        g_hits = 0
+        g_nc = 0.0
+        g_lost = 0.0
+
+        def _flush_gap():
+            nonlocal in_gap, g_start, g_end, g_hits, g_nc, g_lost
+            if in_gap:
+                gdur = max(0.0, g_end - g_start)
+                if gdur >= 0.4 or g_hits >= 5:
+                    gaps.append({
+                        "start": g_start,
+                        "end": g_end,
+                        "dur": gdur,
+                        "hits": g_hits,
+                        "noCritDmg": g_nc,
+                        "lost": g_lost,
+                    })
+            in_gap = False
+            g_hits = 0
+            g_nc = 0.0
+            g_lost = 0.0
+
+        for h in tail:
+            t, ak, nc, vsts, vg = h
+            tot_nc += nc
+            if pred_fn(h):
+                cov_nc += nc
+                cov_hits += 1
+                _flush_gap()
+            else:
+                m_extra = max(0.0, mult_fn(h) - 1.0)
+                lost_h = nc * m_extra
+                total_lost += lost_h
+                if not in_gap:
+                    in_gap = True
+                    g_start = t
+                g_end = t
+                g_hits += 1
+                g_nc += nc
+                g_lost += lost_h
+        _flush_gap()
+        gaps.sort(key=lambda g: (g["lost"], g["dur"]), reverse=True)
+        return {
+            "name": cond_name,
+            "firstT": first_t,
+            "dmgUptime": (cov_nc / tot_nc) if tot_nc > 0 else 0.0,
+            "hitUptime": (cov_hits / len(tail)) if tail else 0.0,
+            "totalLost": total_lost,
+            "gapCount": len(gaps),
+            "gaps": gaps[:4],
+        }
+
+    for st_name in ("毒", "凍結", "火傷"):
+        if st_name not in seen_statuses:
+            continue
+        m_map = status_atk_mult.get(st_name) or {}
+        row = _eval_condition(
+            st_name,
+            lambda h, s=st_name: s in h[3],
+            lambda h, mm=m_map: mm.get(h[1], 1.0),
+        )
+        if row:
+            results.append(row)
+
+    if len(give_samples) >= 5:
+        max_vg = max(vg for vg, _ in give_samples)
+        full_mults = [gm for vg, gm in give_samples if vg == max_vg]
+        full_give_mult = statistics.median(full_mults) if full_mults else (1.1 ** max_vg)
+        row_g = _eval_condition(
+            f"阻挡赋予易伤(×{full_give_mult:.2f})",
+            lambda h: h[4] > 0,
+            lambda h, fm=full_give_mult: fm,
+        )
+        if row_g:
+            row_g["canonical"] = "阻挡赋予易伤"
+            results.append(row_g)
+
+    return results
+
+
+def _detect_swallowed_as1(skill_rows):
+    """Detect abnormally long gaps between consecutive AS1 casts (e.g. swallowed by an overlapping OS)."""
+    by_unit = collections.defaultdict(lambda: {"as1": [], "os": [], "as1_skill": ""})
+    for sr in skill_rows or []:
+        u = sr.get("unit") or ""
+        if not u:
+            continue
+        kind = sr.get("kind") or ""
+        ts = sorted(float(x) for x in (sr.get("t") or []) if x is not None)
+        if kind == "自动1" and ts:
+            by_unit[u]["as1"].extend(ts)
+            if not by_unit[u]["as1_skill"]:
+                by_unit[u]["as1_skill"] = sr.get("skill") or "AS1"
+        elif kind == "奥义" and ts:
+            by_unit[u]["os"].extend(ts)
+
+    alerts = []
+    for u, info in by_unit.items():
+        as1_ts = sorted(info["as1"])
+        os_ts = sorted(info["os"])
+        if len(as1_ts) < 3:
+            continue
+        gaps = [as1_ts[i + 1] - as1_ts[i] for i in range(len(as1_ts) - 1)]
+        med = statistics.median(gaps)
+        if med <= 0.5:
+            continue
+        thresh = max(med * 1.7, med + 4.0)
+        for i, g in enumerate(gaps):
+            if g >= thresh:
+                t0, t1 = as1_ts[i], as1_ts[i + 1]
+                os_in = [ot for ot in os_ts if (t0 + 0.3) <= ot <= (t1 - 0.3)]
+                alerts.append({
+                    "unit": u,
+                    "skill": info["as1_skill"],
+                    "start": t0,
+                    "end": t1,
+                    "gap": g,
+                    "medianGap": med,
+                    "osInGap": os_in,
+                    "swallowedByOs": bool(os_in),
+                })
+    alerts.sort(key=lambda x: (not x["swallowedByOs"], -x["gap"]))
+    return alerts
+
+
+def _analyze_burst_alignment(events, ally_rows, skill_rows, duration):
+    """Analyze top carry OS burst windows: non-crit output, avg ATK/DM/TM, and status coverage."""
+    os_by_unit = {}
+    for sr in skill_rows or []:
+        if sr.get("kind") == "奥义" and (sr.get("t") or []):
+            u = sr.get("unit") or ""
+            os_by_unit[u] = {
+                "skill": sr.get("skill") or "奥义",
+                "t": sorted(float(x) for x in sr["t"] if x is not None),
+            }
+    if not os_by_unit:
+        return []
+
+    # Group non-summon ally keys by unit name & pick top 2 carries by nominal/direct who cast OS
+    unit_keys = collections.defaultdict(set)
+    unit_score = collections.defaultdict(float)
+    unit_os_dur = {}
+    for r in ally_rows:
+        if r["summon"]:
+            continue
+        u = r["name"]
+        if u not in os_by_unit:
+            continue
+        unit_keys[u].add(r["key"])
+        unit_score[u] += r.get("nominal", r["direct"])
+        prof = r.get("profile") or {}
+        for sk in prof.get("skills") or []:
+            if sk.get("kind") == "奥义" and (sk.get("duration") or 0) > 0:
+                unit_os_dur[u] = max(3.0, min(25.0, float(sk["duration"])))
+
+    top_carries = sorted(unit_keys.keys(), key=lambda u: unit_score[u], reverse=True)[:2]
+    if not top_carries:
+        return []
+
+    out = []
+    for u in top_carries:
+        ks = unit_keys[u]
+        os_info = os_by_unit[u]
+        os_dur = unit_os_dur.get(u, 12.0)
+        u_evs = [
+            ev for ev in events
+            if ev.get("type") == "dmg" and not ev.get("friendly") and ev.get("atkKey") in ks
+        ]
+        if not u_evs:
+            continue
+        wins = []
+        for idx, t0 in enumerate(os_info["t"]):
+            t1 = min(duration, t0 + os_dur)
+            if idx + 1 < len(os_info["t"]):
+                t1 = min(t1, os_info["t"][idx + 1] - 0.05)
+            w_nom = 0.0
+            w_nc = 0.0
+            w_hits = 0
+            atks, dms, tms = [], [], []
+            st_cnt = collections.Counter()
+            for ev in u_evs:
+                tv = float(ev.get("t") or 0.0)
+                if not (t0 <= tv <= t1):
+                    continue
+                nom = float(ev.get("nominal") or ev.get("amount") or 0.0)
+                is_c, c_mult, _ = _classify_hit_crit(ev)
+                w_nom += nom
+                w_nc += (nom / c_mult) if (is_c and c_mult > 1.0) else nom
+                w_hits += 1
+                calc = ev.get("calc") or {}
+                ap = calc.get("attackPower") or calc.get("power")
+                if isinstance(ap, (int, float)) and ap > 0:
+                    atks.append(float(ap))
+                dm = calc.get("dealtMult")
+                if isinstance(dm, (int, float)) and dm > 0:
+                    dms.append(float(dm))
+                tm = calc.get("takenMult")
+                if isinstance(tm, (int, float)) and tm > 0:
+                    tms.append(float(tm))
+                for s0 in calc.get("victimStatuses") or []:
+                    st_cnt[s0] += 1
+            if w_hits == 0:
+                continue
+            wins.append({
+                "start": t0,
+                "end": t1,
+                "hits": w_hits,
+                "nom": w_nom,
+                "noCrit": w_nc,
+                "avgAtk": _safe_mean(atks),
+                "avgDM": _safe_mean(dms),
+                "avgTM": _safe_mean(tms),
+                "statusPct": {s: st_cnt[s] * 100.0 / w_hits for s in ("毒", "凍結", "火傷") if st_cnt[s] > 0},
+                "lowAtk": False,
+            })
+        if len(wins) >= 2:
+            valid_atks = [w["avgAtk"] for w in wins if w["avgAtk"] is not None]
+            if valid_atks:
+                best_atk = max(valid_atks)
+                for w in wins:
+                    if w["avgAtk"] is not None and w["avgAtk"] < best_atk * 0.80:
+                        w["lowAtk"] = True
+        if wins:
+            out.append({"unit": u, "skill": os_info["skill"], "osDur": os_dur, "windows": wins})
+    return out
 
 
 def _detect_dead_talents(actor, master):
@@ -604,8 +1015,10 @@ def _detect_dead_talents(actor, master):
         for t in talents:
             timing = str(t.get("timing") or "")
             cond = str(t.get("cond") or "")
-            # Always-on passive stat/modifier without condition doesn't increment activation counters
-            is_passive_only = any(w in timing for w in PASSIVE_TIMING_WORDS) and not cond
+            # Always-on passive stat/modifier without condition, or GiveTalent effects transferred
+            # to targets/enemies (whose runtime counters live on the target, not the caster), never
+            # increment caster actor.talents[] counters and must not false-alarm as dead talents.
+            is_passive_only = (any(w in timing for w in PASSIVE_TIMING_WORDS) and not cond) or ("GiveTalent" in cond)
             if is_passive_only:
                 continue
             trigger_total += 1
@@ -695,8 +1108,11 @@ def analyze_single(path, data, master):
     ally_actors = [a for a in actors if a.get("team") == 1]
     enemy_actors = [a for a in actors if a.get("team") != 1]
     ally_keys = {a.get("key") for a in ally_actors}
+    is_pve_boss = any(a.get("kind") == "Boss" for a in enemy_actors) and not any(
+        a.get("kind") == "P" for a in enemy_actors
+    )
 
-    ev_metrics = _collect_event_metrics(events, ally_keys)
+    ev_metrics, buckets_20s, crit_src_counts = _collect_event_metrics(events, ally_keys, actor_by_key=actor_by_key)
 
     # Taken position map
     taken_pos = {}
@@ -734,7 +1150,19 @@ def analyze_single(path, data, master):
         share = (total_credit / contrib_total) if contrib_total > 0 else 0.0
 
         crit_obs = em.get("crit_obs", 0)
-        crit_rate = (em.get("crit_yes", 0) / crit_obs) if crit_obs > 0 else None
+        crit_inf_obs = em.get("crit_inf_obs", 0)
+        if crit_obs > 0:
+            crit_rate = em.get("crit_yes", 0) / crit_obs
+            crit_src = "obs"
+            crit_n = crit_obs
+        elif crit_inf_obs >= 10:
+            crit_rate = em.get("crit_inf_yes", 0) / crit_inf_obs
+            crit_src = "inf"
+            crit_n = crit_inf_obs
+        else:
+            crit_rate = None
+            crit_src = "none"
+            crit_n = 0
         avg_def_ratio = _safe_mean(em.get("def_ratios") or [])
         avg_dealt_m = _safe_mean(em.get("dealt_mults") or [])
         avg_taken_m = _safe_mean(em.get("taken_mults") or [])
@@ -744,6 +1172,9 @@ def analyze_single(path, data, master):
         nom_sum = em.get("nominal_sum", 0)
         ov_sum = em.get("overflow_sum", 0)
         ov_ratio = (ov_sum / nom_sum) if nom_sum > 0 else 0.0
+        nominal_direct = direct + ov_sum
+        no_crit_nom = em.get("no_crit_nom_sum", 0.0) if nom_sum > 0 else nominal_direct
+        crit_bonus_nom = em.get("crit_bonus_nom_sum", 0.0) if nom_sum > 0 else 0.0
         min_g_hits = em.get("min_guarantee_hits", 0)
         calc_hits = em.get("calc_hits", 0)
 
@@ -753,13 +1184,14 @@ def analyze_single(path, data, master):
             flags.append(f"早亡({sv['deathTime']:.1f}s)")
         elif sv["minHpPct"] is not None and sv["minHpPct"] < 25.0 and not sv["dead"]:
             flags.append(f"濒死(最低HP {sv['minHpPct']:.0f}%)")
-        if direct > 0 and crit_obs >= 10 and crit_rate is not None and crit_rate < 0.25:
+        if direct > 0 and crit_n >= 10 and crit_rate is not None and crit_rate < 0.25:
             flags.append(f"低暴击({crit_rate * 100:.0f}%)")
         if avg_def_ratio is not None and avg_def_ratio >= 0.30:
             flags.append(f"高防减免({avg_def_ratio * 100:.0f}%)")
         if calc_hits >= 10 and (min_g_hits / calc_hits) >= 0.20:
             flags.append(f"保底刮痧({min_g_hits}/{calc_hits}击)")
-        if ov_sum > 0 and ov_ratio >= 0.15:
+        # PvE Raid Boss official final score counts overflow (nominal), so do not warn on PvE Boss overflow
+        if (not is_pve_boss) and ov_sum > 0 and ov_ratio >= 0.15:
             flags.append(f"高溢出({ov_ratio * 100:.0f}%)")
         if (a.get("friendly") or 0) > 0 and (a.get("friendly") or 0) > max(10000, direct * 0.05):
             flags.append(f"友伤/反转({_fmt_num(a.get('friendly'))})")
@@ -775,21 +1207,26 @@ def analyze_single(path, data, master):
             "summon": bool(a.get("summon")),
             "pos": pos_label or "-",
             "direct": direct,
-            "dps": direct / duration if duration > 0.5 else 0.0,
+            "nominal": nominal_direct,
+            "noCritNom": no_crit_nom,
+            "critBonusNom": crit_bonus_nom,
+            "dps": (nominal_direct if is_pve_boss else direct) / duration if duration > 0.5 else 0.0,
             "base": base_credit,
             "self": self_credit,
             "assist": assist_credit,
             "recv": recv_assist,
             "total": total_credit,
             "share": share,
-            "hits": int(a.get("hit") or 0),
+            "hits": int(a.get("hit") or em.get("hit_count", 0) or 0),
+            "evHits": int(em.get("hit_count", 0)),
             "maxHit": int(a.get("maxHit") or 0),
             "taken": int(a.get("taken") or 0),
             "healGiven": int(a.get("healingGiven") or 0),
             "healTaken": int(a.get("healingTaken") or 0),
             "friendly": int(a.get("friendly") or 0),
             "critRate": crit_rate,
-            "critObs": crit_obs,
+            "critObs": crit_n,
+            "critSource": crit_src,
             "avgPower": avg_power,
             "avgDefRatio": avg_def_ratio,
             "avgDealtMult": avg_dealt_m,
@@ -798,6 +1235,7 @@ def analyze_single(path, data, master):
             "avgAttrMult": avg_attr_m,
             "ovRatio": ov_ratio,
             "ovSum": ov_sum,
+            "skillKindNom": dict(em.get("skill_kind_nom") or {}),
             "survival": sv,
             "profile": prof,
             "abilities": a.get("abilities") or [],
@@ -839,10 +1277,19 @@ def analyze_single(path, data, master):
     links = sorted(contrib.get("links") or [], key=lambda x: x.get("amount", 0), reverse=True)
     rules = sorted(contrib.get("rules") or [], key=lambda x: x.get("damageEquivalent", 0), reverse=True)
 
-    # Peak burst windows + aligned skills
+    # Peak burst windows, status/block gap-loss, swallowed-AS1, and carry OS burst alignment
     bursts = _peak_burst_windows(actors, duration)
     skill_rows = skill_tl.get("rows") or []
     enemy_skill_rows = skill_tl.get("enemyRows") or []
+    status_gaps = _analyze_status_and_block_gaps(events, ally_keys, enemy_actors, duration)
+    swallowed_as1 = _detect_swallowed_as1(skill_rows)
+    burst_align = _analyze_burst_alignment(events, ally_rows, skill_rows, duration)
+
+    ally_ov_sum = sum(em.get("overflow_sum", 0) for em in ev_metrics.values())
+    nominal_dealt = int(totals.get("dealt") or 0) + int(ally_ov_sum)
+    total_no_crit_nom = sum(em.get("no_crit_nom_sum", 0.0) for em in ev_metrics.values())
+    total_crit_bonus_nom = sum(em.get("crit_bonus_nom_sum", 0.0) for em in ev_metrics.values())
+    total_ev_nom = sum(em.get("nominal_sum", 0) for em in ev_metrics.values())
 
     # Team healing totals & enemy->ally hitType (physical/magical/penetration) breakdown from events
     team_heal = {1: 0, 2: 0}
@@ -925,6 +1372,17 @@ def analyze_single(path, data, master):
         "enemyHitTypeTotals": dict(enemy_ht_totals),
         "enemyHitTypeHits": dict(enemy_ht_hits),
         "vicHitTypeTotals": {k: dict(v) for k, v in vic_ht_totals.items()},
+        "isPveBoss": is_pve_boss,
+        "nominalDealt": nominal_dealt,
+        "allyOverflowSum": int(ally_ov_sum),
+        "totalEvNom": int(total_ev_nom),
+        "totalNoCritNom": total_no_crit_nom,
+        "totalCritBonusNom": total_crit_bonus_nom,
+        "critSrcCounts": dict(crit_src_counts),
+        "buckets20s": buckets_20s,
+        "statusGaps": status_gaps,
+        "swallowedAs1": swallowed_as1,
+        "burstAlign": burst_align,
     }
 
 
@@ -968,6 +1426,14 @@ def _actor_build_signature(ally_rows, master=None):
                 "equips": eq_list,
                 "total": r["total"],
                 "direct": r["direct"],
+                "nominal": r.get("nominal", r["direct"]),
+                "noCritNom": r.get("noCritNom", r.get("nominal", r["direct"])),
+                "critBonusNom": r.get("critBonusNom", 0.0),
+                "hits": r.get("evHits") or r.get("hits") or 0,
+                "avgPower": r.get("avgPower"),
+                "avgDealtMult": r.get("avgDealtMult"),
+                "avgTakenMult": r.get("avgTakenMult"),
+                "critRate": r.get("critRate"),
                 "assist": r["assist"],
                 "taken": r["taken"],
                 "dps": r["dps"],
@@ -978,6 +1444,10 @@ def _actor_build_signature(ally_rows, master=None):
             prev = sig[name]
             prev["total"] += r["total"]
             prev["direct"] += r["direct"]
+            prev["nominal"] += r.get("nominal", r["direct"])
+            prev["noCritNom"] += r.get("noCritNom", r.get("nominal", r["direct"]))
+            prev["critBonusNom"] += r.get("critBonusNom", 0.0)
+            prev["hits"] += (r.get("evHits") or r.get("hits") or 0)
             prev["assist"] += r["assist"]
             prev["taken"] += r["taken"]
             prev["dps"] += r["dps"]
@@ -985,6 +1455,10 @@ def _actor_build_signature(ally_rows, master=None):
                 prev["abilities"] = ab_set
                 prev["equips"] = eq_list
                 prev["survival"] = r["survival"]
+                prev["avgPower"] = r.get("avgPower")
+                prev["avgDealtMult"] = r.get("avgDealtMult")
+                prev["avgTakenMult"] = r.get("avgTakenMult")
+                prev["critRate"] = r.get("critRate")
                 prev["_primaryWeight"] = weight
     return sig
 
@@ -998,11 +1472,15 @@ def build_ab_diff_lines(cur, base, master=None):
 
     c_dealt = (cur["totals"].get("dealt") or 0)
     b_dealt = (base["totals"].get("dealt") or 0)
-    c_dps = c_dealt / cur["duration"] if cur["duration"] > 0.5 else 0
-    b_dps = b_dealt / base["duration"] if base["duration"] > 0.5 else 0
+    c_nom = cur.get("nominalDealt", c_dealt)
+    b_nom = base.get("nominalDealt", b_dealt)
+    is_pve_cmp = bool(cur.get("isPveBoss") or base.get("isPveBoss"))
+    c_dps = (c_nom if is_pve_cmp else c_dealt) / cur["duration"] if cur["duration"] > 0.5 else 0
+    b_dps = (b_nom if is_pve_cmp else b_dealt) / base["duration"] if base["duration"] > 0.5 else 0
     c_taken = (cur["totals"].get("taken") or 0)
     b_taken = (base["totals"].get("taken") or 0)
     d_pct = ((c_dealt - b_dealt) * 100.0 / b_dealt) if b_dealt else 0.0
+    nom_pct = ((c_nom - b_nom) * 100.0 / b_nom) if b_nom else 0.0
     dps_pct = ((c_dps - b_dps) * 100.0 / b_dps) if b_dps else 0.0
     t_pct = ((c_taken - b_taken) * 100.0 / b_taken) if b_taken else 0.0
     lines.append(
@@ -1010,6 +1488,31 @@ def build_ab_diff_lines(cur, base, master=None):
         f"**团队 DPS**：{_fmt_num(b_dps)}/s -> **{_fmt_num(c_dps)}/s** ({dps_pct:+.1f}%) | "
         f"**总承伤**：{_fmt_num(b_taken)} -> {_fmt_num(c_taken)} ({t_pct:+.1f}%)"
     )
+    if is_pve_cmp or c_nom != c_dealt or b_nom != b_dealt:
+        pve_tag = "（PvE Boss 计分口径，含溢出）" if is_pve_cmp else "（含溢出）"
+        lines.append(
+            f"- **标称总伤{pve_tag}**：{_fmt_num(b_nom)} -> **{_fmt_num(c_nom)}** ({nom_pct:+.1f}%，差值 {c_nom - b_nom:+,.0f})"
+        )
+
+    # Non-crit base vs crit RNG decomposition
+    c_ev_nom = cur.get("totalEvNom", 0)
+    b_ev_nom = base.get("totalEvNom", 0)
+    if c_ev_nom > 0 and b_ev_nom > 0:
+        c_nc = cur.get("totalNoCritNom", 0.0)
+        b_nc = base.get("totalNoCritNom", 0.0)
+        c_cb = cur.get("totalCritBonusNom", 0.0)
+        b_cb = base.get("totalCritBonusNom", 0.0)
+        d_ev = c_ev_nom - b_ev_nom
+        d_nc = c_nc - b_nc
+        d_cb = c_cb - b_cb
+        c_obs = (cur.get("critSrcCounts") or {}).get("obs", 0)
+        b_obs = (base.get("critSrcCounts") or {}).get("obs", 0)
+        src_note = "实测暴击" if (c_obs > 0 and b_obs > 0) else "名义/理论推算暴击"
+        lines.append(
+            f"- **直伤差值拆解（{src_note}）**：标称直伤差 **{d_ev:+,.0f}** = "
+            f"**非暴击基准 {d_nc:+,.0f}**（{_fmt_num(b_nc)} → {_fmt_num(c_nc)}） + "
+            f"**暴击浮动 {d_cb:+,.0f}**（{_fmt_num(b_cb)} → {_fmt_num(c_cb)}）"
+        )
 
     csig = _actor_build_signature(cur["allyRows"], master=master)
     bsig = _actor_build_signature(base["allyRows"], master=master)
@@ -1058,6 +1561,76 @@ def build_ab_diff_lines(cur, base, master=None):
             f"| {n} | {_fmt_num(bt)} | {_fmt_num(ct)} | {dt:+,.0f}{pct_s} | {dd:+,.0f} | {da:+,.0f} | {dk:+,.0f} |"
         )
     lines.append("")
+
+    # Per-unit non-crit vs crit & formula mean decomposition
+    shared_non_trivial = [
+        n for n in (set(csig) & set(bsig))
+        if (csig[n]["nominal"] > 0 or bsig[n]["nominal"] > 0) and (csig[n]["hits"] > 0 or bsig[n]["hits"] > 0)
+    ]
+    if shared_non_trivial:
+        shared_non_trivial.sort(key=lambda n: abs(csig[n]["nominal"] - bsig[n]["nominal"]), reverse=True)
+        lines.append("### 8.1 核心输出位非暴击/暴击与乘区变化拆解")
+        lines.append("")
+        lines.append("| 角色 | Δ标称直伤 | Δ非暴击基准 | Δ暴击浮动 | 命中数变化 | 均攻变化 | 均增伤变化 | 均易伤变化 |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for n in shared_non_trivial[:8]:
+            c, b = csig[n], bsig[n]
+            d_n = c["nominal"] - b["nominal"]
+            d_nc = c["noCritNom"] - b["noCritNom"]
+            d_cb = c["critBonusNom"] - b["critBonusNom"]
+            h_s = f"{b['hits']}→{c['hits']} ({c['hits'] - b['hits']:+d})"
+            ap_s = f"{_fmt_num(b['avgPower'])}→{_fmt_num(c['avgPower'])}" if (b["avgPower"] and c["avgPower"]) else "-"
+            dm_s = f"×{b['avgDealtMult']:.2f}→×{c['avgDealtMult']:.2f}" if (b["avgDealtMult"] and c["avgDealtMult"]) else "-"
+            tm_s = f"×{b['avgTakenMult']:.2f}→×{c['avgTakenMult']:.2f}" if (b["avgTakenMult"] and c["avgTakenMult"]) else "-"
+            lines.append(
+                f"| {n} | {d_n:+,.0f} | {d_nc:+,.0f} | {d_cb:+,.0f} | {h_s} | {ap_s} | {dm_s} | {tm_s} |"
+            )
+        lines.append("")
+
+    # 20s bucket non-crit attribution
+    cbk = cur.get("buckets20s") or {}
+    bbk = base.get("buckets20s") or {}
+    all_b = sorted(set(cbk) | set(bbk))
+    if all_b and c_ev_nom > 0 and b_ev_nom > 0:
+        lines.append("### 8.2 20 秒分段非暴击基准归因")
+        lines.append("")
+        lines.append("| 时段 | 基线非暴 | 当前非暴 | Δ非暴击基准 | Δ暴击浮动 | 本段最大变动角色（Δ非暴） |")
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for bs in all_b:
+            c0 = cbk.get(bs) or {"noCrit": 0.0, "critBonus": 0.0, "byUnit": {}}
+            b0 = bbk.get(bs) or {"noCrit": 0.0, "critBonus": 0.0, "byUnit": {}}
+            d_nc = c0["noCrit"] - b0["noCrit"]
+            d_cb = c0["critBonus"] - b0["critBonus"]
+            u_all = set(c0["byUnit"]) | set(b0["byUnit"])
+            u_diffs = sorted(
+                ((u, c0["byUnit"].get(u, 0.0) - b0["byUnit"].get(u, 0.0)) for u in u_all),
+                key=lambda x: abs(x[1]),
+                reverse=True,
+            )[:2]
+            top_u = "、".join(f"{u}({dv:+,.0f})" for u, dv in u_diffs if abs(dv) >= 1000) or "-"
+            lines.append(
+                f"| `{bs}s–{bs + 20}s` | {_fmt_num(b0['noCrit'])} | {_fmt_num(c0['noCrit'])} | {d_nc:+,.0f} | {d_cb:+,.0f} | {top_u} |"
+            )
+        lines.append("")
+
+    # Status / block gap-loss delta
+    c_sg = {(g.get("canonical") or g["name"]): g for g in (cur.get("statusGaps") or [])}
+    b_sg = {(g.get("canonical") or g["name"]): g for g in (base.get("statusGaps") or [])}
+    shared_sg = [k for k in ("毒", "凍結", "火傷", "阻挡赋予易伤") if k in c_sg or k in b_sg]
+    if shared_sg:
+        sg_parts = []
+        for k in shared_sg:
+            cg = c_sg.get(k)
+            bg = b_sg.get(k)
+            cu = f"{cg['dmgUptime'] * 100:.1f}%" if cg else "-"
+            bu = f"{bg['dmgUptime'] * 100:.1f}%" if bg else "-"
+            cl = cg["totalLost"] if cg else 0.0
+            bl = bg["totalLost"] if bg else 0.0
+            dl = cl - bl
+            sg_parts.append(f"**{k}** 覆盖率 {bu}→{cu}（断档损失 {_fmt_num(bl)}→{_fmt_num(cl)}，Δ{dl:+,.0f}）")
+        lines.append("- **异常/阻挡断档损失对比**：" + "；".join(sg_parts))
+        lines.append("")
+
     return lines
 
 
@@ -1072,7 +1645,7 @@ def render_digest_markdown(primary, waves, master, baseline=None):
     lines.append("> 3. **配装调整建议**（针对神器、刻印、专武、白值装备提出替换方向）；")
     lines.append("> 4. **配队与拐链协同**（评估辅助拐量性价比、前卫承压与治疗/护盾缺口、站位或换人思路）；")
     lines.append("> 5. **下一场 A/B 验证实验**（给出 1-2 个最小改动对照方案及预期指标变化）。")
-    lines.append("> *注意：数据中的会心率上限通常为 50%，结算伤害按实际落地口径（R114 起溢出单列）；回复反转（如 120%）机制为“先按实际缺血量回复（受最大HP封顶）、再按名义治疗量×反转倍率扣血”，未过量奶时净损血仅约 20%，满血过量奶时最高净损 120%。请不要臆造未出现在报告中的数值。*")
+    lines.append("> *注意：数据中的会心率上限通常为 50%；PvE 讨伐 Boss 结算伤害按标称（含溢出）口径计分，无需压溢出；PvP/普通本按实际落地口径；回复反转（如 120%）机制为“先按实际缺血量回复（受最大HP封顶）、再按名义治疗量×反转倍率扣血”，未过量奶时净损血仅约 20%，满血过量奶时最高净损 120%。请不要臆造未出现在报告中的数值。*")
     lines.append("")
 
     # 1. Overview
@@ -1092,17 +1665,26 @@ def render_digest_markdown(primary, waves, master, baseline=None):
 
     lines.append(f"- **关卡**：{primary['questLabel']}（ID `{primary['quest']}`）")
     lines.append(f"- **结果 / 时长**：`{primary['result']}` / **{dur:.2f}s**（开战 `{primary['started']}`，插件 `v{primary['version']}`，文件 `{primary['file']}`）")
-    lines.append(
-        f"- **团队汇总**：总输出 **{_fmt_num(dealt)}**（DPS {_fmt_num(dealt / dur if dur > 0.5 else 0)}/s）| "
-        f"总承伤 **{_fmt_num(taken)}** | 总治疗 **{_fmt_num(heal)}** | 未归属 {_fmt_num(unattr)}"
-    )
+    nom_dealt = primary.get("nominalDealt", dealt)
+    is_pve_boss = bool(primary.get("isPveBoss"))
+    if is_pve_boss and nom_dealt > dealt:
+        lines.append(
+            f"- **团队汇总**：标称总伤(含溢出，PvE Boss 结算口径) **{_fmt_num(nom_dealt)}**（DPS {_fmt_num(nom_dealt / dur if dur > 0.5 else 0)}/s；落地 {_fmt_num(dealt)}）| "
+            f"总承伤 **{_fmt_num(taken)}** | 总治疗 **{_fmt_num(heal)}** | 未归属 {_fmt_num(unattr)}"
+        )
+    else:
+        lines.append(
+            f"- **团队汇总**：总输出 **{_fmt_num(dealt)}**（DPS {_fmt_num(dealt / dur if dur > 0.5 else 0)}/s）| "
+            f"总承伤 **{_fmt_num(taken)}** | 总治疗 **{_fmt_num(heal)}** | 未归属 {_fmt_num(unattr)}"
+        )
     ov = primary["overflow"]
     if isinstance(ov, dict) and (ov.get("oversized") or 0) > 0:
         ov_nom = ov.get("nominal") or 0
         ov_land = ov.get("landed") or 0
         ov_waste = max(0, ov_nom - ov_land)
+        ov_note = "（PvE Boss 结算计入溢出，无须压溢出）" if is_pve_boss else ""
         lines.append(
-            f"- **溢出统计**：{ov.get('oversized')} 次溢出命中，落地 {_fmt_num(ov_land)} / 游戏名义 {_fmt_num(ov_nom)}（溢出 {_fmt_num(ov_waste)}，{_fmt_pct(ov_waste, ov_nom)}）"
+            f"- **溢出统计**：{ov.get('oversized')} 次溢出命中，落地 {_fmt_num(ov_land)} / 游戏名义 {_fmt_num(ov_nom)}（溢出 {_fmt_num(ov_waste)}，{_fmt_pct(ov_waste, ov_nom)}）{ov_note}"
         )
     lines.append(f"- **数据可信度**：公式对账拟合 **{fit_s}** | 归因覆盖率 **{cov_s}**（方法 `{primary['contribMethod']}` / schema `{primary['contribSchema']}`）")
 
@@ -1130,7 +1712,12 @@ def render_digest_markdown(primary, waves, master, baseline=None):
         if r["total"] <= 0 and r["direct"] <= 0 and r["taken"] <= 0 and r["healGiven"] <= 0:
             continue
         name = r["name"] + ("(召)" if r["summon"] else "")
-        crit_s = f"{r['critRate'] * 100:.1f}%({r['critObs']})" if r["critRate"] is not None else "-"
+        if r["critRate"] is not None:
+            c_tag = "推" if r.get("critSource") == "inf" else str(r["critObs"])
+            crit_s = f"{'~' if r.get('critSource') == 'inf' else ''}{r['critRate'] * 100:.1f}%({c_tag})"
+        else:
+            crit_s = "-"
+        direct_disp = r.get("nominal", r["direct"]) if is_pve_boss else r["direct"]
         sv = r["survival"]
         if sv["minHpPct"] is not None:
             sv_s = f"{sv['minHpPct']:.0f}%/{sv['endHpPct']:.0f}%"
@@ -1144,7 +1731,7 @@ def render_digest_markdown(primary, waves, master, baseline=None):
         lines.append(
             f"| {name} | {r['pos']} | {_fmt_num(r['total'])} | {r['share'] * 100:.1f}% | "
             f"{_fmt_num(r['base'])} | {_fmt_num(r['self'])} | {_fmt_num(r['assist'])} | {_fmt_num(r['recv'])} | "
-            f"{_fmt_num(r['direct'])}({_fmt_num(r['dps'])}/s) | {crit_s} | {_fmt_num(r['taken'])}/{_fmt_num(r['healGiven'])} | "
+            f"{_fmt_num(direct_disp)}({_fmt_num(r['dps'])}/s) | {crit_s} | {_fmt_num(r['taken'])}/{_fmt_num(r['healGiven'])} | "
             f"{sv_s} | {flags_s} |"
         )
     lines.append("")
@@ -1312,6 +1899,25 @@ def render_digest_markdown(primary, waves, master, baseline=None):
     sh_active = [u for u in sh_units if (u.get("samples") or 0) > 0 and (u.get("max") or 0) > 0]
     if sh_active:
         lines.append("- **护盾观测**：" + "；".join(f"{u.get('name')}(峰值{_fmt_num(u.get('max'))})" for u in sh_active[:6]))
+
+    # 6.1 Status & Block Uptime / Gap-Loss Table
+    sg_rows = primary.get("statusGaps") or []
+    if sg_rows:
+        lines.append("")
+        lines.append("### 6.1 异常状态与阻挡易伤覆盖率及断档损失")
+        lines.append("")
+        lines.append("| 条件 | 首次生效 | 伤害加权覆盖率 | 命中覆盖率 | 断档总损失(非暴) | 主要断档窗口（时长 / 损失） |")
+        lines.append("|---|---:|---:|---:|---:|---|")
+        for g in sg_rows:
+            g_parts = []
+            for w in g.get("gaps") or []:
+                w_loss = _fmt_num(w["lost"]) if w["lost"] > 0 else f"{w['hits']}击"
+                g_parts.append(f"`{w['start']:.1f}–{w['end']:.1f}s`({w['dur']:.1f}s/{w_loss})")
+            g_str = "；".join(g_parts) or "全程无≥0.4s断档"
+            lost_s = _fmt_num(g["totalLost"]) if g["totalLost"] > 0 else "-"
+            lines.append(
+                f"| {g['name']} | {g['firstT']:.1f}s | {g['dmgUptime'] * 100:.1f}% | {g['hitUptime'] * 100:.1f}% | {lost_s} | {g_str} |"
+            )
     lines.append("")
 
     # 7. Skill timeline, skill kit descriptions & burst windows
@@ -1328,6 +1934,36 @@ def render_digest_markdown(primary, waves, master, baseline=None):
                     aligned.append(f"{sr.get('unit')}.{sr.get('skill')}@{hit_t[0]:.1f}s")
             al_s = "；窗口前后技能：" + ", ".join(aligned[:6]) if aligned else ""
             lines.append(f"  - `{b['start']}s–{b['end']}s`：输出 **{_fmt_num(b['damage'])}**（占全队 {b['share'] * 100:.1f}%）{al_s}")
+
+    # Swallowed-AS1 / abnormal AS1 gap detector
+    sw_alerts = primary.get("swallowedAs1") or []
+    if sw_alerts:
+        lines.append("- **AS1 异常断档 / 吞技能告警**：")
+        for sa in sw_alerts[:6]:
+            if sa["swallowedByOs"]:
+                os_s = ", ".join(f"{t:.1f}s" for t in sa["osInGap"])
+                cause = f"疑似被同角色奥义({os_s})覆盖/吞掉 AS1"
+            else:
+                cause = "间隔异常拉长（疑似受控/倒地/延后）"
+            lines.append(
+                f"  - [AS1断档] **{sa['unit']}** `{sa['skill']}`：`{sa['start']:.1f}s → {sa['end']:.1f}s`"
+                f"（间隔 **{sa['gap']:.1f}s** vs 中位 {sa['medianGap']:.1f}s；{cause}）"
+            )
+
+    # Top carry OS burst-window alignment diagnostic
+    ba_rows = primary.get("burstAlign") or []
+    if ba_rows:
+        lines.append("- **主力奥义爆发窗口对齐诊断**：")
+        for ba in ba_rows:
+            w_parts = []
+            for idx, w in enumerate(ba["windows"], 1):
+                atk_s = f"均攻{_fmt_num(w['avgAtk'])}" if w["avgAtk"] is not None else ""
+                tm_s = f"易伤×{w['avgTM']:.2f}" if w["avgTM"] is not None else ""
+                st_s = "/".join(f"{k}{v:.0f}%" for k, v in (w.get("statusPct") or {}).items())
+                warn_s = " ⚠低攻错轴" if w.get("lowAtk") else ""
+                meta = " ".join(x for x in (atk_s, tm_s, st_s) if x)
+                w_parts.append(f"第{idx}轮`{w['start']:.1f}–{w['end']:.1f}s` 非暴**{_fmt_num(w['noCrit'])}**({w['hits']}击 {meta}){warn_s}")
+            lines.append(f"  - **{ba['unit']}** `{ba['skill']}`（窗口 {ba['osDur']:.0f}s）：" + "；".join(w_parts))
 
     def _fmt_skill_tl_rows(rows, heading):
         if not rows:
@@ -1669,7 +2305,11 @@ def run_selftest():
                 "actors": [{"key": 1, "name": "主C", "ally": True, "positionLabel": "前衛", "taken": 500000, "nominal": 500000, "friendly": 0, "byAttacker": [{"name": "ショゴス", "amount": 500000}]}]
             },
             "skillTimeline": {
-                "rows": [{"unit": "辅助", "skill": "破防领域", "kind": "奥义", "cool": 20.0, "n": 1, "t": [10.0], "tries": 1, "desc": "敵全体の防御力-30%"}],
+                "rows": [
+                    {"unit": "辅助", "skill": "破防领域", "kind": "奥义", "cool": 20.0, "n": 1, "t": [10.0], "tries": 1, "desc": "敵全体の防御力-30%"},
+                    {"unit": "主C", "skill": "氷結斬", "kind": "奥义", "cool": 30.0, "n": 1, "t": [20.0], "tries": 1, "desc": "凍結状態の敵に与ダメ+50%"},
+                    {"unit": "主C", "skill": "連斬", "kind": "自动1", "cool": 8.0, "n": 4, "t": [2.0, 10.0, 28.0, 36.0], "tries": 4, "desc": "連続斬撃"},
+                ],
                 "enemyRows": [{"unit": "敵主C", "skill": "暗黒斬", "kind": "奥义", "cool": 25.0, "n": 1, "t": [18.5], "tries": 0, "desc": "単体に高倍率ダメージ"}],
             },
             "actors": [
@@ -1697,6 +2337,13 @@ def run_selftest():
                             "slot": 10, "slotName": "刻印", "id": 5, "level": 1, "name": "現在耐久が20%以下の場合、被ダメージ-40%（前衛のみ）",
                             "talents": [{"i": 0, "type": 1006, "timing": "Block", "p": [40, 0, 0], "cond": "HpRate(20)"}],
                         },
+                        {
+                            "slot": 10, "slotName": "刻印", "id": 26, "level": 1, "name": "ブロックしている敵の被ダメージ+10%（前衛のみ）",
+                            "talents": [
+                                {"i": 0, "type": 1004, "timing": "Passive", "p": [1, 0, 0]},
+                                {"i": 1, "type": 1006, "timing": "Block", "p": [-10, 0, 0], "cond": "GiveTalent(1)"},
+                            ],
+                        },
                     ],
                     "talents": [],
                 },
@@ -1716,11 +2363,27 @@ def run_selftest():
             ],
             "events": [
                 {
-                    "t": 11.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "amount": 40000, "nominal": 50000,
+                    "t": 11.0 + i * 0.5, "type": "dmg", "atkKey": 1, "vicKey": 3, "amount": 40000, "nominal": 50000,
                     "critObserved": 1,
-                    "calc": {"power": 20000, "effectiveDefense": 8000, "base": 12000, "dealtMult": 2.0, "takenMult": 1.5, "critDamageRate": 150, "attrMult": 1.3, "residual": 1.0},
+                    "calc": {
+                        "power": 20000, "attackPower": 20000, "effectiveDefense": 8000, "base": 12000,
+                        "dealtMult": 2.0, "takenMult": 1.5, "critDamageRate": 150, "attrMult": 1.3,
+                        "theory": 50000, "residual": 1.0,
+                        "victimStatuses": ["毒"] if i < 6 or i >= 10 else [],
+                        "vicGiveApplied": 2 if i < 8 else 0,
+                        "fold": (
+                            [{"side": "atk", "kind": "text", "factor": 1.15, "label": "[毒の短剣] 毒状態の敵に対して与ダメージ+15％"}]
+                            if (i < 6 or i >= 10) else []
+                        ) + (
+                            [{"side": "vic", "kind": "given", "factor": 1.1, "label": "被伤害+10%(赋予)"}, {"side": "vic", "kind": "given", "factor": 1.1, "label": "被伤害+10%(赋予)"}]
+                            if i < 8 else []
+                        ),
+                    },
                 }
-            ] * 12 + [
+                for i in range(12)
+            ] + [
+                {"t": 22.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "amount": 60000, "nominal": 75000, "critObserved": 2,
+                 "calc": {"power": 20000, "attackPower": 20000, "effectiveDefense": 8000, "base": 12000, "dealtMult": 2.0, "takenMult": 1.5, "critDamageRate": 150, "attrMult": 1.3, "theory": 50000, "residual": 1.5, "victimStatuses": ["毒"], "vicGiveApplied": 2, "fold": []}},
                 {"t": 12.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "atkTeam": 2, "vicTeam": 1, "victim": "主C", "amount": 300000, "nominal": 300000, "calc": {"hitType": 1}},
                 {"t": 13.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "atkTeam": 2, "vicTeam": 1, "victim": "主C", "amount": 200000, "nominal": 200000, "calc": {"hitType": 2}},
             ],
@@ -1784,8 +2447,13 @@ def run_selftest():
             ("dead talent flagged on base", "[0触发告警]" in md_base and "凍結の聖杯" in md_base),
             ("early death flagged on base", "早亡(14.5s)" in md_base),
             ("high defense ratio flagged", "高防减免(40%)" in md_base),
-            ("low crit rate flagged", "低暴击(0%)" in md_base),
-            ("high overflow flagged", "高溢出(20%)" in md_base),
+            ("low crit rate flagged", "低暴击(8%)" in md_base),
+            ("PvE Boss suppresses high overflow alarm & shows nominal", "高溢出(" not in md_base and "标称总伤(含溢出，PvE Boss 结算口径)" in md_base),
+            ("non-Boss PvP still flags high overflow", "高溢出(20%)" in md_cur),
+            ("status & block gap-loss table rendered", "6.1 异常状态与阻挡易伤覆盖率及断档损失" in md_base and "| 毒 |" in md_base and "阻挡赋予易伤(×1.21)" in md_base),
+            ("swallowed-AS1 alert detected when OS overlaps long AS1 gap", "[AS1断档]" in md_base and "疑似被同角色奥义(20.0s)覆盖/吞掉 AS1" in md_base),
+            ("carry OS burst-window alignment rendered", "主力奥义爆发窗口对齐诊断" in md_base and "氷結斬" in md_base),
+            ("AB diff decomposes non-crit vs crit and 20s buckets", "直伤差值拆解（实测暴击）" in md_cur and "8.1 核心输出位非暴击/暴击与乘区变化拆解" in md_cur and "8.2 20 秒分段非暴击基准归因" in md_cur),
             ("P2 profile rendered", "鉄剣" in md_base and "ATK:1.2万" in md_base),
             ("skill desc & kit rendered", "敵全体の防御力-30%" in md_base and "氷結斬" in md_base and "凍結状態の敵に与ダメ+50%" in md_base),
             ("enemy skill timeline rendered", "敵主C" in md_base and "暗黒斬" in md_base and "18.5s" in md_base),
@@ -1798,6 +2466,7 @@ def run_selftest():
             ("duplicate ally keys summed in AB diff (not overwritten)", "| 主C | 60.0万 | 95.0万 | +350,000 (+58.3%) | +400,000 |" in md_cur),
             ("enemy physical/magical hitType breakdown rendered", "敌方伤害类型构成" in md_base and "物理 **60.0%**" in md_base and "魔法 **40.0%**" in md_base and "[物60%/魔40%]" in md_base),
             ("over_skill auto/manual tags rendered", "[奥义·自动] **破防领域**" in md_base and "[奥义·可延后] **氷結斬**" in md_base),
+            ("GiveTalent block debuff not false-flagged as dead talent", "ブロックしている敵の被ダメージ+10%（前衛のみ）**[变异] 条件[GiveTalent" not in md_base),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

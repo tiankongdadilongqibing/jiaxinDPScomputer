@@ -48,4 +48,18 @@ public static class SkillCommandHooks
 		try { SkillTimelineProbe.NoteSkillCommand(__0, "special", __result); }
 		catch { }
 	}
+
+	/// <summary>1.7.65: `GameCmdExecuter.ActExecuteBomActiveSkill(Bom, Vector3)` (邪神本体主动技).</summary>
+	public static void PostfixBomActiveSkill(Rog.Battle.Bom __0, ref bool __result)
+	{
+		try { SkillTimelineProbe.NoteBomSkillCommand(__0, "bom_active", __result); }
+		catch { }
+	}
+
+	/// <summary>1.7.65: `GameCmdExecuter.ActExecuteBomSpecialSkill(Bom, Vector3)` (邪神本体奥义/特殊技).</summary>
+	public static void PostfixBomSpecialSkill(Rog.Battle.Bom __0, ref bool __result)
+	{
+		try { SkillTimelineProbe.NoteBomSkillCommand(__0, "bom_special", __result); }
+		catch { }
+	}
 }

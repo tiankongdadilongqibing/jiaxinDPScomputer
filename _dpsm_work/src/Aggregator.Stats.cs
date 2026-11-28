@@ -238,19 +238,24 @@ public static partial class Aggregator
 		}
 		else if (hitRecord != null) { if (hitHow == 1) Rt.HitMatchExact++; else Rt.HitMatchPair++; }
 		else Rt.HitMatchNone++;
-		if (hitRecord != null && actorStats != null)
+		byte obsCrit = (hitRecord != null && hitRecord.CritObserved != 0)
+			? hitRecord.CritObserved
+			: CompositionProbe.CurrentActCrit(victim);
+		if (actorStats != null)
 		{
-			// The crit tally only moves on an OBSERVED flag: a record with CritObserved == 0 says nothing
-			// about crit, and counting it as "not a crit" is how a metric silently becomes a fiction.
-			if (hitRecord.CritObserved == 2)
+			// 1.7.65: tally crit on either HitRecord.CritObserved or synchronous ActDamageAction crit hook.
+			if (obsCrit == 2)
 			{
 				actorStats.CritCount++;
 				actorStats.CritDamage += damage;
 			}
-			else
+			else if (obsCrit == 1 || hitRecord != null)
 			{
 				actorStats.NonCritDamage += damage;
 			}
+		}
+		if (hitRecord != null && actorStats != null)
+		{
 			if (hitRecord.EffectId != 0)
 			{
 				actorStats.SkillDamage.TryGetValue(hitRecord.EffectId, out var v1);
@@ -308,17 +313,18 @@ public static partial class Aggregator
 				Amount = damage,
 				Nominal = nominal,
 				Source = hitRecord != null ? (int)hitRecord.Source : 0,
-				Crit = hitRecord != null && hitRecord.CritObserved == 2,
-				// 1.5.0 (A2/A3): a tri-state, so "the game said no" and "we never saw the flag" are
+				Crit = obsCrit == 2,
+				// 1.5.0 (A2/A3) + 1.7.65: a tri-state, so "the game said no" and "we never saw the flag" are
 				// distinguishable in the data. `Crit` above keeps its old bool shape for existing scripts
 				// and is exactly (CritObserved == 2).
-				CritObserved = hitRecord != null ? hitRecord.CritObserved : (byte)0,
+				CritObserved = obsCrit,
 				HitMatch = hitHow,
 				// 1.5.2: the value the matched record actually carried, so `hitMatch` becomes auditable
 				// instead of only assertable -- see BattleEvent.HitValue.
 				HitValue = hitRecord != null ? hitRecord.Damage : 0L,
 				CalcHitType = hitRecord != null ? (int)hitRecord.HitType : -1,
 				CalcEffectId = hitRecord != null ? hitRecord.EffectId : 0,
+				SkillKind = SkillTimelineProbe.DetectActiveSkillKind(source),
 				HealCalc = hitRecord != null && hitRecord.HitType == eDamageCalcType.Heal,
 				AttackerTeam = TeamOf(source),
 				VictimTeam = TeamOf(victim),

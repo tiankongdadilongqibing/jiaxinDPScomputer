@@ -11,13 +11,99 @@ namespace DpsMeter;
 /// </summary>
 public static partial class CompositionProbe
 {
-	// ---- critical / attribute-rate observation (see Probe.CalcFlyTextSizeHook) ----
+	// ---- critical / attribute-rate observation (see Probe.CalcFlyTextSizeHook & CalcCheckProbHook) ----
 	private static BattleObject _critBlocker;
 	private static double _critT = -1.0;
 	private static bool _critFlag;
 	private static float _critAttrRate = 1f;
 	private static bool _critHasFlag;
 	private static bool _critDefGreater;
+
+	// 1.7.65: synchronous ActDamageAction crit stack. IL2CPP inlines GetFlyTextNumberSizeForAttack inside
+	// ActDamageAction, so the fly-text hook never fires; instead ActDamageAction calls
+	// GameRandom.CheckProbability(effectiveCritRate) BEFORE BattleObject.Damage. Capturing that result on
+	// an ActDamageAction stack gives 100% synchronous, zero-lag crit observation for every damage event.
+	private const int MaxActDepth = 8;
+	private static int _actDepth;
+	private static readonly BattleObject[] _actBlockers = new BattleObject[MaxActDepth];
+	private static readonly byte[] _actCrits = new byte[MaxActDepth];
+
+	internal static bool InActDamage => _actDepth > 0;
+
+	public static void BeginActDamage(DamageCalculater calc, BattleObject blocker)
+	{
+		try
+		{
+			if (_actDepth < MaxActDepth)
+			{
+				_actBlockers[_actDepth] = blocker;
+				// Default 1 = observed NOT crit (if m_isIgnoreCritical is true or critRate <= 0,
+				// CheckProbability is skipped and the hit is guaranteed non-crit).
+				_actCrits[_actDepth] = 1;
+			}
+			_actDepth++;
+		}
+		catch { }
+	}
+
+	public static void NoteActCritProb(int probability, bool isCritical)
+	{
+		try
+		{
+			if (_actDepth <= 0) return;
+			int idx = _actDepth - 1;
+			byte obs = isCritical ? (byte)2 : (byte)1;
+			if (idx < MaxActDepth)
+			{
+				_actCrits[idx] = obs;
+				_critBlocker = _actBlockers[idx];
+			}
+			_critT = Now();
+			_critFlag = isCritical;
+			_critAttrRate = 1f;
+			_critDefGreater = false;
+			_critHasFlag = true;
+		}
+		catch { }
+	}
+
+	public static void EndActDamage()
+	{
+		try
+		{
+			if (_actDepth > 0)
+			{
+				_actDepth--;
+				if (_actDepth < MaxActDepth)
+				{
+					_actBlockers[_actDepth] = null;
+					_actCrits[_actDepth] = 0;
+				}
+			}
+		}
+		catch { }
+	}
+
+	/// <summary>1.7.65: synchronous crit observation for the hit currently inside ActDamageAction ->
+	/// BattleObject.Damage, falling back to the time-windowed ObservedCrit.</summary>
+	internal static byte CurrentActCrit(BattleObject blocker)
+	{
+		try
+		{
+			if (_actDepth > 0 && !GameRef.IsNull(blocker))
+			{
+				int top = _actDepth - 1;
+				if (top >= MaxActDepth) top = MaxActDepth - 1;
+				for (int i = top; i >= 0; i--)
+				{
+					if (_actCrits[i] != 0 && GameRef.Same(_actBlockers[i], blocker))
+						return _actCrits[i];
+				}
+			}
+		}
+		catch { }
+		return ObservedCrit(blocker);
+	}
 
 	/// <summary>
 	/// Record the crit/attribute flags that DamageCalculater passes to the fly-text sizing call.

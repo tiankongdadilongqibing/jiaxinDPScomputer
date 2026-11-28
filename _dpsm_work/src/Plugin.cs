@@ -276,15 +276,36 @@ public class Plugin : BasePlugin
 			var m = AccessTools.Method(typeof(DamageCalculater), "GetFlyTextNumberSizeForAttack");
 			if (m == null)
 			{
-				LogSource.LogInfo("[DpsMeter] GetFlyTextNumberSizeForAttack not found; crit probe skipped.");
-				return;
+				LogSource.LogInfo("[DpsMeter] GetFlyTextNumberSizeForAttack not found; fly-text crit probe skipped.");
 			}
-			_harmony.Patch(m, postfix: new HarmonyMethod(typeof(CalcFlyTextSizeHook), nameof(CalcFlyTextSizeHook.Postfix)));
-			LogSource.LogInfo("[DpsMeter] crit/attribute-rate probe patch applied.");
+			else
+			{
+				_harmony.Patch(m, postfix: new HarmonyMethod(typeof(CalcFlyTextSizeHook), nameof(CalcFlyTextSizeHook.Postfix)));
+				LogSource.LogInfo("[DpsMeter] crit/attribute-rate probe patch applied.");
+			}
 		}
 		catch (Exception ex)
 		{
 			LogSource.LogInfo("[DpsMeter] crit probe patch failed (meter unaffected): " + ex.Message);
+		}
+		// 1.7.65: GameRandom.CheckProbability(int) is the non-inlined crit roll inside ActDamageAction
+		// (pure int -> bool, zero IL2CPP object marshalling).
+		try
+		{
+			var cp = AccessTools.Method(typeof(GameRandom), "CheckProbability", new Type[] { typeof(int) });
+			if (cp == null)
+			{
+				LogSource.LogInfo("[DpsMeter] GameRandom.CheckProbability(int) not found; ActDamageAction crit hook skipped.");
+			}
+			else
+			{
+				_harmony.Patch(cp, postfix: new HarmonyMethod(typeof(CalcCheckProbHook), nameof(CalcCheckProbHook.Postfix)));
+				LogSource.LogInfo("[DpsMeter] ActDamageAction crit probe patch applied (GameRandom.CheckProbability).");
+			}
+		}
+		catch (Exception ex)
+		{
+			LogSource.LogInfo("[DpsMeter] ActDamageAction crit probe patch failed (meter unaffected): " + ex.Message);
 		}
 	}
 
@@ -461,6 +482,11 @@ public class Plugin : BasePlugin
 			nameof(SkillCommandHooks.PostfixSkill));
 		TryPatchSkillCommand("ActExecutePlayerSpecialSkill", new Type[] { typeof(Player), typeof(UnityEngine.Vector3) },
 			nameof(SkillCommandHooks.PostfixSpecialSkill));
+		// 1.7.65: Evil God / Bom active & special skill entry points (same safe GameCmdExecuter layer).
+		TryPatchSkillCommand("ActExecuteBomActiveSkill", new Type[] { typeof(Rog.Battle.Bom), typeof(UnityEngine.Vector3) },
+			nameof(SkillCommandHooks.PostfixBomActiveSkill));
+		TryPatchSkillCommand("ActExecuteBomSpecialSkill", new Type[] { typeof(Rog.Battle.Bom), typeof(UnityEngine.Vector3) },
+			nameof(SkillCommandHooks.PostfixBomSpecialSkill));
 	}
 
 	private void TryPatchSkillCommand(string method, Type[] args, string postfix)

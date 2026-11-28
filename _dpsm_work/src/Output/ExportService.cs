@@ -498,6 +498,7 @@ public static class ExportService
 				if (e.HitValue != 0) sb.Append(",\"hitValue\":").Append(e.HitValue);
 				if (e.CalcHitType >= 0) sb.Append(",\"calcHitType\":").Append(e.CalcHitType);
 				if (e.CalcEffectId != 0) sb.Append(",\"calcEffectId\":").Append(e.CalcEffectId);
+				if (!string.IsNullOrEmpty(e.SkillKind)) sb.Append(",\"skillKind\":\"").Append(Escape(e.SkillKind)).Append('"');
 				if (e.HealCalc) sb.Append(",\"healCalc\":true");
 				if (e.Source == 15) sb.Append(",\"reversal\":true");
 				if (e.AttackerTeam != 0) sb.Append(",\"atkTeam\":").Append(e.AttackerTeam);

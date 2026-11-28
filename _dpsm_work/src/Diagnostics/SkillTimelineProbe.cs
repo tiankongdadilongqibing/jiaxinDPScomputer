@@ -321,6 +321,102 @@ internal static class SkillTimelineProbe
 		catch { ReadErrors++; }
 	}
 
+	/// <summary>1.7.65: Evil God / Bom active &amp; special skill command observer.</summary>
+	internal static void NoteBomSkillCommand(Rog.Battle.Bom bom, string entry, bool accepted)
+	{
+		try
+		{
+			if (!On()) return;
+			lock (Gate)
+			{
+				if (entry == "bom_special") SpecialCmdCalls++;
+				else ActiveCmdCalls++;
+			}
+			if (Aggregator.Session == null) { lock (Gate) NoSessionSkips++; return; }
+			if (bom == null) { lock (Gate) NullSkips++; return; }
+			if (!accepted) { lock (Gate) SkillCmdRejected++; return; }
+
+			Skill sk = null;
+			try { sk = (entry == "bom_special") ? bom.SpecialSkill : (Skill)bom.ActiveSkill; }
+			catch { ReadErrors++; }
+			string unit = "";
+			try { unit = CharacterInfo.DisplayName(bom); } catch { }
+			if (string.IsNullOrEmpty(unit))
+			{
+				try { unit = bom.Name ?? ""; } catch { }
+			}
+			if (string.IsNullOrEmpty(unit)) { lock (Gate) NullSkips++; return; }
+			string name = (sk != null) ? SkillLabel(sk) : "";
+			if (string.IsNullOrEmpty(name)) name = (entry == "bom_special") ? "邪神特殊" : "邪神主动";
+			int type = (sk != null) ? TypeOf(sk) : -1;
+			if (type < 0 || type > 4) type = (entry == "bom_special") ? 1 : 0;
+			double wall, active;
+			if (!Clocks(out wall, out active)) return;
+
+			bool ally = false;
+			try { ally = CharacterInfo.IsAlly(bom); } catch { }
+			if (!ally)
+			{
+				AddEnemy(unit, name, type, SkillTimelineEvent.ChannelSkillCommand, wall, active, CoolSecondsOf(sk),
+					SkillDesc(sk));
+				return;
+			}
+
+			bool log = false;
+			lock (Gate)
+			{
+				SkillCmdEvents++;
+				if (_skillLogRows < MaxSkillLogRows) { _skillLogRows++; log = true; }
+			}
+			if (log)
+			{
+				RuntimeLog.Write("[SKILLTL] bom entry=" + entry + " unit=" + unit + " skill=" + name
+					+ " kind=" + SkillTimelinePolicy.KindLabel(type)
+					+ " wall=" + wall.ToString("F2", CultureInfo.InvariantCulture) + "s"
+					+ " active=" + active.ToString("F2", CultureInfo.InvariantCulture) + "s");
+			}
+			Add(unit, name, type, SkillTimelineEvent.ChannelSkillCommand, 0, wall, active, CoolSecondsOf(sk),
+				SkillDesc(sk));
+		}
+		catch { ReadErrors++; }
+	}
+
+	/// <summary>1.7.65: read-only snapshot of the attacker's currently executing skill kind at hit time.</summary>
+	internal static string DetectActiveSkillKind(BattleObject source)
+	{
+		if (GameRef.IsNull(source)) return "";
+		try
+		{
+			Player pl = source.TryCast<Player>();
+			if (pl != null)
+			{
+				if (IsSkillUsing(pl.AutoSkill1)) return "as1";
+				if (IsSkillUsing(pl.AutoSkill2)) return "as2";
+				if (IsSkillUsing(pl.ActiveSkill)) return "os";
+				if (IsSkillUsing(pl.SpecialSkill)) return "sp";
+				return "normal";
+			}
+			Rog.Battle.Bom bom = source.TryCast<Rog.Battle.Bom>();
+			if (bom != null)
+			{
+				bool sp = false;
+				try { sp = bom.IsSpecialSkillActive; } catch { }
+				if (sp) return "bom_sp";
+				if (IsSkillUsing(bom.ActiveSkill)) return "bom_as";
+				return "normal";
+			}
+		}
+		catch { }
+		return "";
+	}
+
+	private static bool IsSkillUsing(Skill sk)
+	{
+		if (sk == null) return false;
+		try { return sk.GetStatus() == Skill.Status.Using; }
+		catch { return false; }
+	}
+
 	private static void Add(string unit, string skill, int type, string channel, int recordType,
 		double wall, double active, double coolSeconds, string desc)
 	{

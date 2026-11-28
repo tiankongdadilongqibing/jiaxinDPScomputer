@@ -152,16 +152,58 @@ internal static class ActorProfileProbe
 			}
 		}
 
-		// Skill kit snapshot on Player (both ally and enemy units in PvP)
+		// Skill kit snapshot on Player (both ally and enemy units in PvP) and Bom (Evil God)
 		try
 		{
 			Player pl = bo.TryCast<Player>();
 			if (pl != null) CapturePlayerSkills(pl, p);
+			else
+			{
+				Rog.Battle.Bom bom = bo.TryCast<Rog.Battle.Bom>();
+				if (bom != null) CaptureBomSkills(bom, p);
+			}
+		}
+		catch { p.ReadErrors++; }
+
+		// 1.7.65: 18-slot initial status resistance snapshot (live Status.Resistance, fallback template Data.StatusResistance)
+		try
+		{
+			CharacterStatusResistance res = null;
+			try
+			{
+				Character ch = bo.TryCast<Character>();
+				if (ch != null && ch.Status != null) res = ch.Status.Resistance;
+			}
+			catch { }
+			if (res == null && data != null)
+			{
+				try { res = data.StatusResistance; } catch { }
+			}
+			if (res != null)
+			{
+				int n = UnitStateProbe.Types.Length;
+				int[] vals = new int[n];
+				bool ok = false;
+				for (int i = 0; i < n; i++)
+				{
+					try { vals[i] = res.Get(UnitStateProbe.Types[i]); ok = true; }
+					catch { p.ReadErrors++; }
+				}
+				if (ok) p.StatusResist = vals;
+			}
 		}
 		catch { p.ReadErrors++; }
 
 		p.Captured = anyOk;
 		a.Profile = p;
+	}
+
+	private static void CaptureBomSkills(Rog.Battle.Bom bom, ActorProfile p)
+	{
+		var seenPtrs = new HashSet<long>();
+		var seenNames = new HashSet<string>(StringComparer.Ordinal);
+		try { TryAddSkill(bom.ActiveSkill, "邪神主动", p, seenPtrs, seenNames); } catch { p.ReadErrors++; }
+		try { TryAddSkill(bom.SpecialSkill, "邪神奥义", p, seenPtrs, seenNames); } catch { p.ReadErrors++; }
 	}
 
 	private static void CapturePlayerSkills(Player pl, ActorProfile p)

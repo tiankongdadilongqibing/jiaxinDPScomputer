@@ -64,6 +64,12 @@ public static class CalcDamageActionHook
 [HarmonyPatch(typeof(DamageCalculater), "ActDamageAction")]
 public static class CalcActDamageActionHook
 {
+	public static void Prefix(DamageCalculater __instance, BattleObject __0)
+	{
+		try { CompositionProbe.BeginActDamage(__instance, __0); }
+		catch { }
+	}
+
 	public static void Postfix(DamageCalculater __instance, BattleObject __0, int __result)
 	{
 		try
@@ -74,6 +80,30 @@ public static class CalcActDamageActionHook
 			{
 				Aggregator.NoteCalcActivity(__instance, __instance.Attacker, __instance.m_owner, __0, __result);
 				Aggregator.NoteHitDetail(__instance, __0, __result);
+			}
+		}
+		catch { }
+		finally
+		{
+			CompositionProbe.EndActDamage();
+		}
+	}
+}
+
+// bool GameRandom.CheckProbability(int probability)
+// Patched manually from Plugin.TryPatchCritProbe (pure int -> bool, zero IL2CPP object marshalling).
+// Inside ActDamageAction this is the game's sole crit roll (called BEFORE BattleObject.Damage).
+public static class CalcCheckProbHook
+{
+	public static void Postfix(int __0, bool __result)
+	{
+		try
+		{
+			if (CompositionProbe.InActDamage)
+			{
+				Probe.Hit("Calc.CheckProbability(inActDamage)");
+				if (__result) Probe.Hit("Calc.CheckProbability(crit)");
+				CompositionProbe.NoteActCritProb(__0, __result);
 			}
 		}
 		catch { }

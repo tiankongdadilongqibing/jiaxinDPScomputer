@@ -221,6 +221,8 @@ EVENT_OPTIONAL = [
     # field the verdict could not be audited (5181/5220 best-effort on the 1.5.1 battle while the same
     # hits' independent `calc.theory` equalled `amount` exactly).
     ('hitValue', int),
+    # 1.7.65: active skill state of the attacker at hit time ("as1"|"as2"|"os"|"sp"|"bom_sp"|"bom_as"|"normal").
+    ('skillKind', str),
 ]
 
 CALC_OPTIONAL = [
@@ -1653,7 +1655,8 @@ ACTOR_PROFILE_REQUIRED = [('unitId', int), ('level', int), ('maxLevel', int), ('
                           ('equips', list)]
 ACTOR_PROFILE_OPTIONAL = [('rank', int), ('classId', int), ('job', str), ('tribeId', int),
                           ('attrId', int), ('attrName', str), ('awaking', bool),
-                          ('skillLv', int), ('spSkillLv', int), ('skills', list), ('readErrors', int)]
+                          ('skillLv', int), ('spSkillLv', int), ('skills', list),
+                          ('statusResist', list), ('readErrors', int)]
 ACTOR_PROFILE_BASE_KEYS = [('life', int), ('power', int), ('def', int), ('mdef', int),
                            ('critRate', int), ('critDmg', int), ('penetration', int), ('range', int),
                            ('atkSpeed', int), ('atkInterval', int), ('atkCount', int),
