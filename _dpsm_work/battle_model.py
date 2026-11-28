@@ -204,6 +204,7 @@ class ModelCatalog:
         self.quests = {}
         self.over_skills = {}         # id -> row
         self.over_skills_by_name = {} # name -> row
+        self.jobs_by_name = {}        # job name -> row (for attackInterval frames @ 30fps)
         self.crit_limit_default = 50
         self._load()
 
@@ -236,6 +237,10 @@ class ModelCatalog:
             nm = (r.get("name") or "").strip()
             if nm and nm not in self.over_skills_by_name:
                 self.over_skills_by_name[nm] = r
+        for r in self._read_rows("job"):
+            nm = (r.get("name") or "").strip()
+            if nm and nm not in self.jobs_by_name:
+                self.jobs_by_name[nm] = r
         by_series = collections.defaultdict(list)
         for r in self._read_rows("artifact"):
             aid = r.get("id")
@@ -279,6 +284,23 @@ class ModelCatalog:
         if row is not None:
             return bool(row.get("autoActivate"))
         return "自動で発動" in str(desc or "")
+
+    def get_job_attack_wait_sec(self, job_name=""):
+        """Return fixed inter-attack wait duration (attackInterval / 30.0s, unscaled by ASPD).
+
+        Disassembled from Character.ActUpdateParamBuff / Character.UpdateActionState:
+        m_attackInterval (10 frames = 0.3333s for all playable jobs) counts up ONLY while
+        m_actionState != Attacking(4) and is NOT scaled by m_attackSpeed.
+        """
+        row = self.jobs_by_name.get(str(job_name or "").strip())
+        if row is not None:
+            try:
+                iv_f = int(row.get("attackInterval") or 10)
+                if iv_f > 0:
+                    return iv_f / 30.0
+            except (TypeError, ValueError):
+                pass
+        return 10.0 / 30.0
 
     def is_main_engraving_ab(self, ab):
         if not isinstance(ab, dict):
@@ -2239,18 +2261,29 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         fa_vals = [first_act[ak] for ak in all_keys if ak in first_act]
         engage_t = min(8.0, max(1.0, min(fa_vals) if fa_vals else (2.2 if pos == 1 else 3.0)))
 
-        # Calibrate base attack interval from observed cadence & live atkSpeed
+        # Calibrate attack cycle = attackAnimSec(scaled by ASPD) + attackWaitSec(fixed attackInterval/30s).
+        # Verified via GameAssembly.dll: BattleObject.ChangeMotionSpeedForAttackSpeed scales Spine motion
+        # timeScale = m_attackSpeed * 0.01f during Attacking(4), while m_attackInterval (10f=0.333s) is
+        # fixed and only ticks outside Attacking(4).
+        atk_wait_sec = catalog.get_job_attack_wait_sec(job) if kind != "C" else 999.0
         sv_obs = a.get("survival") or {}
         alive_dur = float(sv_obs.get("deathTime") or dur_obs) - engage_t
         alive_dur = max(3.0, alive_dur)
         obs_acts = h_cnt if is_healer else d_cnt
         if obs_acts >= 3:
             base_iv = max(0.45, min(4.5, alive_dur / float(obs_acts)))
-            # Adjust interval if candidate loadout changed ASPD relative to live0
+            base_anim_sec = max(0.15, base_iv - atk_wait_sec)
             aspd_scale = st["atkSpeed"] / max(1.0, ch["live0"]["atkSpeed"])
-            atk_interval = max(0.35, base_iv / max(0.3, aspd_scale))
+            atk_anim_sec = max(0.12, base_anim_sec / max(0.3, aspd_scale))
+            atk_interval = atk_anim_sec + atk_wait_sec
         else:
-            atk_interval = 999.0 if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer) else max(0.6, 220.0 / max(50.0, st["atkSpeed"]))
+            if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer):
+                atk_interval = 999.0
+                atk_anim_sec = 0.0
+                atk_wait_sec = 999.0
+            else:
+                atk_anim_sec = max(0.25, 190.0 / max(50.0, st["atkSpeed"]))
+                atk_interval = atk_anim_sec + atk_wait_sec
 
         sm_vals = [emp_skill_med[ak] for ak in all_keys if ak in emp_skill_med]
         norm_mult = statistics.median(sm_vals) if sm_vals else (1.0 if kind == "P" else 1.2)
@@ -2339,6 +2372,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "eff": eff,
             "engageT": engage_t,
             "atkInterval": atk_interval,
+            "atkAnimSec": atk_anim_sec,
+            "atkWaitSec": atk_wait_sec,
             "normMult": norm_mult,
             "skills": skills_parsed,
             "osDelaySec": os_delay_sec,
@@ -2396,6 +2431,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         for sk in u["skills"]:
             fc = sk["firstCool"] * (1.0 - os_cd_red) if sk["kind"] == "奥义" else sk["firstCool"]
             if sk["kind"] == "奥义" and not sk.get("autoActivate", False):
+                if is_pvp and u.get("osFirstCastSec") is None:
+                    fc += 3.0  # Player.SkillAutoWaitFrame = 90f (3.0s) for non-auto OS in auto-battle PvP
                 fc_abs = u.get("osFirstCastSec")
                 if fc_abs is not None:
                     fc = max(fc, float(fc_abs))
@@ -2414,7 +2451,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "maxHp": u["maxLife"],
             "hp": u["maxLife"],
             "barrier": u["maxLife"] * u["startBarPct"],
-            "atkTimer": u["engageT"],
+            "atkWaitTimer": u["engageT"],
+            "atkBusyUntil": -1.0,
             "nextAtkBonusPct": 0.0,
             "osActiveUntil": -1.0,
             "os3sUntil": -1.0,
@@ -2431,6 +2469,10 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "dealt": 0.0,
             "healNet": 0.0,
             "revLoss": 0.0,
+            "as1LockDelaySec": 0.0,
+            "as1CancelledByOs": 0,
+            "as1CastTimes": [],
+            "osCastTimes": [],
             "killedByExec": False,
             "killedByRev": False,
             "skills": sk_states,
@@ -2647,6 +2689,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     sp = sks[0]
                     cur_atk += u["power"] * (sp["atkRateDur"] * 0.01) + su["hp"] * (sp["hpToAtkDur"] * 0.01)
 
+            as1_fired_this_step = False
             for sks in su["skills"]:
                 sp = sks[0]
                 if sp["bilateralRegenPct"] > 0.0 and t <= sks[2] and sks[4] > 0.0 and t >= sks[4]:
@@ -2655,14 +2698,42 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
                             apply_heal(al, al["maxHp"] * sp["bilateralRegenPct"], t, rev_by_team[al["u"]["team"]])
 
-                sks[1] -= dt
-                if sks[1] <= 0.0 and t >= u["engageT"]:
-                    sks[1] = sp["cool"]
+                # Skill.Update: cooldown only charges while skill is NOT currently active (m_activatedType != 1 && != 2)
+                if t > sks[2]:
+                    sks[1] -= dt
+                if sks[1] <= 0.0 and t > sks[2] and t >= u["engageT"]:
+                    is_os = (sp["kind"] == "奥义")
+                    if not is_os:
+                        # Player.CanActivateAutoSkillForPassiveSkill:
+                        # 1) Blocked while OverSkill is active (m_activatedType == 1 || 2)
+                        if any(o[0]["kind"] == "奥义" and t <= o[2] for o in su["skills"]):
+                            sks[1] = 0.0
+                            continue
+                        # 2) AutoSkill1 (Index==0) blocked during Attacking(4) normal-attack/heal motion ("平A卡技能")
+                        if t < su["atkBusyUntil"] - 1e-6:
+                            sks[1] = 0.0
+                            su["as1LockDelaySec"] += dt
+                            continue
+                        as1_fired_this_step = True
+
+                    next_cool = sp["cool"] + (3.0 if (is_os and is_pvp and not sp.get("autoActivate", False)) else 0.0)
+                    sks[1] = next_cool
                     sks[3] += 1
                     dur_s = sp["duration"]
                     if dur_s > 0.0:
                         sks[2] = t + dur_s
-                    if sp["kind"] == "奥义":
+                    if is_os:
+                        su["osCastTimes"].append(round(t, 2))
+                        # Player.ActivateSkill -> StopAutoSkillForPassiveSkill("オーバースキル発動", -1, true):
+                        # Activating OverSkill immediately stops any active AutoSkill1 and resets its cooldown.
+                        for o_sks in su["skills"]:
+                            if o_sks[0]["kind"] != "奥义" and t <= o_sks[2]:
+                                o_sks[2] = -1.0
+                                o_sks[4] = -1.0
+                                o_sks[1] = o_sks[0]["cool"]
+                                su["as1CancelledByOs"] += 1
+                                if o_sks[0]["locksNormal"] and not sp["locksNormal"]:
+                                    su["lockUntil"] = min(su["lockUntil"], t)
                         su["osActiveUntil"] = max(su["osActiveUntil"], t + (dur_s if dur_s > 10.0 else 10.0))
                         su["os3sUntil"] = t + 3.0
                         su["os5sUntil"] = t + 5.0
@@ -2674,6 +2745,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                         if sp["selfHpBuff"] > 0.0:
                             refresh_max_hp(su, t)
                     else:
+                        su["as1CastTimes"].append(round(t, 2))
                         su["as13sUntil"] = t + 3.0
 
                     if sp["locksNormal"] and dur_s > 0.0:
@@ -2745,19 +2817,24 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                                 if sp["blindChance"] > 0.0 and su["rng"].random() < sp["blindChance"]:
                                     vic["blindUntil"] = max(vic["blindUntil"], t + 4.0)
 
-            if t < su["lockUntil"] or u["atkInterval"] > 100.0:
+            if as1_fired_this_step or t < su["lockUntil"] or u["atkInterval"] > 100.0:
                 continue
-            tb_m = team_buffs[my_team]
-            inb_base = u["inbattleAspdBase"]
-            inb_now = max(
-                inb_base,
-                tb_m[4] if t <= tb_m[5] else 0.0,
-                u["osAspd5s"] if t <= su["os5sUntil"] else 0.0,
-            )
-            dyn_aspd = (1.0 + inb_now * 0.01) / (1.0 + inb_base * 0.01)
-            su["atkTimer"] -= dt * dyn_aspd
-            if su["atkTimer"] <= 0.0:
-                su["atkTimer"] = u["atkInterval"]
+            # Character.UpdateActionState: m_attackIntervalCounter ONLY ticks when m_actionState != Attacking(4)
+            if t < su["atkBusyUntil"] - 1e-6:
+                continue
+            su["atkWaitTimer"] -= dt
+            if su["atkWaitTimer"] <= 0.0:
+                tb_m = team_buffs[my_team]
+                inb_base = u["inbattleAspdBase"]
+                inb_now = max(
+                    inb_base,
+                    tb_m[4] if t <= tb_m[5] else 0.0,
+                    u["osAspd5s"] if t <= su["os5sUntil"] else 0.0,
+                )
+                dyn_aspd = (1.0 + inb_now * 0.01) / (1.0 + inb_base * 0.01)
+                anim_dur = max(0.10, u["atkAnimSec"] / max(0.25, dyn_aspd))
+                su["atkBusyUntil"] = t + anim_dur
+                su["atkWaitTimer"] = u["atkWaitSec"]
                 if u["isHealer"]:
                     lowest = None
                     low_r = 2.0
@@ -2846,6 +2923,10 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 "revivesUsed": x["revivesUsed"],
                 "healNet": x["healNet"],
                 "revLoss": x["revLoss"],
+                "as1LockDelaySec": round(x["as1LockDelaySec"], 2),
+                "as1CancelledByOs": x["as1CancelledByOs"],
+                "as1CastTimes": list(x["as1CastTimes"]),
+                "osCastTimes": list(x["osCastTimes"]),
             }
             for x in st_units
         ],
@@ -2912,7 +2993,7 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
     trial_wins = []
     durs = []
     loss_reasons = collections.Counter()
-    by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "team": 1, "name": ""})
+    by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "as1Lock": [], "as1Cancel": [], "team": 1, "name": ""})
 
     for i in range(runs):
         tr = _run_one_mc_trial(tpl, seed, i)
@@ -2942,6 +3023,8 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
             st["revUsed"].append(ur["revivesUsed"])
             st["healNet"].append(ur["healNet"])
             st["revLoss"].append(ur["revLoss"])
+            st["as1Lock"].append(ur.get("as1LockDelaySec", 0.0))
+            st["as1Cancel"].append(ur.get("as1CancelledByOs", 0))
 
     ci_lo, ci_hi = _wilson_ci95(wins, runs)
     unit_rows = []
@@ -2962,6 +3045,8 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
             "meanRevivesUsed": statistics.mean(st["revUsed"]),
             "meanHealNet": statistics.mean(st["healNet"]),
             "meanRevLoss": statistics.mean(st["revLoss"]),
+            "meanAs1LockDelaySec": round(statistics.mean(st["as1Lock"]), 2) if st["as1Lock"] else 0.0,
+            "meanAs1CancelledByOs": round(statistics.mean(st["as1Cancel"]), 3) if st["as1Cancel"] else 0.0,
         })
 
     return {
@@ -4406,6 +4491,64 @@ def run_selftest():
             and abs(ev_as1_rem["expectedDamage"] - 30000.0) < 1e-2
         )
 
+        # Regression 17: Attack-speed motion scaling (fixed attackInterval=10f) + normal-attack locks AS1 ("平A卡技能")
+        # Slow healer (ASPD=125, anim=2.45s, wait=0.333s) starts heal at t=5.0s -> busy until 7.45s -> AS1 (firstCool=6.0s)
+        # is locked by Attacking(4) until ~7.6s; fast healer (ASPD=200, anim=1.53s) finishes by ~6.6s -> fires AS1 ~1.0s earlier!
+        lock_battle = copy.deepcopy(syn_battle)
+        lock_battle["duration"] = 35.0
+        lock_battle["actors"][0]["profile"]["job"] = "ヒーラー"
+        lock_battle["actors"][0]["profile"]["live"]["atkSpeed"] = 125
+        lock_battle["actors"][0]["profile"]["live"]["maxLife"] = 900000
+        lock_battle["actors"][0]["profile"]["skills"] = [
+            {"id": 76, "kind": "自动1", "name": "緑炎の生気吸収", "firstCool": 6.0, "cool": 8.0, "duration": 6.0,
+             "desc": "発動時、城壁以外の敵と前衛全ての耐久を対象の現在攻撃力の150%分回復し、6秒間、回復と攻撃を行わなくなるが、3秒毎に対象の最大耐久の6%分回復する"},
+            {"id": 76, "kind": "奥义", "name": "熱なき不浄炎の噴出", "firstCool": 25.0, "cool": 35.0, "duration": 12.0,
+             "desc": "発動時、城壁以外の敵と前衛全ての耐久を対象の現在攻撃力の300%分回復し、12秒間、回復と攻撃を行わなくなるが、3秒毎に対象の最大耐久の8%分回復する"},
+        ]
+        lock_battle["actors"][0]["abilities"] = []
+        # 11 heals over 30s (engageT=5.0s) -> base_iv ~ 2.73s -> base_anim ~ 2.40s + 0.333s fixed wait
+        lock_battle["events"] = [
+            {"t": 5.0 + i * 2.75, "type": "heal", "atkKey": 1, "vicKey": 1, "source": 8, "amount": 5000, "nominal": 5000}
+            for i in range(11)
+        ] + [
+            {"t": 2.0 + i * 2.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "source": 0, "amount": 1000, "nominal": 1000,
+             "calc": {"hitType": 1, "attackPower": 2000, "power": 2000, "defense": 1000, "effectiveDefense": 1000, "base": 1000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}}
+            for i in range(15)
+        ]
+        env_lk = detect_battle_environment(lock_battle)
+        tpl_slow = build_l2_template(lock_battle, cat, env_lk)
+        # Boost ASPD via 【撃速】 (+30%) + 時の砂時計 (10030, +25% in-battle ASPD)
+        fast_l = Loadout(artifacts=[10030], engravings=[{"id": 10, "level": 5, "mutates": []}])
+        tpl_fast = build_l2_template(lock_battle, cat, env_lk, loadout_overrides={(1, "射手主C"): fast_l})
+        u_slow = next(u for u in tpl_slow["units"] if u["name"] == "射手主C")
+        u_fast = next(u for u in tpl_fast["units"] if u["name"] == "射手主C")
+        tr_slow = _run_one_mc_trial(tpl_slow, 42, 0)
+        tr_fast = _run_one_mc_trial(tpl_fast, 42, 0)
+        r_slow = next(x for x in tr_slow["units"] if x["name"] == "射手主C")
+        r_fast = next(x for x in tr_fast["units"] if x["name"] == "射手主C")
+        aspd_skill_lock_ok = (
+            abs(u_slow["atkWaitSec"] - u_fast["atkWaitSec"]) < 1e-6
+            and u_fast["atkAnimSec"] < u_slow["atkAnimSec"] - 0.5
+            and bool(r_slow["as1CastTimes"]) and bool(r_fast["as1CastTimes"])
+            and r_slow["as1LockDelaySec"] > 0.5
+            and r_slow["as1CastTimes"][0] > 7.0
+            and r_fast["as1CastTimes"][0] < r_slow["as1CastTimes"][0] - 0.3
+            and bool(r_slow["osCastTimes"]) and r_slow["osCastTimes"][0] >= 27.8  # 25s firstCool + 3s SkillAutoWaitFrame
+        )
+
+        # Regression 18: OverSkill interrupts/cancels active AS1 (StopAutoSkillForPassiveSkill) & blocks AS1 while OS is active
+        # Force OS at t=23.5s while AS1 #2 (6s dur) is active around 21-27s -> AS1 must be cancelled & blocked during OS!
+        tpl_ov = build_l2_template(lock_battle, cat, env_lk, os_delay_overrides={(1, "射手主C"): {"firstCastSec": 23.0}})
+        # Adjust first AS1 to fire at 6s, second around 21.6s -> active until 27.6s; OS at 23.0s cuts it short!
+        tr_ov = _run_one_mc_trial(tpl_ov, 42, 0)
+        r_ov = next(x for x in tr_ov["units"] if x["name"] == "射手主C")
+        # Also verify no AS1 cast occurs inside the 12s OS window [23.0, 35.0]
+        os_t0 = r_ov["osCastTimes"][0] if r_ov["osCastTimes"] else 999.0
+        os_cancels_as1_ok = (
+            r_ov["as1CancelledByOs"] >= 1
+            and all(not (os_t0 < ct < os_t0 + 11.9) for ct in r_ov["as1CastTimes"])
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -4433,6 +4576,8 @@ def run_selftest():
             ("Debuffer 4x50% class trait inherits #16 pen procs and ASPD cadence", debuffer_trait_ok),
             ("PvE Boss L1 uses nominal damage (with overflow); PvP uses landed", pve_nominal_ok),
             ("Debuffer AS1+20% (#11) scales AS1 proc hits and trailing 4x50% trait ticks", as1_debuffer_ok),
+            ("ASPD scales Attacking motion (fixed 10f wait) & normal attack locks AS1", aspd_skill_lock_ok),
+            ("OverSkill cancels active AS1 (StopAutoSkillForPassiveSkill) & blocks AS1 while active", os_cancels_as1_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
