@@ -41,45 +41,23 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 REPO = os.path.dirname(ROOT)
 EXPORTS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "exports")
 MASTERDATA_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "masterdata")
 MODELS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "models")
 DEFAULT_INVENTORY_PATH = os.path.join(REPO, "BepInEx", "config", "dpsmeter_inventory.local.json")
 
-
-def _fmt_num(v):
-    if v is None:
-        return "-"
-    av = abs(v)
-    if av >= 100_000_000:
-        return f"{v / 100_000_000:.2f}亿"
-    if av >= 10_000:
-        return f"{v / 10_000:.1f}万"
-    return f"{int(round(v)):,}"
-
-
-def _fmt_signed(v):
-    if v is None:
-        return "-"
-    av = abs(v)
-    sign = "+" if v >= 0 else "-"
-    if av >= 100_000_000:
-        return f"{sign}{av / 100_000_000:.2f}亿"
-    if av >= 10_000:
-        return f"{sign}{av / 10_000:.1f}万"
-    return f"{sign}{int(round(av)):,}"
-
-
-def _wilson_ci95(wins, n):
-    if n <= 0:
-        return (0.0, 0.0)
-    z = 1.959964
-    p = wins / float(n)
-    denom = 1.0 + z * z / n
-    center = (p + z * z / (2.0 * n)) / denom
-    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)) / denom
-    return (max(0.0, center - half), min(1.0, center + half))
+from dpsm_core import (
+    compute_heal_reversal_net as _compute_heal_reversal_net,
+    fmt_num as _fmt_num,
+    fmt_signed as _fmt_signed,
+    format_reversal_net_summary as _format_reversal_net_summary,
+    is_auto_over_skill as _core_is_auto_over_skill,
+    read_master_rows as _core_read_master_rows,
+    wilson_ci95 as _wilson_ci95,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -209,17 +187,7 @@ class ModelCatalog:
         self._load()
 
     def _read_rows(self, name):
-        if not self.master_dir:
-            return []
-        path = os.path.join(self.master_dir, name + ".json")
-        if not os.path.isfile(path):
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                obj = json.load(f)
-            return obj.get("rows") or []
-        except Exception:
-            return []
+        return _core_read_master_rows(self.master_dir, name)
 
     def _load(self):
         for r in self._read_rows("battle_define"):
@@ -278,12 +246,7 @@ class ModelCatalog:
                     self.mutates_by_text[txt] = mid
 
     def is_auto_over_skill(self, skill_id=None, skill_name="", desc=""):
-        row = self.over_skills.get(skill_id) if isinstance(skill_id, int) else None
-        if row is None and skill_name:
-            row = self.over_skills_by_name.get(str(skill_name).strip())
-        if row is not None:
-            return bool(row.get("autoActivate"))
-        return "自動で発動" in str(desc or "")
+        return _core_is_auto_over_skill(self.over_skills, self.over_skills_by_name, skill_id, skill_name, desc)
 
     def get_job_attack_wait_sec(self, job_name=""):
         """Return fixed inter-attack wait duration (attackInterval / 30.0s, unscaled by ASPD).
@@ -1137,92 +1100,11 @@ def detect_battle_environment(data):
     # Note: masterdata quest.json id=9999 is literally "PvP用（本番）" (Arena PvP).
     # Legacy regression docs call 9999 "训练场 / not_comparable" only because opponent rosters vary per match.
     is_pvp = (quest == 9999) or any(a.get("team") == 2 and a.get("kind") == "P" for a in actors)
-    actor_team_by_key = {a.get("key"): (1 if a.get("team") == 1 else 2) for a in actors if a.get("key") is not None}
-    actor_name_by_key = {a.get("key"): (a.get("name") or f"#{a.get('key')}") for a in actors if a.get("key") is not None}
-
-    rev_times = []
-    rev_times_by_team = {1: [], 2: []}
-    rev_ratios = []
-    heals_by_vic = collections.defaultdict(list)
-    for ev in events:
-        if ev.get("type") == "heal":
-            heals_by_vic[ev.get("vicKey")].append([
-                float(ev.get("t") or 0.0),
-                float(ev.get("amount") or 0.0),
-                float(ev.get("nominal") or ev.get("amount") or 0.0),
-                ev.get("atkKey"),
-                False,  # matched flag for 1-to-1 reversal pairing
-            ])
-    rev_net_by_team = {
-        tm: {
-            "hits": 0,
-            "grossRevDmg": 0.0,
-            "inRevHealLanded": 0.0,
-            "netHpDrop": 0.0,
-            "selfOrForcedHealLanded": 0.0,
-            "selfOrForcedNetDrop": 0.0,
-            "healerHealLanded": 0.0,
-            "healerNetDrop": 0.0,
-            "byVictim": {},
-        }
-        for tm in (1, 2)
-    }
-    for ev in events:
-        if ev.get("type") == "dmg" and (ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or "")):
-            t = float(ev.get("t") or 0.0)
-            rev_times.append(t)
-            vk = ev.get("vicKey")
-            vt = ev.get("vicTeam")
-            if vt not in (1, 2):
-                vt = actor_team_by_key.get(vk, 1)
-            rev_times_by_team[vt].append(t)
-            rev_landed = float(ev.get("amount") or 0.0)
-            rev_nom = float(ev.get("nominal") or rev_landed or 0.0)
-            # Greedy 1-to-1 match with closest unused same-frame heal (<= 0.15s) on same victim
-            cand_heals = [h for h in heals_by_vic.get(vk, []) if (not h[4]) and abs(h[0] - t) <= 0.15]
-            best_h = None
-            if cand_heals:
-                best_h = min(
-                    cand_heals,
-                    key=lambda h: (
-                        abs(h[0] - t),
-                        abs((rev_nom / h[2]) - 1.2) if (h[2] > 0.0 and rev_nom > 0.0) else 99.0,
-                    ),
-                )
-                best_h[4] = True
-                if best_h[2] > 0.0 and rev_nom > 0.0 and 0.5 <= (rev_nom / best_h[2]) <= 2.5:
-                    rev_ratios.append(round(rev_nom / best_h[2], 2))
-
-            h_landed = best_h[1] if best_h is not None else 0.0
-            h_atk = best_h[3] if best_h is not None else None
-            net_drop = rev_landed - h_landed
-            rn = rev_net_by_team[vt]
-            rn["hits"] += 1
-            rn["grossRevDmg"] += rev_landed
-            rn["inRevHealLanded"] += h_landed
-            rn["netHpDrop"] += net_drop
-            if best_h is not None:
-                h_atk_tm = actor_team_by_key.get(h_atk)
-                if h_atk == vk or h_atk_tm != vt:
-                    rn["selfOrForcedHealLanded"] += h_landed
-                    rn["selfOrForcedNetDrop"] += net_drop
-                else:
-                    rn["healerHealLanded"] += h_landed
-                    rn["healerNetDrop"] += net_drop
-            vnm = actor_name_by_key.get(vk, f"#{vk}")
-            vb = rn["byVictim"].setdefault(vnm, {"hits": 0, "grossRevDmg": 0.0, "inRevHealLanded": 0.0, "netHpDrop": 0.0})
-            vb["hits"] += 1
-            vb["grossRevDmg"] += rev_landed
-            vb["inRevHealLanded"] += h_landed
-            vb["netHpDrop"] += net_drop
-
-    for tm in (1, 2):
-        rn = rev_net_by_team[tm]
-        for fk in ("grossRevDmg", "inRevHealLanded", "netHpDrop", "selfOrForcedHealLanded", "selfOrForcedNetDrop", "healerHealLanded", "healerNetDrop"):
-            rn[fk] = round(rn[fk], 1)
-        for vnm, vb in rn["byVictim"].items():
-            for fk in ("grossRevDmg", "inRevHealLanded", "netHpDrop"):
-                vb[fk] = round(vb[fk], 1)
+    rev_info = _compute_heal_reversal_net(events, actors)
+    rev_times = rev_info["revTimes"]
+    rev_times_by_team = rev_info["revTimesByTeam"]
+    rev_ratios = rev_info["revRatios"]
+    rev_net_by_team = rev_info["netByTeam"]
 
     def _merge_windows(ts):
         wins = []
@@ -4012,19 +3894,9 @@ def render_model_markdown(res, catalog, as_section_9=False):
     lines.append(f"- **场地环境识别**：{rev_s} | 非暴击残差中位数 `×{env['medianNonCritResidual']:.3f}`")
     rev_net_map = env.get("healReversalNetByTeam") or {}
     if env["healReversalActive"] and rev_net_map:
-        rn_parts = []
-        for vt, lbl in ((2, "我方→敌方"), (1, "敌方→我方")):
-            rn = rev_net_map.get(vt) or rev_net_map.get(str(vt))
-            if not rn or rn.get("hits", 0) <= 0:
-                continue
-            rn_parts.append(
-                f"{lbl}真实净掉血 **{_fmt_num(rn['netHpDrop'])}**"
-                f"（表面反噬 {_fmt_num(rn['grossRevDmg'])} − 窗内实奶 {_fmt_num(rn['inRevHealLanded'])}"
-                f"［强奶/自回 {_fmt_num(rn['selfOrForcedHealLanded'])} + 奶位 {_fmt_num(rn['healerHealLanded'])}］"
-                f"，另禁疗抵消奶位 {_fmt_num(rn['healerHealLanded'])}）"
-            )
-        if rn_parts:
-            lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + "；".join(rn_parts))
+        rn_s = _format_reversal_net_summary(rev_net_map)
+        if rn_s:
+            lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + rn_s)
     inv_sum = res.get("inventory")
     if isinstance(inv_sum, dict) and inv_sum.get("requested", 0) > 0:
         req_n = inv_sum["requested"]

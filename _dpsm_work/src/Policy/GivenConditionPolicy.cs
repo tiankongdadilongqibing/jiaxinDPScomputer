@@ -75,4 +75,35 @@ internal static class GivenConditionPolicy
 	{
 		return firstGiveIndex >= 0 && currentGiveIndex >= 0 && firstGiveIndex != currentGiveIndex;
 	}
+
+	/// <summary>1.7.66 (P0-A.2): whether a granted talent's activation-condition attack-type clause
+	/// (<c>eTalentCondType</c> on <c>TalentAction.m_activateCondition</c> / <c>AbilityTalent.activeData</c>)
+	/// matches the current hit's <c>m_hitType</c>.
+	///
+	/// MEASURED 2026-12-06 on `battle_9999_20261206_112540` (id 1000040 `幻影都市カルコサ`, "魔法被ダメージを
+	/// 5回まで90%軽減"): `t.m_triggerCondition` holds only `GiveTalent(1)` (always true once granted), while
+	/// the magic-only gate (`8 = IsMagicAttack`) and 5-hit charge cap (`40002 = Limit`) live on
+	/// `td.m_talentAction.m_activateCondition`. Without checking them, Physical hits (`hitType=1`) and hits
+	/// after the 5 charges expired were folded at ×0.10, dropping formula exact-fit to 6.4%.
+	///
+	/// Fail-open: negative `hitType` (unreadable or caller omitted) and non-attack-type clauses return true.
+	/// Hybrid hits (`hitType=5`) satisfy both Physical (7) and Magic (8), matching `CompositionProbe.Abilities`.</summary>
+	public static bool MatchesHitType(int condType, int hitType)
+	{
+		if (hitType < 0) return true;
+		switch (condType)
+		{
+			case 7: return hitType == 1 || hitType == 5; // eTalentCondType.IsPhysicalAttack
+			case 8: return hitType == 2 || hitType == 5; // eTalentCondType.IsMagicAttack
+			case 9: return hitType == 3;                 // eTalentCondType.IsIgnoreAttack
+			default: return true;
+		}
+	}
+
+	/// <summary>1.7.66 (P0-A.2): whether a granted talent still has remaining activation charges according to
+	/// `InvokingCondition.CheckLimit(TalentData)`. Fail-open: null (unreadable) keeps the entry.</summary>
+	public static bool WithinChargeLimit(bool? limitOk)
+	{
+		return !limitOk.HasValue || limitOk.Value;
+	}
 }

@@ -150,7 +150,7 @@ def audit(talents, chain, breakdown, calc, forensic, diag=None):
     call_txt = call.group(0) if call else ''
     passed = None
     if call_txt:
-        p = re.search(r',\s*(true)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)', call_txt)
+        p = re.search(r',\s*(true)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*[^)]+)?\s*\)', call_txt)
         if p:
             passed = p.group(2)
     dec = re.search(r'GivenFoldApplies\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,', chain)
@@ -223,7 +223,7 @@ def selftest():
                   c0, b0, k0, f0, '2f. every fold registration is inside its own applyToChain gate'))
     # M3 call site hard-wires true
     cases.append(('M3 caller passes literal true',
-                  t0, mutate(c0, ', fctx, true, givenFold);', ', fctx, true, true);'),
+                  t0, mutate(c0, ', fctx, true, givenFold, hitType);', ', fctx, true, true, hitType);'),
                   b0, k0, f0, '3b. the multiply branch evaluates the SAME identifier'))
     # M4 multiply branch stops using the helper
     cases.append(('M4 multiply branch no longer uses GivenFoldApplies',
@@ -239,7 +239,7 @@ def selftest():
                   '6b. CalcReconcile writes "givenFoldOn"'))
     # M9-M11 the [COMP] re-derivation stops honouring the switches (1.7.10)
     cases.append(('M9 diagnostics drops the given switch again',
-                  t0, c0, b0, k0, f0, mutate(d0, ', false, givenFoldOn);', ', false);'),
+                  t0, c0, b0, k0, f0, mutate(d0, ', false, givenFoldOn, ht);', ', false);'),
                   '7a. the diagnostics re-derivation passes the given switch to GivenTalentDamage'))
     cases.append(('M10 diagnostics madness multiply loses its switch',
                   t0, c0, b0, k0, f0,

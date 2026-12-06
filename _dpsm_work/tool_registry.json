@@ -1,1480 +1,1512 @@
 {
- "_comment": "RF7 tool registry. Mechanical keys are refreshed by tool_census.py --seed; the judgement keys are hand-owned.",
- "entries": {
-  "_dpsm_work/archive_index.py": {
-   "evidence": "RF7d: wired into n0_acceptance (run + selftest); selftest tampers TEMP copies only",
-   "expected_exit": "0 clean / 1 findings",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "none (reads the evidence trees)",
-   "kind": "cli",
-   "lines": 163,
-   "outputs": [
-    "archive-index.json",
-    "ARCHIVE-INDEX.md"
-   ],
-   "purpose": "RF7c: record every historical evidence file (evidence_*/probe_*/review_contrib_core) with size and sha256, and fail when one changes, vanishes or appears unrecorded.",
-   "status": "active"
-  },
-  "_dpsm_work/atkadd_sensitivity.py": {
-   "evidence": "RF7e: nobody imports it, no pipeline entry, and the doc mention is a study reference, not a workflow step",
-   "expected_exit": "",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 909,
-   "outputs": [],
-   "purpose": "atkadd sensitivity study (N4/P1), read-only and offline.",
-   "status": "indexed"
-  },
-  "_dpsm_work/attribution_census.py": {
-   "evidence": "R52: wired into n0_acceptance (--selftest, temp fixtures only); it is the offline half of the evidence-extraction flow",
-   "expected_exit": "0 pass / 1 mismatch or unusable input / 3 no contribution section",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "a battle export with a contribution section (BepInEx/plugins/DpsMeter/exports/battle_*.json)",
-   "kind": "cli",
-   "lines": 533,
-   "outputs": [
-    "attribution_census_report.txt",
-    "--json <path> (reasons, unresolved groups, carrier verdicts)"
-   ],
-   "purpose": "R52: recompute an export's unattributed split with the pinned offline core, diff it field by field against the plugin's own contribution section, and report every unresolved fold group (reason/kind/origin/label/factor/victim) with the loadout-side carrier verdict for the granted channel.",
-   "status": "active"
-  },
-  "_dpsm_work/batch_snapshot.py": {
-   "evidence": "RF7e: named twice in the current docs; it is how batch_inputs/rf0 was made; nobody imports it",
-   "expected_exit": "0 ok / 1 error",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "exports/ (whatever is present at freeze time)",
-   "kind": "cli",
-   "lines": 136,
-   "outputs": [
-    "batch_inputs/<name> (hard-linked snapshot)"
-   ],
-   "purpose": "RF0 section 5.5: freeze ONE batch input list as a hard-linked snapshot, independent of a live game session.",
-   "status": "active"
-  },
-  "_dpsm_work/battle_digest.py": {
-   "evidence": "P1 AI battle digest & manual evaluation CLI with --selftest",
-   "expected_exit": "0 ok / 1 error / 2 manual --eval blocked by missing AI config",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/battle_model.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "exports/battle_*.json + masterdata/*.json",
-   "kind": "cli",
-   "lines": 1785,
-   "outputs": [
-    "BepInEx/plugins/DpsMeter/digests/digest_*.md (optional *_review.md on manual --eval)"
-   ],
-   "purpose": "Compress full battle exports + masterdata into compact AI-ready Markdown digests with dead-talent/multiplier/survival/A-B diff diagnostics and strictly manual --eval.",
-   "status": "active"
-  },
-  "_dpsm_work/battle_model.py": {
-   "evidence": "L1 counterfactual gear/engraving optimizer + L2 30fps Monte Carlo simulator with --selftest",
-   "expected_exit": "0 ok / 1 error",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "exports/battle_*.json + masterdata/*.json (optional inventory/whatif JSON)",
-   "kind": "cli",
-   "lines": 3060,
-   "outputs": [
-    "BepInEx/plugins/DpsMeter/models/model_*.md",
-    "BepInEx/plugins/DpsMeter/models/model_*.json"
-   ],
-   "purpose": "DpsMeter Offline Battle Modeler: L1 Counterfactual Optimizer + L2 Monte Carlo Simulator.",
-   "status": "active"
-  },
-  "_dpsm_work/battle_select.py": {
-   "evidence": "R56: wired into n0_acceptance (--selftest, synthetic exports in a temp dir); it is the offline half of the battle-reference feature",
-   "expected_exit": "0 resolved / 2 missing / 3 ambiguous-or-conflict / 4 content changed / 5 unfinished sample / 6 usage",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "battle exports under BepInEx/plugins/DpsMeter/exports (battle_*.json); a selection file written by this tool",
-   "kind": "cli",
-   "lines": 590,
-   "outputs": [
-    "selection.json (--out; id/revision/hash/path/quest/state/order)",
-    "compare reports via contrib.compare"
-   ],
-   "purpose": "R56 (plan section 7): turn a copied battle reference (full id, launch+sequence, or legacy:<sha256>) into an EXPLICIT list of files, refuse missing/ambiguous/conflicting inputs instead of comparing a partial set, and re-check every content hash before handing the absolute paths to contrib.compare.",
-   "status": "active"
-  },
-  "_dpsm_work/budget_census.py": {
-   "evidence": "第 4 轮把自测夹具从活目录改为 --exports",
-   "expected_exit": "0 = 普查/自测通过;1 = 自测红或有预算异常",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料(批次须 --exports 指向冻结快照)",
-   "kind": "census",
-   "lines": 401,
-   "outputs": [
-    "BUDGET-CENSUS.md/.json 或 --out"
-   ],
-   "purpose": "N6 budget & residual census (read-only over the export corpus).",
-   "status": "active"
-  },
-  "_dpsm_work/build_release.py": {
-   "evidence": "Batch 2 optimization: reproducible Release zip packaging with SHA256SUMS and --selftest",
-   "expected_exit": "0 ok / 1 build or version mismatch",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "src/BuildInfo.cs, src/DpsMeter.csproj, bin/Release/DpsMeter.dll",
-   "kind": "cli",
-   "lines": 151,
-   "outputs": [
-    "releases/DpsMeter-v<ver>.zip"
-   ],
-   "purpose": "Build, test and package a clean DpsMeter release zip with SHA256SUMS and player-preset config.",
-   "status": "active"
-  },
-  "_dpsm_work/check_contribution_layout.py": {
-   "evidence": "PROJECT-STATUS §4;RF1 起进入验收流水线",
-   "expected_exit": "0 = 布局合规;1 = 有布局回归",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料(冻结快照)",
-   "kind": "guard",
-   "lines": 450,
-   "outputs": [
-    "none (read-only over exports)"
-   ],
-   "purpose": "Contribution table LAYOUT guard (added with 1.7.7).",
-   "status": "active"
-  },
-  "_dpsm_work/check_doc_convergence.py": {
-   "evidence": "PROJECT-STATUS §5(P1-B);第 4 轮把自测夹具改成 --applicability/--exports",
-   "expected_exit": "0 = 无矛盾(0/11);1 = 有 R1–R11 违规",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "当前文档集 + applicability.json + 冻结导出",
-   "kind": "guard",
-   "lines": 457,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "P1-B acceptance guard: the five main documents must not contradict the repository.",
-   "status": "active"
-  },
-  "_dpsm_work/check_docs_123.py": {
-   "evidence": "PROJECT-STATUS §4(docs123)",
-   "expected_exit": "0 = 文档集干净;1 = 混入损坏标记或缺文件",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "当前 41 份文档",
-   "kind": "guard",
-   "lines": 270,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Encoding guard for the CURRENT doc set (2026-10-03 cleanup; extended 2026-10-04 round 6).",
-   "status": "active"
-  },
-  "_dpsm_work/check_export_schema.py": {
-   "evidence": "PROJECT-STATUS §4(逐文件钉住 schema)",
-   "expected_exit": "0 = schema 合规;1 = schema 违规",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "guard",
-   "lines": 2968,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "DpsMeter export schema checker + coverage reporter  (1.5.2)",
-   "status": "active"
-  },
-  "_dpsm_work/check_extract_contract.py": {
-   "evidence": "R52: wired into n0_acceptance (verify + --selftest, temp copies only); it exists because the bundle's writer and verifier could otherwise drift until somebody produces a real bundle, which needs the game",
-   "expected_exit": "0 contract holds / 1 a key, file name or schema constant disagrees",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "src/Diagnostics/EvidenceExtractor.cs + extract_verify.py (the two halves of the bundle contract)",
-   "kind": "cli",
-   "lines": 224,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "R52: check that the evidence bundle's WRITER (C#) and its CHECKER (Python) still agree -- the manifest/census schema constants and the checksum algorithm name on both sides, every JSON key the verifier reads exists as an emitted literal, and the three file names the verifier requires are produced; the selftest tampers temp copies on either side.",
-   "status": "active"
-  },
-  "_dpsm_work/check_fact_signature.py": {
-   "evidence": "PROJECT-STATUS §4",
-   "expected_exit": "0 = 无异常;1 = 有事实签名异常",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "guard",
-   "lines": 471,
-   "outputs": [
-    "--outdir 下的报告"
-   ],
-   "purpose": "FACT signature replay -- offline, BEFORE the next battle.",
-   "status": "active"
-  },
-  "_dpsm_work/check_given_fold_coupling.py": {
-   "evidence": "PROJECT-STATUS §4",
-   "expected_exit": "0 = 取消语义自洽;1 = 有耦合回归",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "guard",
-   "lines": 293,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Guard (1.7.9): the General/GivenTalent switch must drive BOTH halves of the granted-talent rule.",
-   "status": "active"
-  },
-  "_dpsm_work/check_live_log.py": {
-   "evidence": "第 1 轮修掉 ±0.5 取整误报",
-   "expected_exit": "0 = 无矛盾;1 = 面板/live 帧与导出不一致",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "BepInEx/config/dpsmeter_runtime.log + 导出",
-   "kind": "guard",
-   "lines": 523,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Live-log acceptance gate (1.7.9): the MACHINE's own log against the exports it wrote.",
-   "status": "active"
-  },
-  "_dpsm_work/check_p2a_summary_and_lastbattle.py": {
-   "evidence": "PROJECT-STATUS §4(P2-A)",
-   "expected_exit": "0 = 摘要/上一场自洽;1 = 回归",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "guard",
-   "lines": 194,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "P2-A offline guard: (6) the finished-battle summary carries the unattributed pool,",
-   "status": "active"
-  },
-  "_dpsm_work/check_tool_registry.py": {
-   "evidence": "第 8 轮 RF7:注册表守卫",
-   "expected_exit": "0 = 注册表与现实一致;1 = A–F 任一失败或自测红",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/tool_census.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "tool_registry.json + 验收流水线 + 源码",
-   "kind": "guard",
-   "lines": 376,
-   "outputs": [
-    "TOOL-REGISTRY.md(--write)"
-   ],
-   "purpose": "RF7 (plan section 12): the tool registry guard.",
-   "status": "active"
-  },
-  "_dpsm_work/compare_comps.py": {
-   "evidence": "RF7e: nobody imports it, no pipeline entry, and the only doc mention is a historical 1.5.4 reference",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 54,
-   "outputs": [],
-   "purpose": "Compare the 1.5.4 real battles: totals, boss HP, madness uptime, per-character output.",
-   "status": "indexed"
-  },
-  "_dpsm_work/comparison_eligibility.py": {
-   "evidence": "PROJECT-STATUS §5(可比性)",
-   "expected_exit": "0 = 计算完成;1 = 无可比数据",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料 + 版本/口径规则",
-   "kind": "census",
-   "lines": 664,
-   "outputs": [
-    "--out 指定的报告"
-   ],
-   "purpose": "ComparisonEligibility -- the N1 admission contract (CONTRIBUTION-NEXT-PHASE-ROADMAP.md section N1).",
-   "status": "active"
-  },
-  "_dpsm_work/contrib/__init__.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 14,
-   "outputs": [],
-   "purpose": "Contribution analysis core (Stage B, 2026-10-03).",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/aggregate.py": {
-   "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py, _dpsm_work/contrib/report_json.py); no live script imports, names or runs it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 332,
-   "outputs": [],
-   "purpose": "Log-share split and aggregation. Implements dictionary sections 2 and 4.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/attribution.py": {
-   "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 130,
-   "outputs": [],
-   "purpose": "fold -> rule owner. Implements the ladder of dictionary section 4.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/compare.py": {
-   "evidence": "contrib;含 --selftest",
-   "expected_exit": "0 = 通过;1 = 有差异/自测失败",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/comparison_eligibility.py",
-    "_dpsm_work/identity_map.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "两份导出/基线",
-   "kind": "census",
-   "lines": 655,
-   "outputs": [
-    "--out 报告"
-   ],
-   "purpose": "Cross-battle comparison 2.0 (roadmap N2).",
-   "status": "active"
-  },
-  "_dpsm_work/contrib/crosscheck.py": {
-   "evidence": "contrib;批内交叉校验",
-   "expected_exit": "0 = 通过;1 = 有断言失败",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "gate",
-   "lines": 543,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Phase E acceptance: cross-implementation check (plugin contribution vs offline core).",
-   "status": "active"
-  },
-  "_dpsm_work/contrib/legacy_diff.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 110,
-   "outputs": [],
-   "purpose": "Regression evidence: does the new core reproduce the legacy Stage-0 table?",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/loader.py": {
-   "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 81,
-   "outputs": [],
-   "purpose": "Export JSON -> typed data. No attribution, no math beyond indexing.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/model.py": {
-   "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 205,
-   "outputs": [],
-   "purpose": "Data model for the contribution core. Pure data, no I/O, no business logic.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/phase_e_dryrun.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [
-    "_dpsm_work/check_export_schema.py"
-   ],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 123,
-   "outputs": [],
-   "purpose": "Phase E dry run: would the acceptance gates accept a real contribution section?",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/report_json.py": {
-   "evidence": "RF7l: no live caller -- every live mention is a comment, a docstring or a list entry, not a call; not in the pipeline, not an input of an active gate",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 206,
-   "outputs": [],
-   "purpose": "Contribution JSON draft (schemaVersion 0.1-draft). Not part of the plugin export.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/report_text.py": {
-   "evidence": "RF7m: read by the active _dpsm_work/check_docs_123.py (it opens the file for CJK damage); nobody runs it and nothing imports it, so it is neither active nor indexed",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "inputs_of": [
-    "_dpsm_work/check_docs_123.py"
-   ],
-   "kind": "input",
-   "lines": 211,
-   "outputs": [],
-   "purpose": "Text reports: the full v1 report and the legacy (Stage 0) compatible table.",
-   "status": "referenced-input"
-  },
-  "_dpsm_work/contrib/rule115_census.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 166,
-   "outputs": [],
-   "purpose": "Phase G item 1 (offline, GO per REVIEW-phaseG-recon): the 1.15 census.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/run.py": {
-   "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 133,
-   "outputs": [],
-   "purpose": "CLI: python -m contrib.run [export.json] [--team 1] [--legacy]",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/tests/__init__.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 1,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/tests/test_gate.py": {
-   "evidence": "contrib/tests;第 1 轮修过夹具选择",
-   "expected_exit": "0 = 通过;1 = 有断言失败",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "导出语料(跳过 quest 9999)",
-   "kind": "gate",
-   "lines": 483,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "P0-A gate regression: prove the fixed gates now cave in where they used to exit 0.",
-   "status": "active"
-  },
-  "_dpsm_work/contrib/tests/test_golden_155.py": {
-   "evidence": "RF7l: no live caller -- every live mention is a comment, a docstring or a list entry, not a call; not in the pipeline, not an input of an active gate",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 145,
-   "outputs": [],
-   "purpose": "Golden test on the real 1.5.5 export: pins every number the project publishes.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/tests/test_samples.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 217,
-   "outputs": [],
-   "purpose": "Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6).",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib/validate.py": {
-   "evidence": "RF7n: the only n0_acceptance.py mention is a COMMENT about v150_validate.py (not a RUN entry); its live namers are comments/docstrings too, so no live caller exists",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [
-    "_dpsm_work/contribution_gate.py"
-   ],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 256,
-   "outputs": [],
-   "purpose": "Identity, accounting and coverage checks (dictionary section 9).",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib_gap_dealt.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 35,
-   "outputs": [],
-   "purpose": "Pin down the totals.dealt vs per-event-sum gap (HANDOFF todo 4).",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib_recon_155.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 126,
-   "outputs": [],
-   "purpose": "Reconnaissance of a 1.5.5 export for the contribution core (Phase A/B/C).",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib_recon_155b.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 76,
-   "outputs": [],
-   "purpose": "Second recon: rule identity (kind/side/origin/label -> owner) + cancel shape.",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib_recon_155c.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 93,
-   "outputs": [],
-   "purpose": "Third recon: attribution correctness checks. ASCII stdout; CJK -> contrib_recon_155c.txt",
-   "status": "indexed"
-  },
-  "_dpsm_work/contrib_recon_155d.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 77,
-   "outputs": [],
-   "purpose": "Fourth recon: do holder-owned 'text' folds duplicate the global folds on the same hit?",
-   "status": "indexed"
-  },
-  "_dpsm_work/contribution_applicability.py": {
-   "evidence": "check_doc_convergence 的输入;PROJECT-STATUS §5",
-   "expected_exit": "0 = 生成;1 = 语料不足",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "census",
-   "lines": 832,
-   "outputs": [
-    "applicability.json(--out)"
-   ],
-   "purpose": "P0-D: task applicability scanner for DpsMeter battle exports.",
-   "status": "active"
-  },
-  "_dpsm_work/contribution_gate.py": {
-   "evidence": "RF7i: imported by the active _dpsm_work/check_live_log.py, so it is inside the liveness closure; purpose from its own docstring",
-   "expected_exit": "0 ok / 1 findings",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "cli",
-   "lines": 505,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Contribution validation GATE: one status vocabulary and one exit-code contract.",
-   "status": "active"
-  },
-  "_dpsm_work/decision_report.py": {
-   "evidence": "PROJECT-STATUS §5",
-   "expected_exit": "0 = 生成;1 = 数据不足",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/identity_map.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "report",
-   "lines": 551,
-   "outputs": [
-    "--out 报告(MD/JSON)"
-   ],
-   "purpose": "N5 decision report: from the audited comparison layer to a decision (roadmap N5).",
-   "status": "active"
-  },
-  "_dpsm_work/deploy.py": {
-   "evidence": "Batch 2 optimization: safe deploy helper enforcing AGENTS.md section 5 without copying exports/",
-   "expected_exit": "0 deployed or dry-run ok / 1 blocked",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "src/bin/Release/DpsMeter.dll, BepInEx/plugins/DpsMeter/DpsMeter.dll",
-   "kind": "cli",
-   "lines": 268,
-   "outputs": [
-    "deploy-backup/pre-<tag>-<sha8>/ (DLL + cfg only)"
-   ],
-   "purpose": "Safely deploy DpsMeter.dll: check game not running, back up only DLL+cfg, verify SHA256 and crash anchors.",
-   "status": "active"
-  },
-  "_dpsm_work/evidence_1152_probe_151.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 138,
-   "outputs": [],
-   "purpose": "Ad-hoc 1.5.1 first-run diagnosis. ASCII stdout, UTF-8 report.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_1152_residuals_150_vs_151.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 99,
-   "outputs": [],
-   "purpose": "Compare residual structure between the 1.5.0 battle and the 1.5.1 battle, and dump",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_compare.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 75,
-   "outputs": [],
-   "purpose": "1.5.2 vs 1.5.1 export comparison: counting, hitValue, residual structure.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_export_probe.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 42,
-   "outputs": [],
-   "purpose": "1.5.2 real-machine export probe: P2 counting gap, hitValue presence, residual structure.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_gap.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 30,
-   "outputs": [],
-   "purpose": "Where did the 1.5.1 battle's ~166 counted-but-missing damage events go?",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_hitvalue.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 51,
-   "outputs": [],
-   "purpose": "What IS the game's calc return? Compare hitValue against our reconstructed theory / power / amount.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_mint.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 15,
-   "outputs": [],
-   "purpose": "Does the event stream start at t=0? Scan recent exports.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_offsets.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 16,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_p0.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 34,
-   "outputs": [],
-   "purpose": "P0: cross-tab residual vs maxAbsorbed (fold depth) on the 1.5.2 real-machine export.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_p0b.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 21,
-   "outputs": [],
-   "purpose": "Same P0 cross-tab on the 1.5.1 export, plus attacker identification of the residual population.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_p2_scan.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 72,
-   "outputs": [],
-   "purpose": "P2 invariant scan: matchExact+matchPair+matchNone == factCoverage.dmg, across export history.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_152live_roster.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 12,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_153_replay.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 45,
-   "outputs": [],
-   "purpose": "OFFLINE REPLAY of what 1.5.3 would report on an ALREADY-RECORDED battle, from the per-hit data alone.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_153live.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 236,
-   "outputs": [],
-   "purpose": "1.5.3 LIVE verification: runs the falsification table of DpsMeter-1.5.3 section 6 on the first",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_contrib_join.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 146,
-   "outputs": [],
-   "purpose": "Feasibility join for per-character contribution: how much of the fold-mass can CURRENT exports",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_mad_2x2.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 38,
-   "outputs": [],
-   "purpose": "Is the missing x1.5 attacker-side (狂気 on the attacker) or victim-side (狂気 on the target)?",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_mad_ctrl.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 54,
-   "outputs": [],
-   "purpose": "---- victim madness, controlled by (attacker, skill, enemy-status-set) ----",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_p0_cancel.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 43,
-   "outputs": [],
-   "purpose": "Offline test of the P0 hypothesis: do the CANCELLED granted copies actually stack in the game?",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_p0_crit.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 44,
-   "outputs": [],
-   "purpose": "--- corrected P0: modeled exponent vs residual exponent ---",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_p0_data.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 33,
-   "outputs": [],
-   "purpose": "1. what keys does a calc carry?",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_p0_data2.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 27,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_p0_x1152.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 31,
-   "outputs": [],
-   "purpose": "aggregate: how often is a \"vs poisoned/burned enemy\" conditional rule present but NOT folded?",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_roster_cmp.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 17,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower1.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 22,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower10.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 29,
-   "outputs": [],
-   "purpose": "Counterfactual: the removed rule [海魔の残滓] grants x1.15 per 毒/火傷 on the enemy.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower2.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 58,
-   "outputs": [],
-   "purpose": "Where does the damage go? Decompose per attacker, then per (attacker, skill) compare",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower3.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 48,
-   "outputs": [],
-   "purpose": "residual distributions",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower4.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 25,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower5.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 42,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower6.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 52,
-   "outputs": [],
-   "purpose": "Collect every distinct 与伤害补正 rule phrase seen in comp2/comp3 of damage events.",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower7.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 34,
-   "outputs": [],
-   "purpose": "how often the two key statuses co-occur",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower8.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 23,
-   "outputs": [],
-   "purpose": "",
-   "status": "indexed"
-  },
-  "_dpsm_work/evidence_why_lower9.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 42,
-   "outputs": [],
-   "purpose": "madnessRatio field",
-   "status": "indexed"
-  },
-  "_dpsm_work/extract_verify.py": {
-   "evidence": "R52: wired into n0_acceptance (--selftest, synthetic bundles in a temp dir); it is the checker of the flow's own output",
-   "expected_exit": "0 pass (warnings allowed) / 1 mismatch or corruption / 3 a required file is absent",
-   "has_selftest": true,
-   "imports_local": [
-    "_dpsm_work/attribution_census.py"
-   ],
-   "in_pipeline": true,
-   "input_versions": "one evidence bundle written by the plugin under BepInEx/plugins/DpsMeter/extract/extract_*/",
-   "kind": "cli",
-   "lines": 411,
-   "outputs": [
-    "extract_verify_report.txt"
-   ],
-   "purpose": "R52: verify one evidence bundle -- every manifest checksum and size, the manifest's census summary against the census file, the census file against an independent recomputation of the bundle's own battle.json, and the carrier verdicts against the same recomputation; report whether the deployed assembly still matches the one the bundle names.",
-   "status": "active"
-  },
-  "_dpsm_work/identity_map.py": {
-   "evidence": "RF7i: imported by the active _dpsm_work/contrib/compare.py, so it is inside the liveness closure; purpose from its own docstring",
-   "expected_exit": "0 ok / 1 findings",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "cli",
-   "lines": 1314,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "N3 / P1 stage-1 offline cross-battle identity mapping (read-only).",
-   "status": "active"
-  },
-  "_dpsm_work/madness_owner_check.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 32,
-   "outputs": [],
-   "purpose": "Who is mad on OUR side, and are the guest-unreadable hook rows that same unit (self-application)?",
-   "status": "indexed"
-  },
-  "_dpsm_work/n0_acceptance.py": {
-   "evidence": "RF7j: entry point / gate invoked by the pipeline and by active scripts (RF7j); purpose from its own docstring",
-   "expected_exit": "0 ok / 1 findings",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "cli",
-   "lines": 754,
-   "outputs": [
-    "acceptance archive under --out (RESULTS.md, runs.json, corpus_manifest.json)"
-   ],
-   "purpose": "N0 acceptance closure for the CONTRIBUTION-NEXT-PHASE-ROADMAP.md (section N0).",
-   "status": "active"
-  },
-  "_dpsm_work/pairtrusted_impact.py": {
-   "evidence": "PROJECT-STATUS §5;第 3 轮把派生报告加入边界",
-   "expected_exit": "0 = 生成;1 = 数据不足",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料",
-   "kind": "report",
-   "lines": 1137,
-   "outputs": [
-    "pairtrusted_impact_report.json/.txt(已在 .gitignore 声明为派生)"
-   ],
-   "purpose": "P0-C: offline quantification of the PairTrusted / PairCorroborated effect on contribution.",
-   "status": "active"
-  },
-  "_dpsm_work/probe_contrib_struct.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 55,
-   "outputs": [],
-   "purpose": "Structural probe for the contribution-attribution question: what identity/source info does a",
-   "status": "indexed"
-  },
-  "_dpsm_work/probe_join_detail.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 66,
-   "outputs": [],
-   "purpose": "Detail probe: (a) all (talentType,param) pairs in actors, (b) ambiguous ability names -> holders,",
-   "status": "indexed"
-  },
-  "_dpsm_work/probe_recent.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 54,
-   "outputs": [],
-   "purpose": "Summary of recent battles + 1.5.4 channel verification. ASCII stdout; UTF-8 report file.",
-   "status": "indexed"
-  },
-  "_dpsm_work/refactor_final_check.py": {
-   "evidence": "PROJECT-STATUS §4;含 --selftest 篡改对照",
-   "expected_exit": "0 = 无孤儿/无违规;1 = 有 blocks",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "src + tests 源码",
-   "kind": "guard",
-   "lines": 304,
-   "outputs": [
-    "none (read-only)"
-   ],
-   "purpose": "Integrity + consistency check of the refactored source tree -- with REAL blocking (N1).",
-   "status": "active"
-  },
-  "_dpsm_work/repo_manifest.py": {
-   "evidence": "RF0 §5;--verify 语义见 REPO-BOUNDARY.md",
-   "expected_exit": "0 = 无漂移(drift=0);1 = 有漂移",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "仓库文件 + 冻结导出清单",
-   "kind": "guard",
-   "lines": 320,
-   "outputs": [
-    "baseline-manifest.json(--write)"
-   ],
-   "purpose": "RF0: the machine-readable half of the local Git baseline.",
-   "status": "active"
-  },
-  "_dpsm_work/review_contrib_core/audit_contrib_core.py": {
-   "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 590,
-   "outputs": [],
-   "purpose": "Adversarial independent audit of _dpsm_work/contrib (contribution core).",
-   "status": "indexed"
-  },
-  "_dpsm_work/rules_census.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 72,
-   "outputs": [],
-   "purpose": "Per-rule fold-mass census for two battles + the differing units' ability lists.",
-   "status": "indexed"
-  },
-  "_dpsm_work/sample_intake.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 34,
-   "outputs": [],
-   "purpose": "Probe the two newest exports (round 6 intake). Read-only; prints ASCII facts.",
-   "status": "indexed"
-  },
-  "_dpsm_work/status_snapshot.py": {
-   "evidence": "Batch 3 optimization: single-source status snapshot generator with --selftest",
-   "expected_exit": "0 ok / 1 error",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "BuildInfo.cs, DpsMeter.csproj, Contribution.cs, deployed DLL, BehaviorTests, negative_control, exports/",
-   "kind": "cli",
-   "lines": 153,
-   "outputs": [
-    "STATUS-SNAPSHOT.json"
-   ],
-   "purpose": "Generate a single-source machine-readable status snapshot and compact Markdown table directly from repo artifacts.",
-   "status": "active"
-  },
-  "_dpsm_work/tests/il_equiv.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 87,
-   "outputs": [],
-   "purpose": "RF2 evidence: token-independent comparison of two IlDump transcripts.",
-   "status": "indexed"
-  },
-  "_dpsm_work/tests/negative_control.py": {
-   "evidence": "RF7j: entry point / gate invoked by the pipeline and by active scripts (RF7j); purpose from its own docstring",
-   "expected_exit": "0 ok / 1 findings",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "cli",
-   "lines": 1935,
-   "outputs": [
-    "stdout mutation report (no files written)"
-   ],
-   "purpose": "RF1 negative control: the behaviour suite must be able to go RED. See REFACTOR-PLAN section 6.",
-   "status": "active"
-  },
-  "_dpsm_work/tests/rf2_split.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 148,
-   "outputs": [],
-   "purpose": "RF2: mechanical split of src/Aggregator.cs into partial files.",
-   "status": "indexed"
-  },
-  "_dpsm_work/tool_census.py": {
-   "evidence": "第 8 轮 RF7:注册表的机械半",
-   "expected_exit": "0 = 扫描/合并完成",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "仓库源码(不含 obj/bin/acceptance)",
-   "kind": "census",
-   "lines": 236,
-   "outputs": [
-    "tool_registry.json(--seed)"
-   ],
-   "purpose": "RF7 (plan section 12): the MECHANICAL half of the tool registry.",
-   "status": "active"
-  },
-  "_dpsm_work/umima_check.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 50,
-   "outputs": [],
-   "purpose": "What exactly is 海魔の残滓 in comp B, and how does 母なる変異の飛沫 compare?",
-   "status": "indexed"
-  },
-  "_dpsm_work/v150_validate.py": {
-   "evidence": "第 4 轮修掉活目录夹具;1.5.0 通道校验",
-   "expected_exit": "0 = 无问题;1 = 有需人工看的项",
-   "has_selftest": true,
-   "imports_local": [],
-   "in_pipeline": true,
-   "input_versions": "导出语料(批次须 --exports 指向冻结快照)",
-   "kind": "guard",
-   "lines": 504,
-   "outputs": [
-    "--out 报告"
-   ],
-   "purpose": "1.5.0 runtime validation -- one command for the next battle.",
-   "status": "active"
-  },
-  "_dpsm_work/verify_155.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 45,
-   "outputs": [],
-   "purpose": "1.5.5 acceptance: self-applied madness attribution + give-applier hook.",
-   "status": "indexed"
-  },
-  "_dpsm_work/victim_check.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 27,
-   "outputs": [],
-   "purpose": "Control: same enemy set / same front-line structure in the two battles?",
-   "status": "indexed"
-  },
-  "dpsmeter_analyze.py": {
-   "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "kind": "indexed",
-   "lines": 201,
-   "outputs": [],
-   "purpose": "DpsMeter 离线精细分析器",
-   "status": "indexed"
-  },
-  "dpsmeter_contrib.py": {
-   "evidence": "RF7m: read by the active _dpsm_work/check_docs_123.py (it opens the file for CJK damage); nobody runs it and nothing imports it, so it is neither active nor indexed",
-   "expected_exit": "",
-   "has_selftest": false,
-   "imports_local": [],
-   "in_pipeline": false,
-   "input_versions": "",
-   "inputs_of": [
-    "_dpsm_work/check_docs_123.py"
-   ],
-   "kind": "input",
-   "lines": 164,
-   "outputs": [],
-   "purpose": "DpsMeter per-character contribution analyzer (Stage 0, 2026-10-03).",
-   "status": "referenced-input"
+  "_comment": "RF7 tool registry. Mechanical keys are refreshed by tool_census.py --seed; the judgement keys are hand-owned.",
+  "entries": {
+    "_dpsm_work/archive/probes/contrib_recon_155.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 126,
+      "outputs": [],
+      "purpose": "Reconnaissance of a 1.5.5 export for the contribution core (Phase A/B/C).",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/contrib_recon_155b.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 76,
+      "outputs": [],
+      "purpose": "Second recon: rule identity (kind/side/origin/label -> owner) + cancel shape.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/contrib_recon_155c.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 93,
+      "outputs": [],
+      "purpose": "Third recon: attribution correctness checks. ASCII stdout; CJK -> contrib_recon_155c.txt",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/contrib_recon_155d.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 77,
+      "outputs": [],
+      "purpose": "Fourth recon: do holder-owned 'text' folds duplicate the global folds on the same hit?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_1152_probe_151.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 138,
+      "outputs": [],
+      "purpose": "Ad-hoc 1.5.1 first-run diagnosis. ASCII stdout, UTF-8 report.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_1152_residuals_150_vs_151.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 99,
+      "outputs": [],
+      "purpose": "Compare residual structure between the 1.5.0 battle and the 1.5.1 battle, and dump",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_compare.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 75,
+      "outputs": [],
+      "purpose": "1.5.2 vs 1.5.1 export comparison: counting, hitValue, residual structure.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_export_probe.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 42,
+      "outputs": [],
+      "purpose": "1.5.2 real-machine export probe: P2 counting gap, hitValue presence, residual structure.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_gap.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 30,
+      "outputs": [],
+      "purpose": "Where did the 1.5.1 battle's ~166 counted-but-missing damage events go?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_hitvalue.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 51,
+      "outputs": [],
+      "purpose": "What IS the game's calc return? Compare hitValue against our reconstructed theory / power / amount.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_mint.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 15,
+      "outputs": [],
+      "purpose": "Does the event stream start at t=0? Scan recent exports.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_offsets.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 16,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_p0.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 34,
+      "outputs": [],
+      "purpose": "P0: cross-tab residual vs maxAbsorbed (fold depth) on the 1.5.2 real-machine export.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_p0b.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 21,
+      "outputs": [],
+      "purpose": "Same P0 cross-tab on the 1.5.1 export, plus attacker identification of the residual population.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_p2_scan.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 72,
+      "outputs": [],
+      "purpose": "P2 invariant scan: matchExact+matchPair+matchNone == factCoverage.dmg, across export history.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_152live_roster.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 12,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_153_replay.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 45,
+      "outputs": [],
+      "purpose": "OFFLINE REPLAY of what 1.5.3 would report on an ALREADY-RECORDED battle, from the per-hit data alone.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_153live.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 236,
+      "outputs": [],
+      "purpose": "1.5.3 LIVE verification: runs the falsification table of DpsMeter-1.5.3 section 6 on the first",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_contrib_join.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 146,
+      "outputs": [],
+      "purpose": "Feasibility join for per-character contribution: how much of the fold-mass can CURRENT exports",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_mad_2x2.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 38,
+      "outputs": [],
+      "purpose": "Is the missing x1.5 attacker-side (狂気 on the attacker) or victim-side (狂気 on the target)?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_mad_ctrl.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 54,
+      "outputs": [],
+      "purpose": "---- victim madness, controlled by (attacker, skill, enemy-status-set) ----",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_p0_cancel.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 43,
+      "outputs": [],
+      "purpose": "Offline test of the P0 hypothesis: do the CANCELLED granted copies actually stack in the game?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_p0_crit.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 44,
+      "outputs": [],
+      "purpose": "--- corrected P0: modeled exponent vs residual exponent ---",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_p0_data.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 33,
+      "outputs": [],
+      "purpose": "1. what keys does a calc carry?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_p0_data2.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 27,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_p0_x1152.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 31,
+      "outputs": [],
+      "purpose": "aggregate: how often is a \"vs poisoned/burned enemy\" conditional rule present but NOT folded?",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_roster_cmp.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 17,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower1.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 22,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower10.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 29,
+      "outputs": [],
+      "purpose": "Counterfactual: the removed rule [海魔の残滓] grants x1.15 per 毒/火傷 on the enemy.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower2.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 58,
+      "outputs": [],
+      "purpose": "Where does the damage go? Decompose per attacker, then per (attacker, skill) compare",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower3.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 48,
+      "outputs": [],
+      "purpose": "residual distributions",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower4.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 25,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower5.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 42,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower6.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 52,
+      "outputs": [],
+      "purpose": "Collect every distinct 与伤害补正 rule phrase seen in comp2/comp3 of damage events.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower7.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 34,
+      "outputs": [],
+      "purpose": "how often the two key statuses co-occur",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower8.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 23,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/evidence_why_lower9.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 42,
+      "outputs": [],
+      "purpose": "madnessRatio field",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/probe_contrib_struct.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 55,
+      "outputs": [],
+      "purpose": "Structural probe for the contribution-attribution question: what identity/source info does a",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/probe_join_detail.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 66,
+      "outputs": [],
+      "purpose": "Detail probe: (a) all (talentType,param) pairs in actors, (b) ambiguous ability names -> holders,",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive/probes/probe_recent.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 54,
+      "outputs": [],
+      "purpose": "Summary of recent battles + 1.5.4 channel verification. ASCII stdout; UTF-8 report file.",
+      "status": "indexed"
+    },
+    "_dpsm_work/archive_index.py": {
+      "evidence": "RF7d: wired into n0_acceptance (run + selftest); selftest tampers TEMP copies only",
+      "expected_exit": "0 clean / 1 findings",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "none (reads the evidence trees)",
+      "kind": "cli",
+      "lines": 163,
+      "outputs": [
+        "archive-index.json",
+        "ARCHIVE-INDEX.md"
+      ],
+      "purpose": "RF7c: record every historical evidence file (evidence_*/probe_*/review_contrib_core) with size and sha256, and fail when one changes, vanishes or appears unrecorded.",
+      "status": "active"
+    },
+    "_dpsm_work/atkadd_sensitivity.py": {
+      "evidence": "RF7e: nobody imports it, no pipeline entry, and the doc mention is a study reference, not a workflow step",
+      "expected_exit": "",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 909,
+      "outputs": [],
+      "purpose": "atkadd sensitivity study (N4/P1), read-only and offline.",
+      "status": "indexed"
+    },
+    "_dpsm_work/attribution_census.py": {
+      "evidence": "R52: wired into n0_acceptance (--selftest, temp fixtures only); it is the offline half of the evidence-extraction flow",
+      "expected_exit": "0 pass / 1 mismatch or unusable input / 3 no contribution section",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "a battle export with a contribution section (BepInEx/plugins/DpsMeter/exports/battle_*.json)",
+      "kind": "cli",
+      "lines": 533,
+      "outputs": [
+        "attribution_census_report.txt",
+        "--json <path> (reasons, unresolved groups, carrier verdicts)"
+      ],
+      "purpose": "R52: recompute an export's unattributed split with the pinned offline core, diff it field by field against the plugin's own contribution section, and report every unresolved fold group (reason/kind/origin/label/factor/victim) with the loadout-side carrier verdict for the granted channel.",
+      "status": "active"
+    },
+    "_dpsm_work/batch_snapshot.py": {
+      "evidence": "RF7e: named twice in the current docs; it is how batch_inputs/rf0 was made; nobody imports it",
+      "expected_exit": "0 ok / 1 error",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "exports/ (whatever is present at freeze time)",
+      "kind": "cli",
+      "lines": 136,
+      "outputs": [
+        "batch_inputs/<name> (hard-linked snapshot)"
+      ],
+      "purpose": "RF0 section 5.5: freeze ONE batch input list as a hard-linked snapshot, independent of a live game session.",
+      "status": "active"
+    },
+    "_dpsm_work/battle_digest.py": {
+      "evidence": "P1 AI battle digest & manual evaluation CLI with --selftest",
+      "expected_exit": "0 ok / 1 error / 2 manual --eval blocked by missing AI config",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/battle_model.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "exports/battle_*.json + masterdata/*.json",
+      "kind": "cli",
+      "lines": 1785,
+      "outputs": [
+        "BepInEx/plugins/DpsMeter/digests/digest_*.md (optional *_review.md on manual --eval)"
+      ],
+      "purpose": "Compress full battle exports + masterdata into compact AI-ready Markdown digests with dead-talent/multiplier/survival/A-B diff diagnostics and strictly manual --eval.",
+      "status": "active"
+    },
+    "_dpsm_work/battle_model.py": {
+      "evidence": "L1 counterfactual gear/engraving optimizer + L2 30fps Monte Carlo simulator with --selftest",
+      "expected_exit": "0 ok / 1 error",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "exports/battle_*.json + masterdata/*.json (optional inventory/whatif JSON)",
+      "kind": "cli",
+      "lines": 3060,
+      "outputs": [
+        "BepInEx/plugins/DpsMeter/models/model_*.md",
+        "BepInEx/plugins/DpsMeter/models/model_*.json"
+      ],
+      "purpose": "DpsMeter Offline Battle Modeler: L1 Counterfactual Optimizer + L2 Monte Carlo Simulator.",
+      "status": "active"
+    },
+    "_dpsm_work/battle_select.py": {
+      "evidence": "R56: wired into n0_acceptance (--selftest, synthetic exports in a temp dir); it is the offline half of the battle-reference feature",
+      "expected_exit": "0 resolved / 2 missing / 3 ambiguous-or-conflict / 4 content changed / 5 unfinished sample / 6 usage",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "battle exports under BepInEx/plugins/DpsMeter/exports (battle_*.json); a selection file written by this tool",
+      "kind": "cli",
+      "lines": 590,
+      "outputs": [
+        "selection.json (--out; id/revision/hash/path/quest/state/order)",
+        "compare reports via contrib.compare"
+      ],
+      "purpose": "R56 (plan section 7): turn a copied battle reference (full id, launch+sequence, or legacy:<sha256>) into an EXPLICIT list of files, refuse missing/ambiguous/conflicting inputs instead of comparing a partial set, and re-check every content hash before handing the absolute paths to contrib.compare.",
+      "status": "active"
+    },
+    "_dpsm_work/budget_census.py": {
+      "evidence": "第 4 轮把自测夹具从活目录改为 --exports",
+      "expected_exit": "0 = 普查/自测通过;1 = 自测红或有预算异常",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料(批次须 --exports 指向冻结快照)",
+      "kind": "census",
+      "lines": 401,
+      "outputs": [
+        "BUDGET-CENSUS.md/.json 或 --out"
+      ],
+      "purpose": "N6 budget & residual census (read-only over the export corpus).",
+      "status": "active"
+    },
+    "_dpsm_work/build_release.py": {
+      "evidence": "Batch 2 optimization: reproducible Release zip packaging with SHA256SUMS and --selftest",
+      "expected_exit": "0 ok / 1 build or version mismatch",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "src/BuildInfo.cs, src/DpsMeter.csproj, bin/Release/DpsMeter.dll",
+      "kind": "cli",
+      "lines": 151,
+      "outputs": [
+        "releases/DpsMeter-v<ver>.zip"
+      ],
+      "purpose": "Build, test and package a clean DpsMeter release zip with SHA256SUMS and player-preset config.",
+      "status": "active"
+    },
+    "_dpsm_work/check_contribution_layout.py": {
+      "evidence": "PROJECT-STATUS §4;RF1 起进入验收流水线",
+      "expected_exit": "0 = 布局合规;1 = 有布局回归",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料(冻结快照)",
+      "kind": "guard",
+      "lines": 450,
+      "outputs": [
+        "none (read-only over exports)"
+      ],
+      "purpose": "Contribution table LAYOUT guard (added with 1.7.7).",
+      "status": "active"
+    },
+    "_dpsm_work/check_doc_convergence.py": {
+      "evidence": "PROJECT-STATUS §5(P1-B);第 4 轮把自测夹具改成 --applicability/--exports",
+      "expected_exit": "0 = 无矛盾(0/11);1 = 有 R1–R11 违规",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "当前文档集 + applicability.json + 冻结导出",
+      "kind": "guard",
+      "lines": 457,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "P1-B acceptance guard: the five main documents must not contradict the repository.",
+      "status": "active"
+    },
+    "_dpsm_work/check_docs_123.py": {
+      "evidence": "PROJECT-STATUS §4(docs123)",
+      "expected_exit": "0 = 文档集干净;1 = 混入损坏标记或缺文件",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "当前 41 份文档",
+      "kind": "guard",
+      "lines": 270,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Encoding guard for the CURRENT doc set (2026-10-03 cleanup; extended 2026-10-04 round 6).",
+      "status": "active"
+    },
+    "_dpsm_work/check_export_schema.py": {
+      "evidence": "PROJECT-STATUS §4(逐文件钉住 schema)",
+      "expected_exit": "0 = schema 合规;1 = schema 违规",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "guard",
+      "lines": 2968,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "DpsMeter export schema checker + coverage reporter  (1.5.2)",
+      "status": "active"
+    },
+    "_dpsm_work/check_extract_contract.py": {
+      "evidence": "R52: wired into n0_acceptance (verify + --selftest, temp copies only); it exists because the bundle's writer and verifier could otherwise drift until somebody produces a real bundle, which needs the game",
+      "expected_exit": "0 contract holds / 1 a key, file name or schema constant disagrees",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "src/Diagnostics/EvidenceExtractor.cs + extract_verify.py (the two halves of the bundle contract)",
+      "kind": "cli",
+      "lines": 224,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "R52: check that the evidence bundle's WRITER (C#) and its CHECKER (Python) still agree -- the manifest/census schema constants and the checksum algorithm name on both sides, every JSON key the verifier reads exists as an emitted literal, and the three file names the verifier requires are produced; the selftest tampers temp copies on either side.",
+      "status": "active"
+    },
+    "_dpsm_work/check_fact_signature.py": {
+      "evidence": "PROJECT-STATUS §4",
+      "expected_exit": "0 = 无异常;1 = 有事实签名异常",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "guard",
+      "lines": 471,
+      "outputs": [
+        "--outdir 下的报告"
+      ],
+      "purpose": "FACT signature replay -- offline, BEFORE the next battle.",
+      "status": "active"
+    },
+    "_dpsm_work/check_given_fold_coupling.py": {
+      "evidence": "PROJECT-STATUS §4",
+      "expected_exit": "0 = 取消语义自洽;1 = 有耦合回归",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "guard",
+      "lines": 293,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Guard (1.7.9): the General/GivenTalent switch must drive BOTH halves of the granted-talent rule.",
+      "status": "active"
+    },
+    "_dpsm_work/check_live_log.py": {
+      "evidence": "第 1 轮修掉 ±0.5 取整误报",
+      "expected_exit": "0 = 无矛盾;1 = 面板/live 帧与导出不一致",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "BepInEx/config/dpsmeter_runtime.log + 导出",
+      "kind": "guard",
+      "lines": 523,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Live-log acceptance gate (1.7.9): the MACHINE's own log against the exports it wrote.",
+      "status": "active"
+    },
+    "_dpsm_work/check_p2a_summary_and_lastbattle.py": {
+      "evidence": "PROJECT-STATUS §4(P2-A)",
+      "expected_exit": "0 = 摘要/上一场自洽;1 = 回归",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "guard",
+      "lines": 194,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "P2-A offline guard: (6) the finished-battle summary carries the unattributed pool,",
+      "status": "active"
+    },
+    "_dpsm_work/check_tool_registry.py": {
+      "evidence": "第 8 轮 RF7:注册表守卫",
+      "expected_exit": "0 = 注册表与现实一致;1 = A–F 任一失败或自测红",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/tool_census.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "tool_registry.json + 验收流水线 + 源码",
+      "kind": "guard",
+      "lines": 376,
+      "outputs": [
+        "TOOL-REGISTRY.md(--write)"
+      ],
+      "purpose": "RF7 (plan section 12): the tool registry guard.",
+      "status": "active"
+    },
+    "_dpsm_work/compare_comps.py": {
+      "evidence": "RF7e: nobody imports it, no pipeline entry, and the only doc mention is a historical 1.5.4 reference",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 54,
+      "outputs": [],
+      "purpose": "Compare the 1.5.4 real battles: totals, boss HP, madness uptime, per-character output.",
+      "status": "indexed"
+    },
+    "_dpsm_work/comparison_eligibility.py": {
+      "evidence": "PROJECT-STATUS §5(可比性)",
+      "expected_exit": "0 = 计算完成;1 = 无可比数据",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料 + 版本/口径规则",
+      "kind": "census",
+      "lines": 664,
+      "outputs": [
+        "--out 指定的报告"
+      ],
+      "purpose": "ComparisonEligibility -- the N1 admission contract (CONTRIBUTION-NEXT-PHASE-ROADMAP.md section N1).",
+      "status": "active"
+    },
+    "_dpsm_work/contrib/__init__.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 14,
+      "outputs": [],
+      "purpose": "Contribution analysis core (Stage B, 2026-10-03).",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/aggregate.py": {
+      "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py, _dpsm_work/contrib/report_json.py); no live script imports, names or runs it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 332,
+      "outputs": [],
+      "purpose": "Log-share split and aggregation. Implements dictionary sections 2 and 4.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/attribution.py": {
+      "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 130,
+      "outputs": [],
+      "purpose": "fold -> rule owner. Implements the ladder of dictionary section 4.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/compare.py": {
+      "evidence": "contrib;含 --selftest",
+      "expected_exit": "0 = 通过;1 = 有差异/自测失败",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/comparison_eligibility.py",
+        "_dpsm_work/identity_map.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "两份导出/基线",
+      "kind": "census",
+      "lines": 655,
+      "outputs": [
+        "--out 报告"
+      ],
+      "purpose": "Cross-battle comparison 2.0 (roadmap N2).",
+      "status": "active"
+    },
+    "_dpsm_work/contrib/crosscheck.py": {
+      "evidence": "contrib;批内交叉校验",
+      "expected_exit": "0 = 通过;1 = 有断言失败",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "gate",
+      "lines": 543,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Phase E acceptance: cross-implementation check (plugin contribution vs offline core).",
+      "status": "active"
+    },
+    "_dpsm_work/contrib/legacy_diff.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 110,
+      "outputs": [],
+      "purpose": "Regression evidence: does the new core reproduce the legacy Stage-0 table?",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/loader.py": {
+      "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 81,
+      "outputs": [],
+      "purpose": "Export JSON -> typed data. No attribution, no math beyond indexing.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/model.py": {
+      "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 205,
+      "outputs": [],
+      "purpose": "Data model for the contribution core. Pure data, no I/O, no business logic.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/phase_e_dryrun.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [
+        "_dpsm_work/check_export_schema.py"
+      ],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 123,
+      "outputs": [],
+      "purpose": "Phase E dry run: would the acceptance gates accept a real contribution section?",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/report_json.py": {
+      "evidence": "RF7l: no live caller -- every live mention is a comment, a docstring or a list entry, not a call; not in the pipeline, not an input of an active gate",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 206,
+      "outputs": [],
+      "purpose": "Contribution JSON draft (schemaVersion 0.1-draft). Not part of the plugin export.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/report_text.py": {
+      "evidence": "RF7m: read by the active _dpsm_work/check_docs_123.py (it opens the file for CJK damage); nobody runs it and nothing imports it, so it is neither active nor indexed",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "inputs_of": [
+        "_dpsm_work/check_docs_123.py"
+      ],
+      "kind": "input",
+      "lines": 211,
+      "outputs": [],
+      "purpose": "Text reports: the full v1 report and the legacy (Stage 0) compatible table.",
+      "status": "referenced-input"
+    },
+    "_dpsm_work/contrib/rule115_census.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 166,
+      "outputs": [],
+      "purpose": "Phase G item 1 (offline, GO per REVIEW-phaseG-recon): the 1.15 census.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/run.py": {
+      "evidence": "RF7k: the only namers are themselves dead (_dpsm_work/contrib/__init__.py); no live script imports, names or runs it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 133,
+      "outputs": [],
+      "purpose": "CLI: python -m contrib.run [export.json] [--team 1] [--legacy]",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/tests/__init__.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 1,
+      "outputs": [],
+      "purpose": "",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/tests/test_gate.py": {
+      "evidence": "contrib/tests;第 1 轮修过夹具选择",
+      "expected_exit": "0 = 通过;1 = 有断言失败",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "导出语料(跳过 quest 9999)",
+      "kind": "gate",
+      "lines": 483,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "P0-A gate regression: prove the fixed gates now cave in where they used to exit 0.",
+      "status": "active"
+    },
+    "_dpsm_work/contrib/tests/test_golden_155.py": {
+      "evidence": "RF7l: no live caller -- every live mention is a comment, a docstring or a list entry, not a call; not in the pipeline, not an input of an active gate",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 145,
+      "outputs": [],
+      "purpose": "Golden test on the real 1.5.5 export: pins every number the project publishes.",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/tests/test_samples.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 217,
+      "outputs": [],
+      "purpose": "Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6).",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib/validate.py": {
+      "evidence": "RF7n: the only n0_acceptance.py mention is a COMMENT about v150_validate.py (not a RUN entry); its live namers are comments/docstrings too, so no live caller exists",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [
+        "_dpsm_work/contribution_gate.py"
+      ],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 256,
+      "outputs": [],
+      "purpose": "Identity, accounting and coverage checks (dictionary section 9).",
+      "status": "indexed"
+    },
+    "_dpsm_work/contrib_gap_dealt.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 35,
+      "outputs": [],
+      "purpose": "Pin down the totals.dealt vs per-event-sum gap (HANDOFF todo 4).",
+      "status": "indexed"
+    },
+    "_dpsm_work/contribution_applicability.py": {
+      "evidence": "check_doc_convergence 的输入;PROJECT-STATUS §5",
+      "expected_exit": "0 = 生成;1 = 语料不足",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "census",
+      "lines": 832,
+      "outputs": [
+        "applicability.json(--out)"
+      ],
+      "purpose": "P0-D: task applicability scanner for DpsMeter battle exports.",
+      "status": "active"
+    },
+    "_dpsm_work/contribution_gate.py": {
+      "evidence": "RF7i: imported by the active _dpsm_work/check_live_log.py, so it is inside the liveness closure; purpose from its own docstring",
+      "expected_exit": "0 ok / 1 findings",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "cli",
+      "lines": 505,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Contribution validation GATE: one status vocabulary and one exit-code contract.",
+      "status": "active"
+    },
+    "_dpsm_work/decision_report.py": {
+      "evidence": "PROJECT-STATUS §5",
+      "expected_exit": "0 = 生成;1 = 数据不足",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/identity_map.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "report",
+      "lines": 551,
+      "outputs": [
+        "--out 报告(MD/JSON)"
+      ],
+      "purpose": "N5 decision report: from the audited comparison layer to a decision (roadmap N5).",
+      "status": "active"
+    },
+    "_dpsm_work/deploy.py": {
+      "evidence": "Batch 2 optimization: safe deploy helper enforcing AGENTS.md section 5 without copying exports/",
+      "expected_exit": "0 deployed or dry-run ok / 1 blocked",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "src/bin/Release/DpsMeter.dll, BepInEx/plugins/DpsMeter/DpsMeter.dll",
+      "kind": "cli",
+      "lines": 268,
+      "outputs": [
+        "deploy-backup/pre-<tag>-<sha8>/ (DLL + cfg only)"
+      ],
+      "purpose": "Safely deploy DpsMeter.dll: check game not running, back up only DLL+cfg, verify SHA256 and crash anchors.",
+      "status": "active"
+    },
+    "_dpsm_work/dpsm_core/__init__.py": {
+      "status": "active",
+      "in_pipeline": false,
+      "kind": "library",
+      "purpose": "Shared stdlib-only core package exports for battle_digest and battle_model",
+      "expected_exit": "import-only library (no standalone CLI)",
+      "outputs": "none (imported by battle_digest.py and battle_model.py)"
+    },
+    "_dpsm_work/dpsm_core/attribution.py": {
+      "status": "active",
+      "in_pipeline": false,
+      "kind": "library",
+      "purpose": "Exact 1-to-1 same-frame net heal-reversal damage pairing and Markdown summary formatter",
+      "expected_exit": "import-only library (no standalone CLI)",
+      "outputs": "none (imported by battle_digest.py and battle_model.py)"
+    },
+    "_dpsm_work/dpsm_core/fmt.py": {
+      "status": "active",
+      "in_pipeline": false,
+      "kind": "library",
+      "purpose": "Shared number formatting and Wilson 95% CI helpers",
+      "expected_exit": "import-only library (no standalone CLI)",
+      "outputs": "none (imported by battle_digest.py and battle_model.py)"
+    },
+    "_dpsm_work/dpsm_core/masterdata.py": {
+      "status": "active",
+      "in_pipeline": false,
+      "kind": "library",
+      "purpose": "Shared read-only masterdata row loader and over_skill/engraving helpers",
+      "expected_exit": "import-only library (no standalone CLI)",
+      "outputs": "none (imported by battle_digest.py and battle_model.py)"
+    },
+    "_dpsm_work/extract_verify.py": {
+      "evidence": "R52: wired into n0_acceptance (--selftest, synthetic bundles in a temp dir); it is the checker of the flow's own output",
+      "expected_exit": "0 pass (warnings allowed) / 1 mismatch or corruption / 3 a required file is absent",
+      "has_selftest": true,
+      "imports_local": [
+        "_dpsm_work/attribution_census.py"
+      ],
+      "in_pipeline": true,
+      "input_versions": "one evidence bundle written by the plugin under BepInEx/plugins/DpsMeter/extract/extract_*/",
+      "kind": "cli",
+      "lines": 411,
+      "outputs": [
+        "extract_verify_report.txt"
+      ],
+      "purpose": "R52: verify one evidence bundle -- every manifest checksum and size, the manifest's census summary against the census file, the census file against an independent recomputation of the bundle's own battle.json, and the carrier verdicts against the same recomputation; report whether the deployed assembly still matches the one the bundle names.",
+      "status": "active"
+    },
+    "_dpsm_work/identity_map.py": {
+      "evidence": "RF7i: imported by the active _dpsm_work/contrib/compare.py, so it is inside the liveness closure; purpose from its own docstring",
+      "expected_exit": "0 ok / 1 findings",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "cli",
+      "lines": 1314,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "N3 / P1 stage-1 offline cross-battle identity mapping (read-only).",
+      "status": "active"
+    },
+    "_dpsm_work/madness_owner_check.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 32,
+      "outputs": [],
+      "purpose": "Who is mad on OUR side, and are the guest-unreadable hook rows that same unit (self-application)?",
+      "status": "indexed"
+    },
+    "_dpsm_work/n0_acceptance.py": {
+      "evidence": "RF7j: entry point / gate invoked by the pipeline and by active scripts (RF7j); purpose from its own docstring",
+      "expected_exit": "0 ok / 1 findings",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "cli",
+      "lines": 754,
+      "outputs": [
+        "acceptance archive under --out (RESULTS.md, runs.json, corpus_manifest.json)"
+      ],
+      "purpose": "N0 acceptance closure for the CONTRIBUTION-NEXT-PHASE-ROADMAP.md (section N0).",
+      "status": "active"
+    },
+    "_dpsm_work/pairtrusted_impact.py": {
+      "evidence": "PROJECT-STATUS §5;第 3 轮把派生报告加入边界",
+      "expected_exit": "0 = 生成;1 = 数据不足",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料",
+      "kind": "report",
+      "lines": 1137,
+      "outputs": [
+        "pairtrusted_impact_report.json/.txt(已在 .gitignore 声明为派生)"
+      ],
+      "purpose": "P0-C: offline quantification of the PairTrusted / PairCorroborated effect on contribution.",
+      "status": "active"
+    },
+    "_dpsm_work/refactor_final_check.py": {
+      "evidence": "PROJECT-STATUS §4;含 --selftest 篡改对照",
+      "expected_exit": "0 = 无孤儿/无违规;1 = 有 blocks",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "src + tests 源码",
+      "kind": "guard",
+      "lines": 304,
+      "outputs": [
+        "none (read-only)"
+      ],
+      "purpose": "Integrity + consistency check of the refactored source tree -- with REAL blocking (N1).",
+      "status": "active"
+    },
+    "_dpsm_work/repo_manifest.py": {
+      "evidence": "RF0 §5;--verify 语义见 REPO-BOUNDARY.md",
+      "expected_exit": "0 = 无漂移(drift=0);1 = 有漂移",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "仓库文件 + 冻结导出清单",
+      "kind": "guard",
+      "lines": 320,
+      "outputs": [
+        "baseline-manifest.json(--write)"
+      ],
+      "purpose": "RF0: the machine-readable half of the local Git baseline.",
+      "status": "active"
+    },
+    "_dpsm_work/review_contrib_core/audit_contrib_core.py": {
+      "evidence": "RF7b: no pipeline entry, nobody imports it, and the current document set never names it",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 590,
+      "outputs": [],
+      "purpose": "Adversarial independent audit of _dpsm_work/contrib (contribution core).",
+      "status": "indexed"
+    },
+    "_dpsm_work/rules_census.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 72,
+      "outputs": [],
+      "purpose": "Per-rule fold-mass census for two battles + the differing units' ability lists.",
+      "status": "indexed"
+    },
+    "_dpsm_work/sample_intake.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 34,
+      "outputs": [],
+      "purpose": "Probe the two newest exports (round 6 intake). Read-only; prints ASCII facts.",
+      "status": "indexed"
+    },
+    "_dpsm_work/status_snapshot.py": {
+      "evidence": "Batch 3 optimization: single-source status snapshot generator with --selftest",
+      "expected_exit": "0 ok / 1 error",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "BuildInfo.cs, DpsMeter.csproj, Contribution.cs, deployed DLL, BehaviorTests, negative_control, exports/",
+      "kind": "cli",
+      "lines": 153,
+      "outputs": [
+        "STATUS-SNAPSHOT.json"
+      ],
+      "purpose": "Generate a single-source machine-readable status snapshot and compact Markdown table directly from repo artifacts.",
+      "status": "active"
+    },
+    "_dpsm_work/tests/il_equiv.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 87,
+      "outputs": [],
+      "purpose": "RF2 evidence: token-independent comparison of two IlDump transcripts.",
+      "status": "indexed"
+    },
+    "_dpsm_work/tests/negative_control.py": {
+      "evidence": "RF7j: entry point / gate invoked by the pipeline and by active scripts (RF7j); purpose from its own docstring",
+      "expected_exit": "0 ok / 1 findings",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "cli",
+      "lines": 1935,
+      "outputs": [
+        "stdout mutation report (no files written)"
+      ],
+      "purpose": "RF1 negative control: the behaviour suite must be able to go RED. See REFACTOR-PLAN section 6.",
+      "status": "active"
+    },
+    "_dpsm_work/tests/rf2_split.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 148,
+      "outputs": [],
+      "purpose": "RF2: mechanical split of src/Aggregator.cs into partial files.",
+      "status": "indexed"
+    },
+    "_dpsm_work/tool_census.py": {
+      "evidence": "第 8 轮 RF7:注册表的机械半",
+      "expected_exit": "0 = 扫描/合并完成",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "仓库源码(不含 obj/bin/acceptance)",
+      "kind": "census",
+      "lines": 236,
+      "outputs": [
+        "tool_registry.json(--seed)"
+      ],
+      "purpose": "RF7 (plan section 12): the MECHANICAL half of the tool registry.",
+      "status": "active"
+    },
+    "_dpsm_work/umima_check.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 50,
+      "outputs": [],
+      "purpose": "What exactly is 海魔の残滓 in comp B, and how does 母なる変異の飛沫 compare?",
+      "status": "indexed"
+    },
+    "_dpsm_work/v150_validate.py": {
+      "evidence": "第 4 轮修掉活目录夹具;1.5.0 通道校验",
+      "expected_exit": "0 = 无问题;1 = 有需人工看的项",
+      "has_selftest": true,
+      "imports_local": [],
+      "in_pipeline": true,
+      "input_versions": "导出语料(批次须 --exports 指向冻结快照)",
+      "kind": "guard",
+      "lines": 504,
+      "outputs": [
+        "--out 报告"
+      ],
+      "purpose": "1.5.0 runtime validation -- one command for the next battle.",
+      "status": "active"
+    },
+    "_dpsm_work/verify_155.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 45,
+      "outputs": [],
+      "purpose": "1.5.5 acceptance: self-applied madness attribution + give-applier hook.",
+      "status": "indexed"
+    },
+    "_dpsm_work/victim_check.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 27,
+      "outputs": [],
+      "purpose": "Control: same enemy set / same front-line structure in the two battles?",
+      "status": "indexed"
+    },
+    "dpsmeter_analyze.py": {
+      "evidence": "RF7h: nobody imports it, nobody names it in source text, and it is not in the pipeline",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "kind": "indexed",
+      "lines": 201,
+      "outputs": [],
+      "purpose": "DpsMeter 离线精细分析器",
+      "status": "indexed"
+    },
+    "dpsmeter_contrib.py": {
+      "evidence": "RF7m: read by the active _dpsm_work/check_docs_123.py (it opens the file for CJK damage); nobody runs it and nothing imports it, so it is neither active nor indexed",
+      "expected_exit": "",
+      "has_selftest": false,
+      "imports_local": [],
+      "in_pipeline": false,
+      "input_versions": "",
+      "inputs_of": [
+        "_dpsm_work/check_docs_123.py"
+      ],
+      "kind": "input",
+      "lines": 164,
+      "outputs": [],
+      "purpose": "DpsMeter per-character contribution analyzer (Stage 0, 2026-10-03).",
+      "status": "referenced-input"
+    }
+  },
+  "pins": {
+    "unclassified_max": 0
   }
- },
- "pins": {
-  "unclassified_max": 0
- }
 }

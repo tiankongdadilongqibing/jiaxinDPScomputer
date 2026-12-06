@@ -132,3 +132,5 @@ PASS REJECTS a 1.1 actor whose friendlyHits exceed its hits caught=1  [contribut
 PASS REJECTS a 1.2 section whose actor hits do not sum to the ledger caught=1  [contribution actor hits sum(9) != damageLedger.analyzableHits(4) [schema 1.2]]
 PASS REJECTS a 1.2 section whose directDamage does not sum to analyzableDealt caught=1  [contribution actor directDamage sum(999) != coverage.analyzableDealt(400) [schema 1.2]]
 PASS accepts a 1.1 actor whose directDamage the old formula cannot close caught=0
+PASS accepts a well-formed optional enemyShieldTrace      caught=0
+PASS REJECTS a malformed enemyShieldTrace missing required keys caught=5  [enemyShieldTrace.activeIntervalMs missing; enemyShieldTrace.idleIntervalMs missing; enemyShieldTrace.units missing]

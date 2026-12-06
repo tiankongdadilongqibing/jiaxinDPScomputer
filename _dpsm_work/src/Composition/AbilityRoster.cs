@@ -454,6 +454,22 @@ internal static class AbilityRoster
 		catch (Exception ex) { Note("TakeTuple", ex); }
 	}
 
+	/// <summary>1.7.66 (P0-A.1): snapshot the ability roster on first sight while the unit's live
+	/// <see cref="BattleObject"/> is still alive. Enemies (especially PvP Player units) that die before
+	/// battle end otherwise lose their live object before finalize/export runs, leaving `abilities: []`.
+	/// Scoped to allies plus PvP Player / Boss / Citadel units so PvE mob waves (`Kind == "E"`) pay zero cost.</summary>
+	internal static void TryEagerSnapshot(ActorStats a, BattleObject bo)
+	{
+		try
+		{
+			if (a == null || a.Roster != null || GameRef.IsNull(bo)) return;
+			if (Plugin.CfgAbilityRoster != null && !Plugin.CfgAbilityRoster.Value) return;
+			if (!CharacterInfo.IsAllyTeam(a.Team) && a.Kind != "P" && a.Kind != "Boss" && a.Kind != "C") return;
+			Of(a, bo);
+		}
+		catch (Exception ex) { Note("TryEagerSnapshot", ex); }
+	}
+
 	/// <summary>Build (once) and return the roster of <paramref name="bo"/>, cached on
 	/// <paramref name="a"/>. Returns an empty list -- never null -- when nothing could be read.</summary>
 	internal static List<RosterAbility> Of(ActorStats a, BattleObject bo)

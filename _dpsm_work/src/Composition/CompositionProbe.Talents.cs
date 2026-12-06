@@ -431,7 +431,7 @@ public static partial class CompositionProbe
 	/// </summary>
 	internal static bool GivenFoldApplies(bool enabled, double gv) => enabled && gv != 1.0;
 
-	internal static double GivenTalentDamage(BattleObject bo, int wantType, out int count, out int applied, out string text, FoldContext ctx = null, bool measure = true, bool applyToChain = true)
+	internal static double GivenTalentDamage(BattleObject bo, int wantType, out int count, out int applied, out string text, FoldContext ctx = null, bool measure = true, bool applyToChain = true, int hitType = -1)
 	{
 		count = -1;
 		applied = 0;
@@ -507,6 +507,14 @@ public static partial class CompositionProbe
 						}
 						catch { if (measure) GivenCondErrors++; }
 						if (!GivenConditionPolicy.Applies(holds))
+						{
+							if (measure) GivenCondSkipped++;
+							continue;
+						}
+						// 1.7.66 (P0-A.2): `t.m_triggerCondition` only holds the grant trigger (e.g. GiveTalent(1)),
+						// while per-hit activation gates (e.g. IsMagicAttack=8 and Limit=5 on 幻影都市カルコサ) live
+						// on `td.m_talentAction.m_activateCondition`. Fail-open on any unreadable/inverted/OR clause.
+						if (!GivenActivateAllows(t, td, hitType, measure))
 						{
 							if (measure) GivenCondSkipped++;
 							continue;
@@ -668,6 +676,112 @@ public static partial class CompositionProbe
 		if (s == null) s = "";
 		if (ptr != 0 && _givenCondCache.Count < 256) _givenCondCache[ptr] = s;
 		return s;
+	}
+
+	/// <summary>1.7.66 (P0-A.2): evaluate per-hit activation gates on <c>td.m_talentAction.m_activateCondition</c>
+	/// (<c>CheckLimit(td)</c> charge cap + <c>IsPhysicalAttack/IsMagicAttack/IsIgnoreAttack</c> clauses, falling back
+	/// to <c>t.m_abilityTalent.activeData</c> when <c>ac.m_data</c> is empty). Fail-open on unreadable/inverted/OR clauses.</summary>
+	private static bool GivenActivateAllows(Talent t, TalentData td, int hitType, bool measure)
+	{
+		try
+		{
+			InvokingCondition ac = null;
+			try
+			{
+				var act = td.m_talentAction;
+				if (act != null) ac = act.m_activateCondition;
+			}
+			catch { if (measure) GivenCondErrors++; }
+
+			if (ac != null)
+			{
+				bool? limOk = null;
+				try { limOk = ac.CheckLimit(td); }
+				catch { if (measure) GivenCondErrors++; }
+				if (!GivenConditionPolicy.WithinChargeLimit(limOk)) return false;
+			}
+
+			if (hitType < 0) return true;
+
+			bool checkedList = false;
+			try
+			{
+				var data = (ac != null) ? ac.m_data : null;
+				if (data != null && data.Count > 0)
+				{
+					checkedList = true;
+					if (!TriggersMatchHitType(data, hitType)) return false;
+				}
+			}
+			catch { if (measure) GivenCondErrors++; }
+
+			if (!checkedList)
+			{
+				try
+				{
+					var at = t.m_abilityTalent;
+					var arr = (at != null) ? at.activeData : null;
+					if (arr != null && arr.Length > 0 && !TriggersMatchHitType(arr, hitType)) return false;
+				}
+				catch { if (measure) GivenCondErrors++; }
+			}
+		}
+		catch { if (measure) GivenCondErrors++; }
+		return true;
+	}
+
+	private static bool TriggerHasComplexOption(Rog.MasterData.AbilityTrigger trig)
+	{
+		try
+		{
+			var opts = trig.option;
+			if (opts == null || opts.Count == 0) return false;
+			string inv = null, orOpt = null;
+			try { inv = Rog.MasterData.AbilityTrigger.OptionTypeString_Inversion; } catch { }
+			try { orOpt = Rog.MasterData.AbilityTrigger.OptionTypeString_Or; } catch { }
+			int cap = opts.Count < 6 ? opts.Count : 6;
+			for (int i = 0; i < cap; i++)
+			{
+				string o = opts[i];
+				if (string.IsNullOrEmpty(o)) continue;
+				if ((!string.IsNullOrEmpty(inv) && o == inv) || (!string.IsNullOrEmpty(orOpt) && o == orOpt))
+					return true;
+			}
+		}
+		catch { return true; } // fail-open if options unreadable
+		return false;
+	}
+
+	private static bool TriggersMatchHitType(Il2CppSystem.Collections.Generic.List<Rog.MasterData.AbilityTrigger> list, int hitType)
+	{
+		bool mismatch = false;
+		int cap = list.Count < 8 ? list.Count : 8;
+		for (int i = 0; i < cap; i++)
+		{
+			var trig = list[i];
+			if (trig == null) continue;
+			if (TriggerHasComplexOption(trig)) return true; // fail-open on Inversion / Or
+			int ct = -1;
+			try { ct = (int)trig.type; } catch { continue; }
+			if (!GivenConditionPolicy.MatchesHitType(ct, hitType)) mismatch = true;
+		}
+		return !mismatch;
+	}
+
+	private static bool TriggersMatchHitType(Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Rog.MasterData.AbilityTrigger> arr, int hitType)
+	{
+		bool mismatch = false;
+		int cap = arr.Length < 8 ? arr.Length : 8;
+		for (int i = 0; i < cap; i++)
+		{
+			var trig = arr[i];
+			if (trig == null) continue;
+			if (TriggerHasComplexOption(trig)) return true; // fail-open on Inversion / Or
+			int ct = -1;
+			try { ct = (int)trig.type; } catch { continue; }
+			if (!GivenConditionPolicy.MatchesHitType(ct, hitType)) mismatch = true;
+		}
+		return !mismatch;
 	}
 
 	// ---- self-report: every read either succeeds or is counted, never swallowed ----

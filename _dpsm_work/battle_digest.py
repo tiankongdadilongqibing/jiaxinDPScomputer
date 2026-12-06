@@ -41,11 +41,21 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 REPO = os.path.dirname(ROOT)
 EXPORTS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "exports")
 MASTERDATA_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "masterdata")
 DIGESTS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "digests")
 AI_CONFIG_PATH = os.path.join(REPO, "BepInEx", "config", "dpsmeter_ai.local.json")
+
+from dpsm_core import (
+    compute_heal_reversal_net as _compute_heal_reversal_net,
+    fmt_num as _fmt_num,
+    format_reversal_net_summary as _format_reversal_net_summary,
+    is_auto_over_skill as _core_is_auto_over_skill,
+    read_master_rows as _core_read_master_rows,
+)
 
 SLOT_PRIORITY = {
     "神器": 1,
@@ -102,19 +112,7 @@ class MasterLookup:
         self._load_all()
 
     def _read_rows(self, name):
-        path = os.path.join(self.master_dir, name + ".json")
-        if not os.path.isfile(path):
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                obj = json.load(f)
-            rows = obj.get("rows") if isinstance(obj, dict) else None
-            if isinstance(rows, list):
-                self.loaded_tables.append(name)
-                return rows
-        except Exception:
-            pass
-        return []
+        return _core_read_master_rows(self.master_dir, name, loaded_list=self.loaded_tables)
 
     def _load_all(self):
         if not self.master_dir or not os.path.isdir(self.master_dir):
@@ -165,12 +163,7 @@ class MasterLookup:
                 self.over_skills_by_name[nm] = r
 
     def is_auto_over_skill(self, skill_id=None, skill_name="", desc=""):
-        row = self.over_skills.get(skill_id) if isinstance(skill_id, int) else None
-        if row is None and skill_name:
-            row = self.over_skills_by_name.get(str(skill_name).strip())
-        if row is not None:
-            return bool(row.get("autoActivate"))
-        return "自動で発動" in str(desc or "")
+        return _core_is_auto_over_skill(self.over_skills, self.over_skills_by_name, skill_id, skill_name, desc)
 
     def is_main_engraving(self, ab):
         if not isinstance(ab, dict):
@@ -434,17 +427,6 @@ def find_previous_battle(current_paths, quest, exports_dir, min_duration=1.0):
 # ---------------------------------------------------------------------------
 # Deterministic analytics over one export (or a merged multi-wave run)
 # ---------------------------------------------------------------------------
-
-def _fmt_num(v):
-    if v is None:
-        return "-"
-    av = abs(v)
-    if av >= 100_000_000:
-        return f"{v / 100_000_000:.2f}亿"
-    if av >= 10_000:
-        return f"{v / 10_000:.1f}万"
-    return f"{int(round(v)):,}"
-
 
 def _fmt_pct(num, den):
     if not den:
@@ -1332,89 +1314,9 @@ def analyze_single(path, data, master):
                     vname = ev.get("victim") or (actor_by_key.get(ev.get("vicKey")) or {}).get("name") or f"#{ev.get('vicKey')}"
                     vic_ht_totals[vname][bk] += amt
 
-    # Exact 1-to-1 same-frame paired net heal-reversal damage contribution (subtracts forced/in-reversal landed heals)
-    heals_by_vic = collections.defaultdict(list)
-    for ev in events:
-        if ev.get("type") == "heal":
-            heals_by_vic[ev.get("vicKey")].append([
-                float(ev.get("t") or 0.0),
-                float(ev.get("amount") or 0.0),
-                float(ev.get("nominal") or ev.get("amount") or 0.0),
-                ev.get("atkKey"),
-                False,
-            ])
-    rev_net_by_team = {
-        tm: {
-            "hits": 0,
-            "grossRevDmg": 0.0,
-            "inRevHealLanded": 0.0,
-            "netHpDrop": 0.0,
-            "selfOrForcedHealLanded": 0.0,
-            "selfOrForcedNetDrop": 0.0,
-            "healerHealLanded": 0.0,
-            "healerNetDrop": 0.0,
-            "byVictim": {},
-        }
-        for tm in (1, 2)
-    }
-    for ev in events:
-        if ev.get("type") == "dmg" and (ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or "")):
-            t_ev = float(ev.get("t") or 0.0)
-            vk = ev.get("vicKey")
-            vt = ev.get("vicTeam")
-            if vt not in (1, 2):
-                vt = actor_team_by_key.get(vk, 1)
-            if vt not in (1, 2):
-                vt = 1
-            rev_landed = float(ev.get("amount") or 0.0)
-            rev_nom = float(ev.get("nominal") or rev_landed or 0.0)
-            cand_heals = [h for h in heals_by_vic.get(vk, []) if (not h[4]) and abs(h[0] - t_ev) <= 0.15]
-            best_h = None
-            if cand_heals:
-                best_h = min(
-                    cand_heals,
-                    key=lambda h: (
-                        abs(h[0] - t_ev),
-                        abs((rev_nom / h[2]) - 1.2) if (h[2] > 0.0 and rev_nom > 0.0) else 99.0,
-                    ),
-                )
-                best_h[4] = True
-            h_landed = best_h[1] if best_h is not None else 0.0
-            h_atk = best_h[3] if best_h is not None else None
-            net_drop = rev_landed - h_landed
-            rn = rev_net_by_team[vt]
-            rn["hits"] += 1
-            rn["grossRevDmg"] += rev_landed
-            rn["inRevHealLanded"] += h_landed
-            rn["netHpDrop"] += net_drop
-            if best_h is not None:
-                h_atk_tm = actor_team_by_key.get(h_atk)
-                if h_atk == vk or h_atk_tm != vt:
-                    rn["selfOrForcedHealLanded"] += h_landed
-                    rn["selfOrForcedNetDrop"] += net_drop
-                else:
-                    rn["healerHealLanded"] += h_landed
-                    rn["healerNetDrop"] += net_drop
-            vnm = ev.get("victim") or (actor_by_key.get(vk) or {}).get("name") or f"#{vk}"
-            vb = rn["byVictim"].setdefault(vnm, {"hits": 0, "grossRevDmg": 0.0, "inRevHealLanded": 0.0, "netHpDrop": 0.0})
-            vb["hits"] += 1
-            vb["grossRevDmg"] += rev_landed
-            vb["inRevHealLanded"] += h_landed
-            vb["netHpDrop"] += net_drop
-
-    rev_casters_by_team = {1: [], 2: []}
-    for a in actors:
-        tm = a.get("team")
-        if tm not in (1, 2):
-            continue
-        has_1094 = any(
-            t.get("type") == 1094
-            for ab in (a.get("abilities") or [])
-            for t in (ab.get("talents") or [])
-        )
-        nm = a.get("name") or ""
-        if (has_1094 or "ネフェスティス" in nm) and nm and nm not in rev_casters_by_team[tm]:
-            rev_casters_by_team[tm].append(nm)
+    rev_info = _compute_heal_reversal_net(events, actors)
+    rev_net_by_team = rev_info["netByTeam"]
+    rev_casters_by_team = rev_info["castersByTeam"]
 
     return {
         "path": path,
@@ -1775,21 +1677,9 @@ def render_digest_markdown(primary, waves, master, baseline=None):
     lines.append(f"- **数据可信度**：公式对账拟合 **{fit_s}** | 归因覆盖率 **{cov_s}**（方法 `{primary['contribMethod']}` / schema `{primary['contribSchema']}`）")
     rev_net_map = primary.get("healReversalNetByTeam") or {}
     rev_casters = primary.get("revCastersByTeam") or {}
-    rn_summary_parts = []
-    for vt, caster_tm, lbl in ((2, 1, "我方→敌方"), (1, 2, "敌方→我方")):
-        rn = rev_net_map.get(vt)
-        if not rn or rn.get("hits", 0) <= 0:
-            continue
-        c_names = "/".join(rev_casters.get(caster_tm) or [])
-        c_tag = f"[{c_names}]" if c_names else ""
-        rn_summary_parts.append(
-            f"{lbl}{c_tag}真实净掉血 **{_fmt_num(rn['netHpDrop'])}**"
-            f"（表面反噬 {_fmt_num(rn['grossRevDmg'])} − 窗内实奶 {_fmt_num(rn['inRevHealLanded'])}"
-            f"［强奶/自回 {_fmt_num(rn['selfOrForcedHealLanded'])} + 奶位 {_fmt_num(rn['healerHealLanded'])}］"
-            f"，另禁疗抵消奶位 {_fmt_num(rn['healerHealLanded'])}）"
-        )
-    if rn_summary_parts:
-        lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + "；".join(rn_summary_parts))
+    rn_s = _format_reversal_net_summary(rev_net_map, rev_casters)
+    if rn_s:
+        lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + rn_s)
 
     if len(waves) > 1:
         tot_dur = sum(w["duration"] for w in waves)

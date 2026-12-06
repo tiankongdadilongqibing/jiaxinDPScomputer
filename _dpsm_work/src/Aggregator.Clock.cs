@@ -494,6 +494,7 @@ public static partial class Aggregator
 				BattleObject src = a.Source;
 				if (GameRef.IsNull(src)) continue;
 				if (a.Profile == null) ActorProfileProbe.TryCapture(a);
+				if (a.Roster == null) AbilityRoster.TryEagerSnapshot(a, src);
 				try
 				{
 					int life = src.Life;

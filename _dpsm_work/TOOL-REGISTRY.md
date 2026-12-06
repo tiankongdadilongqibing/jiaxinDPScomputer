@@ -6,8 +6,8 @@
 
 | 项 | 值 |
 |---|---|
-| 已注册脚本 | 105 |
-| 其中活跃(有 CLI、有预期退出码与输出声明) | 36 |
+| 已注册脚本 | 109 |
+| 其中活跃(有 CLI、有预期退出码与输出声明) | 40 |
 | 尚未判定(只登记,计数只能下降) | 0 / 上限 0 |
 | 验收流水线实际运行的脚本 | 28 |
 
@@ -41,6 +41,10 @@
 | `_dpsm_work/contribution_gate.py` | cli | Contribution validation GATE: one status vocabulary and one exit-code contract. | 0 ok / 1 findings | none (read-only) | no | no |
 | `_dpsm_work/decision_report.py` | report | N5 decision report: from the audited comparison layer to a decision (roadmap N5). | 0 = 生成;1 = 数据不足 | --out 报告(MD/JSON) | yes | yes |
 | `_dpsm_work/deploy.py` | cli | Safely deploy DpsMeter.dll: check game not running, back up only DLL+cfg, verify SHA256 and crash anchors. | 0 deployed or dry-run ok / 1 blocked | deploy-backup/pre-<tag>-<sha8>/ (DLL + cfg only) | yes | yes |
+| `_dpsm_work/dpsm_core/__init__.py` | library | Shared stdlib-only core package exports for battle_digest and battle_model | import-only library (no standalone CLI) | n; o; n; e;  ; (; i; m; p; o; r; t; e; d;  ; b; y;  ; b; a; t; t; l; e; _; d; i; g; e; s; t; .; p; y;  ; a; n; d;  ; b; a; t; t; l; e; _; m; o; d; e; l; .; p; y; ) | no | no |
+| `_dpsm_work/dpsm_core/attribution.py` | library | Exact 1-to-1 same-frame net heal-reversal damage pairing and Markdown summary formatter | import-only library (no standalone CLI) | n; o; n; e;  ; (; i; m; p; o; r; t; e; d;  ; b; y;  ; b; a; t; t; l; e; _; d; i; g; e; s; t; .; p; y;  ; a; n; d;  ; b; a; t; t; l; e; _; m; o; d; e; l; .; p; y; ) | no | no |
+| `_dpsm_work/dpsm_core/fmt.py` | library | Shared number formatting and Wilson 95% CI helpers | import-only library (no standalone CLI) | n; o; n; e;  ; (; i; m; p; o; r; t; e; d;  ; b; y;  ; b; a; t; t; l; e; _; d; i; g; e; s; t; .; p; y;  ; a; n; d;  ; b; a; t; t; l; e; _; m; o; d; e; l; .; p; y; ) | no | no |
+| `_dpsm_work/dpsm_core/masterdata.py` | library | Shared read-only masterdata row loader and over_skill/engraving helpers | import-only library (no standalone CLI) | n; o; n; e;  ; (; i; m; p; o; r; t; e; d;  ; b; y;  ; b; a; t; t; l; e; _; d; i; g; e; s; t; .; p; y;  ; a; n; d;  ; b; a; t; t; l; e; _; m; o; d; e; l; .; p; y; ) | no | no |
 | `_dpsm_work/extract_verify.py` | cli | R52: verify one evidence bundle -- every manifest checksum and size, the manifest's census summary against the census file, the census file against an independent recomputation of the bundle's own battle.json, and the carrier verdicts against the same recomputation; report whether the deployed assembly still matches the one the bundle names. | 0 pass (warnings allowed) / 1 mismatch or corruption / 3 a required file is absent | extract_verify_report.txt | yes | yes |
 | `_dpsm_work/identity_map.py` | cli | N3 / P1 stage-1 offline cross-battle identity mapping (read-only). | 0 ok / 1 findings | none (read-only) | yes | no |
 | `_dpsm_work/n0_acceptance.py` | cli | N0 acceptance closure for the CONTRIBUTION-NEXT-PHASE-ROADMAP.md (section N0). | 0 ok / 1 findings | acceptance archive under --out (RESULTS.md, runs.json, corpus_manifest.json) | yes | no |
@@ -56,6 +60,46 @@
 
 | 脚本 | 行数 | 首行说明 | 本地导入 |
 |---|---|---|---|
+| `_dpsm_work/archive/probes/contrib_recon_155.py` | 126 | Reconnaissance of a 1.5.5 export for the contribution core (Phase A/B/C). |  |
+| `_dpsm_work/archive/probes/contrib_recon_155b.py` | 76 | Second recon: rule identity (kind/side/origin/label -> owner) + cancel shape. |  |
+| `_dpsm_work/archive/probes/contrib_recon_155c.py` | 93 | Third recon: attribution correctness checks. ASCII stdout; CJK -> contrib_recon_155c.txt |  |
+| `_dpsm_work/archive/probes/contrib_recon_155d.py` | 77 | Fourth recon: do holder-owned 'text' folds duplicate the global folds on the same hit? |  |
+| `_dpsm_work/archive/probes/evidence_1152_probe_151.py` | 138 | Ad-hoc 1.5.1 first-run diagnosis. ASCII stdout, UTF-8 report. |  |
+| `_dpsm_work/archive/probes/evidence_1152_residuals_150_vs_151.py` | 99 | Compare residual structure between the 1.5.0 battle and the 1.5.1 battle, and dump |  |
+| `_dpsm_work/archive/probes/evidence_152live_compare.py` | 75 | 1.5.2 vs 1.5.1 export comparison: counting, hitValue, residual structure. |  |
+| `_dpsm_work/archive/probes/evidence_152live_export_probe.py` | 42 | 1.5.2 real-machine export probe: P2 counting gap, hitValue presence, residual structure. |  |
+| `_dpsm_work/archive/probes/evidence_152live_gap.py` | 30 | Where did the 1.5.1 battle's ~166 counted-but-missing damage events go? |  |
+| `_dpsm_work/archive/probes/evidence_152live_hitvalue.py` | 51 | What IS the game's calc return? Compare hitValue against our reconstructed theory / power / amount. |  |
+| `_dpsm_work/archive/probes/evidence_152live_mint.py` | 15 | Does the event stream start at t=0? Scan recent exports. |  |
+| `_dpsm_work/archive/probes/evidence_152live_offsets.py` | 16 |  |  |
+| `_dpsm_work/archive/probes/evidence_152live_p0.py` | 34 | P0: cross-tab residual vs maxAbsorbed (fold depth) on the 1.5.2 real-machine export. |  |
+| `_dpsm_work/archive/probes/evidence_152live_p0b.py` | 21 | Same P0 cross-tab on the 1.5.1 export, plus attacker identification of the residual population. |  |
+| `_dpsm_work/archive/probes/evidence_152live_p2_scan.py` | 72 | P2 invariant scan: matchExact+matchPair+matchNone == factCoverage.dmg, across export history. |  |
+| `_dpsm_work/archive/probes/evidence_152live_roster.py` | 12 |  |  |
+| `_dpsm_work/archive/probes/evidence_153_replay.py` | 45 | OFFLINE REPLAY of what 1.5.3 would report on an ALREADY-RECORDED battle, from the per-hit data alone. |  |
+| `_dpsm_work/archive/probes/evidence_153live.py` | 236 | 1.5.3 LIVE verification: runs the falsification table of DpsMeter-1.5.3 section 6 on the first |  |
+| `_dpsm_work/archive/probes/evidence_contrib_join.py` | 146 | Feasibility join for per-character contribution: how much of the fold-mass can CURRENT exports |  |
+| `_dpsm_work/archive/probes/evidence_mad_2x2.py` | 38 | Is the missing x1.5 attacker-side (狂気 on the attacker) or victim-side (狂気 on the target)? |  |
+| `_dpsm_work/archive/probes/evidence_mad_ctrl.py` | 54 | ---- victim madness, controlled by (attacker, skill, enemy-status-set) ---- |  |
+| `_dpsm_work/archive/probes/evidence_p0_cancel.py` | 43 | Offline test of the P0 hypothesis: do the CANCELLED granted copies actually stack in the game? |  |
+| `_dpsm_work/archive/probes/evidence_p0_crit.py` | 44 | --- corrected P0: modeled exponent vs residual exponent --- |  |
+| `_dpsm_work/archive/probes/evidence_p0_data.py` | 33 | 1. what keys does a calc carry? |  |
+| `_dpsm_work/archive/probes/evidence_p0_data2.py` | 27 |  |  |
+| `_dpsm_work/archive/probes/evidence_p0_x1152.py` | 31 | aggregate: how often is a "vs poisoned/burned enemy" conditional rule present but NOT folded? |  |
+| `_dpsm_work/archive/probes/evidence_roster_cmp.py` | 17 |  |  |
+| `_dpsm_work/archive/probes/evidence_why_lower1.py` | 22 |  |  |
+| `_dpsm_work/archive/probes/evidence_why_lower10.py` | 29 | Counterfactual: the removed rule [海魔の残滓] grants x1.15 per 毒/火傷 on the enemy. |  |
+| `_dpsm_work/archive/probes/evidence_why_lower2.py` | 58 | Where does the damage go? Decompose per attacker, then per (attacker, skill) compare |  |
+| `_dpsm_work/archive/probes/evidence_why_lower3.py` | 48 | residual distributions |  |
+| `_dpsm_work/archive/probes/evidence_why_lower4.py` | 25 |  |  |
+| `_dpsm_work/archive/probes/evidence_why_lower5.py` | 42 |  |  |
+| `_dpsm_work/archive/probes/evidence_why_lower6.py` | 52 | Collect every distinct 与伤害补正 rule phrase seen in comp2/comp3 of damage events. |  |
+| `_dpsm_work/archive/probes/evidence_why_lower7.py` | 34 | how often the two key statuses co-occur |  |
+| `_dpsm_work/archive/probes/evidence_why_lower8.py` | 23 |  |  |
+| `_dpsm_work/archive/probes/evidence_why_lower9.py` | 42 | madnessRatio field |  |
+| `_dpsm_work/archive/probes/probe_contrib_struct.py` | 55 | Structural probe for the contribution-attribution question: what identity/source info does a |  |
+| `_dpsm_work/archive/probes/probe_join_detail.py` | 66 | Detail probe: (a) all (talentType,param) pairs in actors, (b) ambiguous ability names -> holders, |  |
+| `_dpsm_work/archive/probes/probe_recent.py` | 54 | Summary of recent battles + 1.5.4 channel verification. ASCII stdout; UTF-8 report file. |  |
 | `_dpsm_work/atkadd_sensitivity.py` | 909 | atkadd sensitivity study (N4/P1), read-only and offline. |  |
 | `_dpsm_work/compare_comps.py` | 54 | Compare the 1.5.4 real battles: totals, boss HP, madness uptime, per-character output. |  |
 | `_dpsm_work/contrib/__init__.py` | 14 | Contribution analysis core (Stage B, 2026-10-03). |  |
@@ -74,47 +118,7 @@
 | `_dpsm_work/contrib/tests/test_samples.py` | 217 | Hand-sample tests from CONTRIBUTION-DATA-DICTIONARY.md section 7 (S1-S6). |  |
 | `_dpsm_work/contrib/validate.py` | 256 | Identity, accounting and coverage checks (dictionary section 9). | contribution_gate.py |
 | `_dpsm_work/contrib_gap_dealt.py` | 35 | Pin down the totals.dealt vs per-event-sum gap (HANDOFF todo 4). |  |
-| `_dpsm_work/contrib_recon_155.py` | 126 | Reconnaissance of a 1.5.5 export for the contribution core (Phase A/B/C). |  |
-| `_dpsm_work/contrib_recon_155b.py` | 76 | Second recon: rule identity (kind/side/origin/label -> owner) + cancel shape. |  |
-| `_dpsm_work/contrib_recon_155c.py` | 93 | Third recon: attribution correctness checks. ASCII stdout; CJK -> contrib_recon_155c.txt |  |
-| `_dpsm_work/contrib_recon_155d.py` | 77 | Fourth recon: do holder-owned 'text' folds duplicate the global folds on the same hit? |  |
-| `_dpsm_work/evidence_1152_probe_151.py` | 138 | Ad-hoc 1.5.1 first-run diagnosis. ASCII stdout, UTF-8 report. |  |
-| `_dpsm_work/evidence_1152_residuals_150_vs_151.py` | 99 | Compare residual structure between the 1.5.0 battle and the 1.5.1 battle, and dump |  |
-| `_dpsm_work/evidence_152live_compare.py` | 75 | 1.5.2 vs 1.5.1 export comparison: counting, hitValue, residual structure. |  |
-| `_dpsm_work/evidence_152live_export_probe.py` | 42 | 1.5.2 real-machine export probe: P2 counting gap, hitValue presence, residual structure. |  |
-| `_dpsm_work/evidence_152live_gap.py` | 30 | Where did the 1.5.1 battle's ~166 counted-but-missing damage events go? |  |
-| `_dpsm_work/evidence_152live_hitvalue.py` | 51 | What IS the game's calc return? Compare hitValue against our reconstructed theory / power / amount. |  |
-| `_dpsm_work/evidence_152live_mint.py` | 15 | Does the event stream start at t=0? Scan recent exports. |  |
-| `_dpsm_work/evidence_152live_offsets.py` | 16 |  |  |
-| `_dpsm_work/evidence_152live_p0.py` | 34 | P0: cross-tab residual vs maxAbsorbed (fold depth) on the 1.5.2 real-machine export. |  |
-| `_dpsm_work/evidence_152live_p0b.py` | 21 | Same P0 cross-tab on the 1.5.1 export, plus attacker identification of the residual population. |  |
-| `_dpsm_work/evidence_152live_p2_scan.py` | 72 | P2 invariant scan: matchExact+matchPair+matchNone == factCoverage.dmg, across export history. |  |
-| `_dpsm_work/evidence_152live_roster.py` | 12 |  |  |
-| `_dpsm_work/evidence_153_replay.py` | 45 | OFFLINE REPLAY of what 1.5.3 would report on an ALREADY-RECORDED battle, from the per-hit data alone. |  |
-| `_dpsm_work/evidence_153live.py` | 236 | 1.5.3 LIVE verification: runs the falsification table of DpsMeter-1.5.3 section 6 on the first |  |
-| `_dpsm_work/evidence_contrib_join.py` | 146 | Feasibility join for per-character contribution: how much of the fold-mass can CURRENT exports |  |
-| `_dpsm_work/evidence_mad_2x2.py` | 38 | Is the missing x1.5 attacker-side (狂気 on the attacker) or victim-side (狂気 on the target)? |  |
-| `_dpsm_work/evidence_mad_ctrl.py` | 54 | ---- victim madness, controlled by (attacker, skill, enemy-status-set) ---- |  |
-| `_dpsm_work/evidence_p0_cancel.py` | 43 | Offline test of the P0 hypothesis: do the CANCELLED granted copies actually stack in the game? |  |
-| `_dpsm_work/evidence_p0_crit.py` | 44 | --- corrected P0: modeled exponent vs residual exponent --- |  |
-| `_dpsm_work/evidence_p0_data.py` | 33 | 1. what keys does a calc carry? |  |
-| `_dpsm_work/evidence_p0_data2.py` | 27 |  |  |
-| `_dpsm_work/evidence_p0_x1152.py` | 31 | aggregate: how often is a "vs poisoned/burned enemy" conditional rule present but NOT folded? |  |
-| `_dpsm_work/evidence_roster_cmp.py` | 17 |  |  |
-| `_dpsm_work/evidence_why_lower1.py` | 22 |  |  |
-| `_dpsm_work/evidence_why_lower10.py` | 29 | Counterfactual: the removed rule [海魔の残滓] grants x1.15 per 毒/火傷 on the enemy. |  |
-| `_dpsm_work/evidence_why_lower2.py` | 58 | Where does the damage go? Decompose per attacker, then per (attacker, skill) compare |  |
-| `_dpsm_work/evidence_why_lower3.py` | 48 | residual distributions |  |
-| `_dpsm_work/evidence_why_lower4.py` | 25 |  |  |
-| `_dpsm_work/evidence_why_lower5.py` | 42 |  |  |
-| `_dpsm_work/evidence_why_lower6.py` | 52 | Collect every distinct 与伤害补正 rule phrase seen in comp2/comp3 of damage events. |  |
-| `_dpsm_work/evidence_why_lower7.py` | 34 | how often the two key statuses co-occur |  |
-| `_dpsm_work/evidence_why_lower8.py` | 23 |  |  |
-| `_dpsm_work/evidence_why_lower9.py` | 42 | madnessRatio field |  |
 | `_dpsm_work/madness_owner_check.py` | 32 | Who is mad on OUR side, and are the guest-unreadable hook rows that same unit (self-application)? |  |
-| `_dpsm_work/probe_contrib_struct.py` | 55 | Structural probe for the contribution-attribution question: what identity/source info does a |  |
-| `_dpsm_work/probe_join_detail.py` | 66 | Detail probe: (a) all (talentType,param) pairs in actors, (b) ambiguous ability names -> holders, |  |
-| `_dpsm_work/probe_recent.py` | 54 | Summary of recent battles + 1.5.4 channel verification. ASCII stdout; UTF-8 report file. |  |
 | `_dpsm_work/review_contrib_core/audit_contrib_core.py` | 590 | Adversarial independent audit of _dpsm_work/contrib (contribution core). |  |
 | `_dpsm_work/rules_census.py` | 72 | Per-rule fold-mass census for two battles + the differing units' ability lists. |  |
 | `_dpsm_work/sample_intake.py` | 34 | Probe the two newest exports (round 6 intake). Read-only; prints ASCII facts. |  |

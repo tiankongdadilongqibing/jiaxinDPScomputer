@@ -180,7 +180,7 @@ public static partial class CompositionProbe
 			try
 			{
 				string gvTxt;
-				double gv = GivenTalentDamage(blocker, 1006, out gvCount, out gvApplied, out gvTxt, fctx, true, givenFold);
+				double gv = GivenTalentDamage(blocker, 1006, out gvCount, out gvApplied, out gvTxt, fctx, true, givenFold, hitType);
 				gvTxtStored = gvTxt;
 				if (gvCount > 0) GivenCount++;
 				// `GivenTalent` off = measure only: the entry and its counts are still exported, the

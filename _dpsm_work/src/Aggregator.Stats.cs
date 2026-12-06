@@ -95,6 +95,7 @@ public static partial class Aggregator
 		if (victimStats != null)
 		{
 			if (victimStats.Profile == null) ActorProfileProbe.TryCapture(victimStats);
+			if (victimStats.Roster == null) AbilityRoster.TryEagerSnapshot(victimStats, victim);
 			// R79: 受击来源拆分 needs the victim's position, and the game can move a unit mid-battle, so it
 			// is snapshotted on the FIRST damage this unit takes and never re-read. Guarded like every other
 			// native read here: a failure must leave an explicit "unknown" (ActorStats.Position == 0, printed
@@ -172,6 +173,7 @@ public static partial class Aggregator
 			if (actorStats != null)
 			{
 				if (actorStats.Profile == null) ActorProfileProbe.TryCapture(actorStats);
+				if (actorStats.Roster == null) AbilityRoster.TryEagerSnapshot(actorStats, source);
 				Accumulate(actorStats, damage, attrMode, friendly);
 			}
 		}
@@ -187,7 +189,12 @@ public static partial class Aggregator
 				attrMode = "C:" + _lastCalcSrc;
 				bool friendlyResolved = IsSameTeam(resolved, victim);
 				actorStats = Session.GetActor(resolved, create: true);
-				if (actorStats != null) Accumulate(actorStats, damage, attrMode, friendlyResolved);
+				if (actorStats != null)
+				{
+					if (actorStats.Profile == null) ActorProfileProbe.TryCapture(actorStats);
+					if (actorStats.Roster == null) AbilityRoster.TryEagerSnapshot(actorStats, resolved);
+					Accumulate(actorStats, damage, attrMode, friendlyResolved);
+				}
 				friendly = friendlyResolved;
 			}
 			else

@@ -87,5 +87,31 @@ internal static partial class Cases
 		r.True("unreadable-first-give-index-is-fail-open", !GivenConditionPolicy.IsDuplicateCopy(-1, 2));
 		r.True("unreadable-current-give-index-is-fail-open", !GivenConditionPolicy.IsDuplicateCopy(1, -1));
 		r.True("both-unreadable-give-indices-are-fail-open", !GivenConditionPolicy.IsDuplicateCopy(-1, -1));
+
+		r.Group("policy/given-activate-hittype");
+		// 1.7.66 (P0-A.2): attack-type gates on TalentAction.m_activateCondition (e.g. 幻影都市カルコサ
+		// IsMagicAttack=8 on 1006/-90%). Matches CompositionProbe.Abilities hitType convention:
+		// 1=Physical, 2=Magic, 3=Ignore/True, 5=Hybrid(Physical+Magic). Negative hitType or non-attack
+		// condition types are fail-open (true).
+		r.True("phys-cond-matches-phys-hit", GivenConditionPolicy.MatchesHitType(7, 1));
+		r.True("phys-cond-rejects-magic-hit", !GivenConditionPolicy.MatchesHitType(7, 2));
+		r.True("phys-cond-rejects-ignore-hit", !GivenConditionPolicy.MatchesHitType(7, 3));
+		r.True("phys-cond-matches-hybrid-hit", GivenConditionPolicy.MatchesHitType(7, 5));
+		r.True("magic-cond-rejects-phys-hit", !GivenConditionPolicy.MatchesHitType(8, 1));
+		r.True("magic-cond-matches-magic-hit", GivenConditionPolicy.MatchesHitType(8, 2));
+		r.True("magic-cond-rejects-ignore-hit", !GivenConditionPolicy.MatchesHitType(8, 3));
+		r.True("magic-cond-matches-hybrid-hit", GivenConditionPolicy.MatchesHitType(8, 5));
+		r.True("ignore-cond-rejects-phys-hit", !GivenConditionPolicy.MatchesHitType(9, 1));
+		r.True("ignore-cond-rejects-magic-hit", !GivenConditionPolicy.MatchesHitType(9, 2));
+		r.True("ignore-cond-matches-ignore-hit", GivenConditionPolicy.MatchesHitType(9, 3));
+		r.True("ignore-cond-rejects-hybrid-hit", !GivenConditionPolicy.MatchesHitType(9, 5));
+		r.True("unreadable-hittype-is-fail-open", GivenConditionPolicy.MatchesHitType(8, -1));
+		r.True("non-attack-cond-is-fail-open", GivenConditionPolicy.MatchesHitType(40002, 1));
+
+		r.Group("policy/given-charge-limit");
+		// 1.7.66 (P0-A.2): CheckLimit(TalentData) charge gate, fail-open on null.
+		r.True("null-limit-is-fail-open", GivenConditionPolicy.WithinChargeLimit(null));
+		r.True("within-limit-allows-fold", GivenConditionPolicy.WithinChargeLimit(true));
+		r.True("exhausted-limit-skips-fold", !GivenConditionPolicy.WithinChargeLimit(false));
 	}
 }

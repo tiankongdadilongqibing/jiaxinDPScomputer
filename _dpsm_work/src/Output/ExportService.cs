@@ -898,6 +898,24 @@ public static class ExportService
 			  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
 			  .Append("\"}");
 		}
+		// 1.7.66 (P0-A.3): optional enemy PvP Player (`Kind == "P"`) barrier timeline. Emitted only when
+		// at least one enemy Player unit was sampled (always omitted in PvE so PvE exports stay unchanged).
+		if (ShieldTraceRegistry.EnemySampledCount > 0)
+		{
+			sb.Append(",\"enemyShieldTrace\":");
+			try
+			{
+				ShieldTraceWriter.AppendJson(sb, ShieldTraceRegistry.EnemyRows(), ShieldTraceRegistry.EnemySampledCount,
+				                             ShieldTraceRegistry.EnemyBlindRows());
+			}
+			catch (System.Exception ex)
+			{
+				sb.Append("{\"schemaVersion\":\"").Append(ShieldTraceWriter.SchemaVersion)
+				  .Append("\",\"method\":\"").Append(ShieldTraceWriter.Method)
+				  .Append("\",\"error\":\"").Append(Escape(ex.GetType().Name + ": " + ex.Message))
+				  .Append("\"}");
+			}
+		}
 		// R103: the sampled max-HP (耐久) timeline. Same reason as shieldTrace above: the game emits no event
 		// when a 耐久 buff lands (e.g. モネモネ's +40%/+80%), so the change lives only in an in-memory
 		// timeline and RuntimeLog.Init() deletes the log at every launch. AUDIT ONLY -- it publishes no

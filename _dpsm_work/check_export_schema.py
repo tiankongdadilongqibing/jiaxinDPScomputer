@@ -1387,74 +1387,80 @@ def _check_skill_timeline(d, problems, cov):
 
 def _check_shield(d, problems, cov):
     """Optional-section validation for the R99 sampled バリア (shield) timeline."""
-    sec = d.get('shieldTrace')
+    _check_shield_section(d, 'shieldTrace', problems, cov, 'absent (pre-R99 export)')
+    _check_shield_section(d, 'enemyShieldTrace', problems, cov, 'absent (PvE or pre-1.7.66 export)')
+
+
+def _check_shield_section(d, key, problems, cov, absent_note):
+    """Shared validation for `shieldTrace` (ally) and optional `enemyShieldTrace` (1.7.66 PvP enemy)."""
+    sec = d.get(key)
     if sec is None:
-        cov['shieldTrace'] = 'absent (pre-R99 export)'
+        cov[key] = absent_note
         return
     if not isinstance(sec, dict):
-        problems.append('shieldTrace is not an object')
+        problems.append('%s is not an object' % key)
         return
     if 'error' in sec:
-        problems.append('shieldTrace reported an internal error (the export itself is intact): %s'
-                        % str(sec.get('error'))[:200])
+        problems.append('%s reported an internal error (the export itself is intact): %s'
+                        % (key, str(sec.get('error'))[:200]))
     for name, typ in SHIELD_REQUIRED:
         if name not in sec:
-            problems.append('shieldTrace.%s missing' % name)
+            problems.append('%s.%s missing' % (key, name))
         elif not isinstance(sec[name], typ):
-            problems.append('shieldTrace.%s type=%s want=%s'
-                            % (name, type(sec[name]).__name__, _tname(typ)))
+            problems.append('%s.%s type=%s want=%s'
+                            % (key, name, type(sec[name]).__name__, _tname(typ)))
     if sec.get('method') != SHIELD_METHOD:
-        problems.append('shieldTrace.method=%r (want %s)' % (sec.get('method'), SHIELD_METHOD))
-    cov['shieldTrace.schemaVersion'] = sec.get('schemaVersion')
+        problems.append('%s.method=%r (want %s)' % (key, sec.get('method'), SHIELD_METHOD))
+    cov['%s.schemaVersion' % key] = sec.get('schemaVersion')
     _ssec = sec.get('schemaVersion')
     if isinstance(_ssec, str) and _ssec not in SHIELD_SCHEMAS:
-        problems.append('shieldTrace.schemaVersion=%r is not one of %s' % (_ssec, list(SHIELD_SCHEMAS)))
+        problems.append('%s.schemaVersion=%r is not one of %s' % (key, _ssec, list(SHIELD_SCHEMAS)))
     else:
         _s110 = (_ver_tuple(_ssec) >= SHIELD_SCHEMA_110) if _ssec else \
             (_ver_tuple(d.get('version', '0')) >= SHIELD_PLUGIN_110)
         if _s110:
             for name, typ in SHIELD_REQUIRED_110:
                 if name not in sec:
-                    problems.append('shieldTrace.%s missing (a %s section must state the party size and '
-                                    'the units it could not read)' % (name, _ssec or 'current'))
+                    problems.append('%s.%s missing (a %s section must state the party size and '
+                                    'the units it could not read)' % (key, name, _ssec or 'current'))
                 elif not isinstance(sec[name], typ):
-                    problems.append('shieldTrace.%s type=%s want=%s'
-                                    % (name, type(sec[name]).__name__, _tname(typ)))
+                    problems.append('%s.%s type=%s want=%s'
+                                    % (key, name, type(sec[name]).__name__, _tname(typ)))
         elif _ver_tuple(d.get('version', '0')) >= SHIELD_PLUGIN_110:
-            problems.append('shieldTrace.schemaVersion=%r but a %s export must declare 1.1: without '
+            problems.append('%s.schemaVersion=%r but a %s export must declare 1.1: without '
                             '`sampledUnits`/`blindUnits` a short unit list cannot be told apart from a '
                             'sampler that could not read part of the party'
-                            % (_ssec, d.get('version')))
+                            % (key, _ssec, d.get('version')))
     # The cadence travels with the data: a reader deciding whether two hits COULD have been told apart
     # needs the interval that produced the file, not the interval the current build happens to use.
     for k in ('activeIntervalMs', 'idleIntervalMs'):
         v = sec.get(k)
         if isinstance(v, int) and not isinstance(v, bool) and v <= 0:
-            problems.append('shieldTrace.%s=%r must be positive' % (k, v))
+            problems.append('%s.%s=%r must be positive' % (key, k, v))
     ai, ii = sec.get('activeIntervalMs'), sec.get('idleIntervalMs')
     if isinstance(ai, int) and isinstance(ii, int) and ai > ii:
-        problems.append('shieldTrace.activeIntervalMs(%d) > idleIntervalMs(%d): the sampler must run at '
-                        'least as fast while a shield is up as while none is' % (ai, ii))
+        problems.append('%s.activeIntervalMs(%d) > idleIntervalMs(%d): the sampler must run at '
+                        'least as fast while a shield is up as while none is' % (key, ai, ii))
 
     units = sec.get('units')
     if not isinstance(units, list):
         units = []
-    cov['shieldTrace.units'] = len(units)
+    cov['%s.units' % key] = len(units)
     total_absorbs = 0
     for i, u in enumerate(units):
         if not isinstance(u, dict):
-            problems.append('shieldTrace.units[%d] is not an object' % i)
+            problems.append('%s.units[%d] is not an object' % (key, i))
             continue
         for k, t in SHIELD_UNIT_KEYS:
             if k not in u:
-                problems.append('shieldTrace.units[%d] missing %s' % (i, k))
+                problems.append('%s.units[%d] missing %s' % (key, i, k))
             elif not _typ_ok(u[k], t):
-                problems.append('shieldTrace.units[%d].%s type=%s want=%s'
-                                % (i, k, type(u[k]).__name__, _tname(t)))
+                problems.append('%s.units[%d].%s type=%s want=%s'
+                                % (key, i, k, type(u[k]).__name__, _tname(t)))
         for k in ('samples', 'unreadable', 'dropped', 'peak', 'lastLife', 'absorbed'):
             v = u.get(k)
             if isinstance(v, int) and not isinstance(v, bool) and v < 0:
-                problems.append('shieldTrace.units[%d].%s=%d is negative' % (i, k, v))
+                problems.append('%s.units[%d].%s=%d is negative' % (key, i, k, v))
         ab = u.get('absorbs')
         if not isinstance(ab, list):
             ab = []
@@ -1463,61 +1469,61 @@ def _check_shield(d, problems, cov):
         s = 0
         for j, a in enumerate(ab):
             if not isinstance(a, dict):
-                problems.append('shieldTrace.units[%d].absorbs[%d] is not an object' % (i, j))
+                problems.append('%s.units[%d].absorbs[%d] is not an object' % (key, i, j))
                 continue
             for k, t in SHIELD_ABSORB_KEYS:
                 if k not in a:
-                    problems.append('shieldTrace.units[%d].absorbs[%d] missing %s' % (i, j, k))
+                    problems.append('%s.units[%d].absorbs[%d] missing %s' % (key, i, j, k))
                 elif not _typ_ok(a[k], t):
-                    problems.append('shieldTrace.units[%d].absorbs[%d].%s type=%s want=%s'
-                                    % (i, j, k, type(a[k]).__name__, _tname(t)))
+                    problems.append('%s.units[%d].absorbs[%d].%s type=%s want=%s'
+                                    % (key, i, j, k, type(a[k]).__name__, _tname(t)))
             if a.get('kind') not in SHIELD_KINDS:
-                problems.append('shieldTrace.units[%d].absorbs[%d].kind=%r is not one of %s'
-                                % (i, j, a.get('kind'), list(SHIELD_KINDS)))
+                problems.append('%s.units[%d].absorbs[%d].kind=%r is not one of %s'
+                                % (key, i, j, a.get('kind'), list(SHIELD_KINDS)))
             amt = a.get('amount')
             if _isnum(amt):
                 if amt <= 0:
-                    problems.append('shieldTrace.units[%d].absorbs[%d].amount=%.0f must be positive '
-                                    '(a rise is a re-grant, never a hit)' % (i, j, amt))
+                    problems.append('%s.units[%d].absorbs[%d].amount=%.0f must be positive '
+                                    '(a rise is a re-grant, never a hit)' % (key, i, j, amt))
                 s += amt
         if _isnum(u.get('absorbed')) and s and abs(u['absorbed'] - s) > 0.5:
-            problems.append('shieldTrace.units[%d] identity broken: absorbed(%s) != sum(absorbs.amount)(%s)'
-                            % (i, u['absorbed'], s))
+            problems.append('%s.units[%d] identity broken: absorbed(%s) != sum(absorbs.amount)(%s)'
+                            % (key, i, u['absorbed'], s))
         if ab and isinstance(u.get('samples'), int) and u['samples'] < 1:
-            problems.append('shieldTrace.units[%d] lists %d absorbs with 0 samples: a drop needs a sample '
-                            'to be seen' % (i, len(ab)))
+            problems.append('%s.units[%d] lists %d absorbs with 0 samples: a drop needs a sample '
+                            'to be seen' % (key, i, len(ab)))
         total_absorbs += len(ab)
-    cov['shieldTrace.absorbs'] = total_absorbs
+    cov['%s.absorbs' % key] = total_absorbs
 
     # R99a: `sampledUnits` is the party the sampler looked at, so it must cover every unit that produced a
     # reading -- a section whose unit list outgrew its own sampled count was assembled from two sources.
     su = sec.get('sampledUnits')
     if isinstance(su, int) and not isinstance(su, bool) and su < len(units):
-        problems.append('shieldTrace.sampledUnits=%d < units(%d): every traced unit was sampled'
-                        % (su, len(units)))
+        problems.append('%s.sampledUnits=%d < units(%d): every traced unit was sampled'
+                        % (key, su, len(units)))
     blind = sec.get('blindUnits')
     if not isinstance(blind, list):
         blind = []
-    cov['shieldTrace.blindUnits'] = len(blind)
+    cov['%s.blindUnits' % key] = len(blind)
     seen_keys = set()
     for i, b in enumerate(blind):
         if not isinstance(b, dict):
-            problems.append('shieldTrace.blindUnits[%d] is not an object' % i)
+            problems.append('%s.blindUnits[%d] is not an object' % (key, i))
             continue
         for k, t in SHIELD_BLIND_KEYS:
             if k not in b:
-                problems.append('shieldTrace.blindUnits[%d] missing %s' % (i, k))
+                problems.append('%s.blindUnits[%d] missing %s' % (key, i, k))
             elif not _typ_ok(b[k], t):
-                problems.append('shieldTrace.blindUnits[%d].%s type=%s want=%s'
-                                % (i, k, type(b[k]).__name__, _tname(t)))
+                problems.append('%s.blindUnits[%d].%s type=%s want=%s'
+                                % (key, i, k, type(b[k]).__name__, _tname(t)))
         # A unit cannot be both traced and blind: a reading is what ends the blindness.
         if b.get('key') in seen_keys:
-            problems.append('shieldTrace.blindUnits[%d] repeats key %r' % (i, b.get('key')))
+            problems.append('%s.blindUnits[%d] repeats key %r' % (key, i, b.get('key')))
         seen_keys.add(b.get('key'))
     for i, u in enumerate(units):
         if isinstance(u, dict) and u.get('key') in seen_keys:
-            problems.append('shieldTrace.units[%d].key=%r is also listed as blind: a unit that produced a '
-                            'reading is not blind' % (i, u.get('key')))
+            problems.append('%s.units[%d].key=%r is also listed as blind: a unit that produced a '
+                            'reading is not blind' % (key, i, u.get('key')))
 
 
 def _check_give_raw(d, problems, cov):
@@ -3252,6 +3258,24 @@ def selftest():
     old11 = _fixture_178()
     old11['contribution']['actors'][0]['directDamage'] = 900
     cases.append(('accepts a 1.1 actor whose directDamage the old formula cannot close', old11, 0))
+
+    # ---- 1.7.66 (P0-A.3): optional enemyShieldTrace (PvP enemy Player barrier timeline) ----
+    est_ok = _fixture_114()
+    est_ok['enemyShieldTrace'] = {
+        'schemaVersion': '1.1', 'method': SHIELD_METHOD,
+        'activeIntervalMs': 50, 'idleIntervalMs': 200,
+        'sampledUnits': 1, 'blindUnits': [],
+        'units': [{
+            'key': 2001, 'name': 'EnemyUnit', 'samples': 2, 'unreadable': 0, 'dropped': 0,
+            'peak': 5000, 'lastLife': 2000, 'lastActive': True, 'everActive': True, 'absorbed': 3000,
+            'absorbs': [{'t': 1.5, 'amount': 3000, 'kind': 'absorbed', 'gap': 0.2}],
+        }],
+    }
+    cases.append(('accepts a well-formed optional enemyShieldTrace', est_ok, 0))
+
+    est_bad = _fixture_114()
+    est_bad['enemyShieldTrace'] = {'schemaVersion': '1.1', 'method': SHIELD_METHOD}
+    cases.append(('REJECTS a malformed enemyShieldTrace missing required keys', est_bad, 1))
 
     out = []
     fails = 0

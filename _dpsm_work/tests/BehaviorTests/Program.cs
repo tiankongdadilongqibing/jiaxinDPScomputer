@@ -172,8 +172,11 @@ internal static class Program
 	/// R116 (1.7.64): 1913 -> 1920 (+7 in policy/overflow-accounting for LegacyPublished counterfactual,
 	/// LifeHealedAfter instant-heal/revive detector, and CorroboratesOversized distinguishing post-hit heal
 	/// from fixed-pool / true R76 mismatch).
+	/// P0-A (1.7.66): 1920 -> 1937 (+14 in policy/given-activate-hittype for MatchesHitType on
+	/// IsPhysicalAttack/IsMagicAttack/IsIgnoreAttack + hybrid/fail-open, +3 in policy/given-charge-limit
+	/// for WithinChargeLimit fail-open).
 	/// </summary>
-	public const int ExpectedCases = 1920;
+	public const int ExpectedCases = 1937;
 
 	private static int Main(string[] args)
 	{

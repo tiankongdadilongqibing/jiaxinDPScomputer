@@ -235,7 +235,7 @@ public static partial class CompositionProbe
 					// promises the log can never disagree with CalcBreakdown.KnownMult). Still measure:false: this must
 					// not touch the [GIVE] self-report.
 					bool givenFoldOn = Plugin.CfgGivenTalent == null || Plugin.CfgGivenTalent.Value;
-					double gv = GivenTalentDamage(blocker, 1006, out gc, out ga, out gt, dctx, false, givenFoldOn);
+					double gv = GivenTalentDamage(blocker, 1006, out gc, out ga, out gt, dctx, false, givenFoldOn, ht);
 					if (GivenFoldApplies(givenFoldOn, gv)) mVic *= gv;
 				}
 				catch { }
