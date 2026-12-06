@@ -1332,6 +1332,90 @@ def analyze_single(path, data, master):
                     vname = ev.get("victim") or (actor_by_key.get(ev.get("vicKey")) or {}).get("name") or f"#{ev.get('vicKey')}"
                     vic_ht_totals[vname][bk] += amt
 
+    # Exact 1-to-1 same-frame paired net heal-reversal damage contribution (subtracts forced/in-reversal landed heals)
+    heals_by_vic = collections.defaultdict(list)
+    for ev in events:
+        if ev.get("type") == "heal":
+            heals_by_vic[ev.get("vicKey")].append([
+                float(ev.get("t") or 0.0),
+                float(ev.get("amount") or 0.0),
+                float(ev.get("nominal") or ev.get("amount") or 0.0),
+                ev.get("atkKey"),
+                False,
+            ])
+    rev_net_by_team = {
+        tm: {
+            "hits": 0,
+            "grossRevDmg": 0.0,
+            "inRevHealLanded": 0.0,
+            "netHpDrop": 0.0,
+            "selfOrForcedHealLanded": 0.0,
+            "selfOrForcedNetDrop": 0.0,
+            "healerHealLanded": 0.0,
+            "healerNetDrop": 0.0,
+            "byVictim": {},
+        }
+        for tm in (1, 2)
+    }
+    for ev in events:
+        if ev.get("type") == "dmg" and (ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or "")):
+            t_ev = float(ev.get("t") or 0.0)
+            vk = ev.get("vicKey")
+            vt = ev.get("vicTeam")
+            if vt not in (1, 2):
+                vt = actor_team_by_key.get(vk, 1)
+            if vt not in (1, 2):
+                vt = 1
+            rev_landed = float(ev.get("amount") or 0.0)
+            rev_nom = float(ev.get("nominal") or rev_landed or 0.0)
+            cand_heals = [h for h in heals_by_vic.get(vk, []) if (not h[4]) and abs(h[0] - t_ev) <= 0.15]
+            best_h = None
+            if cand_heals:
+                best_h = min(
+                    cand_heals,
+                    key=lambda h: (
+                        abs(h[0] - t_ev),
+                        abs((rev_nom / h[2]) - 1.2) if (h[2] > 0.0 and rev_nom > 0.0) else 99.0,
+                    ),
+                )
+                best_h[4] = True
+            h_landed = best_h[1] if best_h is not None else 0.0
+            h_atk = best_h[3] if best_h is not None else None
+            net_drop = rev_landed - h_landed
+            rn = rev_net_by_team[vt]
+            rn["hits"] += 1
+            rn["grossRevDmg"] += rev_landed
+            rn["inRevHealLanded"] += h_landed
+            rn["netHpDrop"] += net_drop
+            if best_h is not None:
+                h_atk_tm = actor_team_by_key.get(h_atk)
+                if h_atk == vk or h_atk_tm != vt:
+                    rn["selfOrForcedHealLanded"] += h_landed
+                    rn["selfOrForcedNetDrop"] += net_drop
+                else:
+                    rn["healerHealLanded"] += h_landed
+                    rn["healerNetDrop"] += net_drop
+            vnm = ev.get("victim") or (actor_by_key.get(vk) or {}).get("name") or f"#{vk}"
+            vb = rn["byVictim"].setdefault(vnm, {"hits": 0, "grossRevDmg": 0.0, "inRevHealLanded": 0.0, "netHpDrop": 0.0})
+            vb["hits"] += 1
+            vb["grossRevDmg"] += rev_landed
+            vb["inRevHealLanded"] += h_landed
+            vb["netHpDrop"] += net_drop
+
+    rev_casters_by_team = {1: [], 2: []}
+    for a in actors:
+        tm = a.get("team")
+        if tm not in (1, 2):
+            continue
+        has_1094 = any(
+            t.get("type") == 1094
+            for ab in (a.get("abilities") or [])
+            for t in (ab.get("talents") or [])
+        )
+        nm = a.get("name") or ""
+        if (has_1094 or "ネフェスティス" in nm) and nm and nm not in rev_casters_by_team[tm]:
+            rev_casters_by_team[tm].append(nm)
+
     return {
         "path": path,
         "file": os.path.basename(path),
@@ -1369,6 +1453,8 @@ def analyze_single(path, data, master):
         "hpTrace": hp_tr,
         "liveRange": live_range,
         "teamHeal": team_heal,
+        "healReversalNetByTeam": rev_net_by_team,
+        "revCastersByTeam": rev_casters_by_team,
         "enemyHitTypeTotals": dict(enemy_ht_totals),
         "enemyHitTypeHits": dict(enemy_ht_hits),
         "vicHitTypeTotals": {k: dict(v) for k, v in vic_ht_totals.items()},
@@ -1687,6 +1773,23 @@ def render_digest_markdown(primary, waves, master, baseline=None):
             f"- **溢出统计**：{ov.get('oversized')} 次溢出命中，落地 {_fmt_num(ov_land)} / 游戏名义 {_fmt_num(ov_nom)}（溢出 {_fmt_num(ov_waste)}，{_fmt_pct(ov_waste, ov_nom)}）{ov_note}"
         )
     lines.append(f"- **数据可信度**：公式对账拟合 **{fit_s}** | 归因覆盖率 **{cov_s}**（方法 `{primary['contribMethod']}` / schema `{primary['contribSchema']}`）")
+    rev_net_map = primary.get("healReversalNetByTeam") or {}
+    rev_casters = primary.get("revCastersByTeam") or {}
+    rn_summary_parts = []
+    for vt, caster_tm, lbl in ((2, 1, "我方→敌方"), (1, 2, "敌方→我方")):
+        rn = rev_net_map.get(vt)
+        if not rn or rn.get("hits", 0) <= 0:
+            continue
+        c_names = "/".join(rev_casters.get(caster_tm) or [])
+        c_tag = f"[{c_names}]" if c_names else ""
+        rn_summary_parts.append(
+            f"{lbl}{c_tag}真实净掉血 **{_fmt_num(rn['netHpDrop'])}**"
+            f"（表面反噬 {_fmt_num(rn['grossRevDmg'])} − 窗内实奶 {_fmt_num(rn['inRevHealLanded'])}"
+            f"［强奶/自回 {_fmt_num(rn['selfOrForcedHealLanded'])} + 奶位 {_fmt_num(rn['healerHealLanded'])}］"
+            f"，另禁疗抵消奶位 {_fmt_num(rn['healerHealLanded'])}）"
+        )
+    if rn_summary_parts:
+        lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + "；".join(rn_summary_parts))
 
     if len(waves) > 1:
         tot_dur = sum(w["duration"] for w in waves)
@@ -1733,6 +1836,18 @@ def render_digest_markdown(primary, waves, master, baseline=None):
             f"{_fmt_num(r['base'])} | {_fmt_num(r['self'])} | {_fmt_num(r['assist'])} | {_fmt_num(r['recv'])} | "
             f"{_fmt_num(direct_disp)}({_fmt_num(r['dps'])}/s) | {crit_s} | {_fmt_num(r['taken'])}/{_fmt_num(r['healGiven'])} | "
             f"{sv_s} | {flags_s} |"
+        )
+    rn_t2 = (primary.get("healReversalNetByTeam") or {}).get(2)
+    if rn_t2 and rn_t2.get("hits", 0) > 0:
+        c1_names = "、".join((primary.get("revCastersByTeam") or {}).get(1) or ["回复反转位"])
+        top_vics = sorted((rn_t2.get("byVictim") or {}).items(), key=lambda x: -x[1]["netHpDrop"])[:3]
+        vic_s = "，".join(f"{vn} 净{_fmt_num(vb['netHpDrop'])}(反噬{_fmt_num(vb['grossRevDmg'])}−奶{_fmt_num(vb['inRevHealLanded'])})" for vn, vb in top_vics)
+        lines.append("")
+        lines.append(
+            f"> *回复反转净贡献补充（**{c1_names}**，未计入上表常规直伤）：对敌表面反噬 {_fmt_num(rn_t2['grossRevDmg'])}，"
+            f"扣除反转窗内实奶 {_fmt_num(rn_t2['inRevHealLanded'])}（强奶/自回 {_fmt_num(rn_t2['selfOrForcedHealLanded'])} + 敌奶位 {_fmt_num(rn_t2['healerHealLanded'])}）后，"
+            f"**真实血条净掉血 {_fmt_num(rn_t2['netHpDrop'])}**（另禁疗抵消敌方奶位 {_fmt_num(rn_t2['healerHealLanded'])}）。"
+            f"分目标：{vic_s}。评估伤害贡献请以真实净掉血为准，勿直接取表面反噬总量。*"
         )
     lines.append("")
 
@@ -2442,6 +2557,35 @@ def run_selftest():
         md_base = render_digest_markdown(a_base, [a_base], master)
         md_cur = render_digest_markdown(a_cur, [a_cur], master, baseline=a_base)
 
+        # Synthetic heal-reversal net-contribution check (ネフェスティス forced enemy heal must be subtracted!)
+        rev_exp = json.loads(json.dumps(cur_exp))
+        rev_exp["actors"].append({
+            "key": 6, "name": "ネフェスティス", "team": 1, "kind": "P", "summon": False,
+            "dealt": 0, "taken": 0, "healingGiven": 10000, "hit": 0, "maxHit": 0,
+            "survival": {"minHpPct": 100.0, "endHpPct": 100.0, "dead": False, "deathCount": 0},
+            "abilities": [{"slot": 6, "slotName": "潜在", "id": 996, "level": 1, "name": "ネフェスティス",
+                           "talents": [{"i": 0, "type": 1094, "timing": "Block", "p": [120, 0, 0]}]}],
+            "talents": [],
+        })
+        rev_exp["events"] = list(rev_exp["events"]) + [
+            {"t": 10.0, "type": "heal", "atkKey": 4, "vicKey": 4, "vicTeam": 2, "amount": 100000, "nominal": 100000},
+            {"t": 10.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 4, "vicTeam": 2, "victim": "主C", "amount": 120000, "nominal": 120000, "comp2": "回复反噬"},
+            {"t": 13.0, "type": "heal", "atkKey": 4, "vicKey": 4, "vicTeam": 2, "amount": 0, "nominal": 100000},
+            {"t": 13.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 4, "vicTeam": 2, "victim": "主C", "amount": 120000, "nominal": 120000, "comp2": "回复反噬"},
+            {"t": 15.0, "type": "heal", "atkKey": 3, "vicKey": 4, "vicTeam": 2, "amount": 50000, "nominal": 50000},
+            {"t": 15.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 4, "vicTeam": 2, "victim": "主C", "amount": 60000, "nominal": 60000, "comp2": "回复反噬"},
+        ]
+        a_rev = analyze_single(p_cur, rev_exp, master)
+        md_rev = render_digest_markdown(a_rev, [a_rev], master)
+        rn2_d = a_rev["healReversalNetByTeam"][2]
+        net_rev_digest_ok = (
+            abs(rn2_d["grossRevDmg"] - 300000.0) < 1.0
+            and abs(rn2_d["inRevHealLanded"] - 150000.0) < 1.0
+            and abs(rn2_d["netHpDrop"] - 150000.0) < 1.0
+            and "真实净掉血 **15.0万**" in md_rev
+            and "回复反转净贡献补充（**ネフェスティス**" in md_rev
+        )
+
         checks = [
             ("quest resolved from master", "ショゴス討伐" in md_base and "推荐属性:水" in md_base),
             ("dead talent flagged on base", "[0触发告警]" in md_base and "凍結の聖杯" in md_base),
@@ -2467,6 +2611,7 @@ def run_selftest():
             ("enemy physical/magical hitType breakdown rendered", "敌方伤害类型构成" in md_base and "物理 **60.0%**" in md_base and "魔法 **40.0%**" in md_base and "[物60%/魔40%]" in md_base),
             ("over_skill auto/manual tags rendered", "[奥义·自动] **破防领域**" in md_base and "[奥义·可延后] **氷結斬**" in md_base),
             ("GiveTalent block debuff not false-flagged as dead talent", "ブロックしている敵の被ダメージ+10%（前衛のみ）**[变异] 条件[GiveTalent" not in md_base),
+            ("net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_digest_ok),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

@@ -942,7 +942,10 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     non_gear_atk_add0 = 0.0
     l2_skill_hp_atk_in_live = 0.0
 
-    # Infer true %ATK-scaled base power by stripping runtime calc.atkAdd from observed hits
+    # Infer true %ATK-scaled base power by stripping runtime calc.atkAdd from observed hits,
+    # and anchor panel_atk0 from calc.atkAdd[].base so in-battle/artifact %ATK bonuses are strictly
+    # additive on panel ATK (never multiplying flat HP/DEF->ATK additions or implicit passive %ATK).
+    rate_base_samples = []
     if events:
         ak_set = set(actor_keys) if actor_keys is not None else {actor.get("key")}
         pure_samples = []
@@ -954,8 +957,10 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
             adds = calc.get("atkAdd") or []
             if ap <= 0.0 or not adds:
                 continue
-            if any(float(aa.get("rate") or 0.0) != 0.0 for aa in adds):
-                continue
+            for aa in adds:
+                rb = float(aa.get("base") or 0.0)
+                if rb > 0.0:
+                    rate_base_samples.append(rb)
             add_sum = sum(float(aa.get("dPower") or 0.0) for aa in adds)
             h_hp = live_hp
             for aa in adds:
@@ -992,7 +997,20 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
 
     panel_atk_mult0 = max(0.1, 1.0 + eff0["main_eng_atk_pct"] / 100.0)
     inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
-    atk_mult0 = panel_atk_mult0 * inb_atk_mult0
+    implicit_inb_atk_pct = 0.0
+    if rate_base_samples:
+        panel_atk0 = statistics.median(rate_base_samples)
+        if 1.0 <= panel_atk0 <= atk_pre_conv0 + 5.0:
+            implicit_inb_atk_pct = max(
+                0.0,
+                (atk_pre_conv0 / max(1.0, panel_atk0) - 1.0) * 100.0 - passives["atk"] - eff0["atk_pct"],
+            )
+            inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + implicit_inb_atk_pct + eff0["atk_pct"]) / 100.0)
+            atk_chassis = panel_atk0 / panel_atk_mult0
+        else:
+            atk_chassis = atk_pre_conv0 / (panel_atk_mult0 * inb_atk_mult0)
+    else:
+        atk_chassis = atk_pre_conv0 / (panel_atk_mult0 * inb_atk_mult0)
 
     return {
         "unit_ctx": unit_ctx,
@@ -1002,6 +1020,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
             "maxLife": live_hp,
             "power": live_atk,
             "atkBase": atk_pre_conv0,
+            "panelAtk": atk_chassis * panel_atk_mult0,
             "gearConv": conv0,
             "def": live_def,
             "mdef": live_mdef,
@@ -1015,7 +1034,8 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
             "evasion": live_eva,
         },
         "hp_chassis": live_hp / hp_mult0,
-        "atk_chassis": atk_pre_conv0 / atk_mult0,
+        "atk_chassis": atk_chassis,
+        "implicit_inb_atk_pct": implicit_inb_atk_pct,
         "non_gear_atk_add0": non_gear_atk_add0,
         "l2_skill_hp_atk_in_live": l2_skill_hp_atk_in_live,
         "def_chassis": live_def / def_mult0,
@@ -1042,7 +1062,8 @@ def rebuild_stats(chassis, catalog, new_loadout):
     inb_aspd = max(passive_inb, eff["inbattle_aspd_max"])
     aspd = chassis["aspd_chassis"] * (1.0 + pot_aspd / 100.0) * (1.0 + eff["main_eng_aspd"] / 100.0) * (1.0 + inb_aspd / 100.0)
     panel_atk_mult = max(0.1, 1.0 + eff["main_eng_atk_pct"] / 100.0)
-    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + eff["atk_pct"]) / 100.0)
+    imp_atk = float(chassis.get("implicit_inb_atk_pct", 0.0))
+    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + eff["atk_pct"]) / 100.0)
     panel_atk = chassis["atk_chassis"] * panel_atk_mult
     atk_base = panel_atk * inb_atk_mult
     conv = (
@@ -1063,6 +1084,7 @@ def rebuild_stats(chassis, catalog, new_loadout):
         "maxLife": hp,
         "power": atk,
         "atkBase": atk_base,
+        "panelAtk": panel_atk,
         "gearConv": conv,
         "def": df,
         "mdef": mdf,
@@ -1116,6 +1138,7 @@ def detect_battle_environment(data):
     # Legacy regression docs call 9999 "训练场 / not_comparable" only because opponent rosters vary per match.
     is_pvp = (quest == 9999) or any(a.get("team") == 2 and a.get("kind") == "P" for a in actors)
     actor_team_by_key = {a.get("key"): (1 if a.get("team") == 1 else 2) for a in actors if a.get("key") is not None}
+    actor_name_by_key = {a.get("key"): (a.get("name") or f"#{a.get('key')}") for a in actors if a.get("key") is not None}
 
     rev_times = []
     rev_times_by_team = {1: [], 2: []}
@@ -1123,7 +1146,27 @@ def detect_battle_environment(data):
     heals_by_vic = collections.defaultdict(list)
     for ev in events:
         if ev.get("type") == "heal":
-            heals_by_vic[ev.get("vicKey")].append(ev)
+            heals_by_vic[ev.get("vicKey")].append([
+                float(ev.get("t") or 0.0),
+                float(ev.get("amount") or 0.0),
+                float(ev.get("nominal") or ev.get("amount") or 0.0),
+                ev.get("atkKey"),
+                False,  # matched flag for 1-to-1 reversal pairing
+            ])
+    rev_net_by_team = {
+        tm: {
+            "hits": 0,
+            "grossRevDmg": 0.0,
+            "inRevHealLanded": 0.0,
+            "netHpDrop": 0.0,
+            "selfOrForcedHealLanded": 0.0,
+            "selfOrForcedNetDrop": 0.0,
+            "healerHealLanded": 0.0,
+            "healerNetDrop": 0.0,
+            "byVictim": {},
+        }
+        for tm in (1, 2)
+    }
     for ev in events:
         if ev.get("type") == "dmg" and (ev.get("friendly") or "回复反噬" in str(ev.get("comp2") or "")):
             t = float(ev.get("t") or 0.0)
@@ -1133,14 +1176,53 @@ def detect_battle_environment(data):
             if vt not in (1, 2):
                 vt = actor_team_by_key.get(vk, 1)
             rev_times_by_team[vt].append(t)
-            amt = float(ev.get("nominal") or ev.get("amount") or 0)
-            # Match closest same-frame/nearby heal to infer exact reversal multiplier
-            near = [h for h in heals_by_vic.get(vk, []) if abs(float(h.get("t") or 0.0) - t) <= 0.12]
-            if near and amt > 0:
-                best_h = min(near, key=lambda h: abs(float(h.get("t") or 0.0) - t))
-                hamt = float(best_h.get("nominal") or best_h.get("amount") or 0)
-                if hamt > 0 and 0.5 <= (amt / hamt) <= 2.5:
-                    rev_ratios.append(round(amt / hamt, 2))
+            rev_landed = float(ev.get("amount") or 0.0)
+            rev_nom = float(ev.get("nominal") or rev_landed or 0.0)
+            # Greedy 1-to-1 match with closest unused same-frame heal (<= 0.15s) on same victim
+            cand_heals = [h for h in heals_by_vic.get(vk, []) if (not h[4]) and abs(h[0] - t) <= 0.15]
+            best_h = None
+            if cand_heals:
+                best_h = min(
+                    cand_heals,
+                    key=lambda h: (
+                        abs(h[0] - t),
+                        abs((rev_nom / h[2]) - 1.2) if (h[2] > 0.0 and rev_nom > 0.0) else 99.0,
+                    ),
+                )
+                best_h[4] = True
+                if best_h[2] > 0.0 and rev_nom > 0.0 and 0.5 <= (rev_nom / best_h[2]) <= 2.5:
+                    rev_ratios.append(round(rev_nom / best_h[2], 2))
+
+            h_landed = best_h[1] if best_h is not None else 0.0
+            h_atk = best_h[3] if best_h is not None else None
+            net_drop = rev_landed - h_landed
+            rn = rev_net_by_team[vt]
+            rn["hits"] += 1
+            rn["grossRevDmg"] += rev_landed
+            rn["inRevHealLanded"] += h_landed
+            rn["netHpDrop"] += net_drop
+            if best_h is not None:
+                h_atk_tm = actor_team_by_key.get(h_atk)
+                if h_atk == vk or h_atk_tm != vt:
+                    rn["selfOrForcedHealLanded"] += h_landed
+                    rn["selfOrForcedNetDrop"] += net_drop
+                else:
+                    rn["healerHealLanded"] += h_landed
+                    rn["healerNetDrop"] += net_drop
+            vnm = actor_name_by_key.get(vk, f"#{vk}")
+            vb = rn["byVictim"].setdefault(vnm, {"hits": 0, "grossRevDmg": 0.0, "inRevHealLanded": 0.0, "netHpDrop": 0.0})
+            vb["hits"] += 1
+            vb["grossRevDmg"] += rev_landed
+            vb["inRevHealLanded"] += h_landed
+            vb["netHpDrop"] += net_drop
+
+    for tm in (1, 2):
+        rn = rev_net_by_team[tm]
+        for fk in ("grossRevDmg", "inRevHealLanded", "netHpDrop", "selfOrForcedHealLanded", "selfOrForcedNetDrop", "healerHealLanded", "healerNetDrop"):
+            rn[fk] = round(rn[fk], 1)
+        for vnm, vb in rn["byVictim"].items():
+            for fk in ("grossRevDmg", "inRevHealLanded", "netHpDrop"):
+                vb[fk] = round(vb[fk], 1)
 
     def _merge_windows(ts):
         wins = []
@@ -1177,6 +1259,8 @@ def detect_battle_environment(data):
     first_act = {}
     dmg_count = collections.Counter()
     heal_count = collections.Counter()
+    norm_atk_times = collections.defaultdict(list)
+    heal_act_times = collections.defaultdict(list)
     emp_skill_mult = collections.defaultdict(list)
     emp_vic_taken_mult = collections.defaultdict(list)
     for ev in events:
@@ -1186,9 +1270,16 @@ def detect_battle_environment(data):
         if ak is not None and ak not in first_act and t >= 0.5:
             first_act[ak] = t
         if ev.get("type") == "dmg" and not ev.get("friendly"):
+            calc = ev.get("calc") or {}
             if ak is not None:
                 dmg_count[ak] += 1
-            calc = ev.get("calc") or {}
+                src = ev.get("source", 0)
+                ht = int(calc.get("hitType") if calc.get("hitType") is not None else (ev.get("calcHitType") or 1))
+                ap = float(calc.get("attackPower") or 0.0)
+                pw = float(calc.get("power") or 0.0)
+                ratio = (pw / ap) if (ap > 0.0 and pw > 0.0) else 1.0
+                if src in (0, 1) and ht != 3 and ratio <= 2.5:
+                    norm_atk_times[ak].append(t)
             if ak is not None and (calc.get("attackPower") or 0) > 0 and (calc.get("power") or 0) > 0:
                 r = float(calc["power"]) / float(calc["attackPower"])
                 if 0.4 <= r <= 4.0:
@@ -1197,6 +1288,7 @@ def detect_battle_environment(data):
                 emp_vic_taken_mult[vk].append(float(calc["takenMult"]))
         elif ev.get("type") == "heal" and ak is not None:
             heal_count[ak] += 1
+            heal_act_times[ak].append(t)
 
     return {
         "isPvp": is_pvp,
@@ -1205,6 +1297,7 @@ def detect_battle_environment(data):
         "healReversalRatio": rev_ratio,
         "healReversalHits": len(rev_times),
         "healReversalHitsByTeam": rev_hits_by_team,
+        "healReversalNetByTeam": rev_net_by_team,
         "healReversalWindows": rev_windows,
         "healReversalWindowsByTeam": rev_windows_by_team,
         "medianNonCritResidual": round(global_res, 3),
@@ -1212,6 +1305,8 @@ def detect_battle_environment(data):
             "firstAct": first_act,
             "dmgCount": dict(dmg_count),
             "healCount": dict(heal_count),
+            "normAtkTimes": dict(norm_atk_times),
+            "healActTimes": dict(heal_act_times),
             "empSkillMult": {k: statistics.median(v) for k, v in emp_skill_mult.items() if v},
             "empVicTakenMult": {k: statistics.median(v) for k, v in emp_vic_taken_mult.items() if v},
         },
@@ -1433,8 +1528,10 @@ def prepare_unit_l1_cache(data, actor, catalog):
             bucket_map[bkey]["amount"] += h["amount"]
             bucket_map[bkey]["nominal"] += h["nominal"]
             bucket_map[bkey]["basisDmg"] += h["basisDmg"]
+            bucket_map[bkey]["count"] += 1.0
         else:
             clone = dict(h)
+            clone["count"] = 1.0
             bucket_map[bkey] = clone
             bucket_order.append(clone)
 
@@ -1506,6 +1603,45 @@ def prepare_unit_l1_cache(data, actor, catalog):
                     continue
                 passive_revives.append(float((t.get("p") or [50])[0]))
 
+    # Calibrate observed normal-attack cycle = obs_anim_sec (ASPD-scaled) + atk_wait_sec (fixed 10f=0.333s)
+    job_name = str((actor.get("profile") or {}).get("job") or "")
+    atk_wait_sec = catalog.get_job_attack_wait_sec(job_name)
+    norm_ts = []
+    for h in sorted(normal_hit_samples, key=lambda x: x["t"]):
+        if not norm_ts or h["t"] - norm_ts[-1] >= 0.25:
+            norm_ts.append(h["t"])
+    norm_dts = [norm_ts[i + 1] - norm_ts[i] for i in range(len(norm_ts) - 1) if 0.55 <= norm_ts[i + 1] - norm_ts[i] <= 4.5]
+    if len(norm_dts) >= 2:
+        obs_norm_iv = statistics.median(norm_dts)
+    else:
+        obs_norm_iv = max(0.55, 190.0 / max(50.0, chassis["live0"]["atkSpeed"]) + atk_wait_sec)
+    obs_anim_sec = max(0.15, obs_norm_iv - atk_wait_sec)
+
+    # Infer per-unit heal-reversal windows & ratio directly from inc_stream for reversal-aware L1 periodic heals
+    rev_ts_u = sorted(ev["t"] for ev in inc_stream if ev["kind"] == "rev")
+    rev_windows_u = []
+    for rt in rev_ts_u:
+        if not rev_windows_u or rt - rev_windows_u[-1][1] > 4.5:
+            rev_windows_u.append([max(0.0, rt - 0.5), rt + 1.0])
+        else:
+            rev_windows_u[-1][1] = rt + 1.0
+    rev_ratios_u = []
+    heal_evs_u = [ev for ev in inc_stream if ev["kind"] == "heal" and ev["amount"] > 0.0]
+    for ev in inc_stream:
+        if ev["kind"] == "rev" and ev["amount"] > 0.0:
+            best_h = None
+            best_dt = 0.25
+            for hev in heal_evs_u:
+                dt_h = abs(hev["t"] - ev["t"])
+                if dt_h <= best_dt:
+                    best_dt = dt_h
+                    best_h = hev
+            if best_h is not None:
+                rr = ev["amount"] / best_h["amount"]
+                if 0.3 <= rr <= 3.0:
+                    rev_ratios_u.append(rr)
+    rev_ratio_u = statistics.median(rev_ratios_u) if rev_ratios_u else (1.2 if rev_ts_u else 0.0)
+
     return {
         "actor": actor,
         "key": key,
@@ -1518,6 +1654,8 @@ def prepare_unit_l1_cache(data, actor, catalog):
         "outHits": bucket_order,
         "normalSamples": norm_buckets,
         "incStream": inc_stream,
+        "revWindows": [(w[0], w[1]) for w in rev_windows_u],
+        "revRatio": rev_ratio_u,
         "osStamps": os_stamps,
         "osDur": os_dur,
         "as1Stamps": as1_stamps,
@@ -1525,6 +1663,8 @@ def prepare_unit_l1_cache(data, actor, catalog):
         "passiveRevives": passive_revives,
         "useNominal": is_pve_boss,
         "hasDebufferTrait": has_onhit_dot_trait,
+        "atkWaitSec": atk_wait_sec,
+        "obsAnimSec": obs_anim_sec,
         "direct0": sum(h["basisDmg"] for h in out_hits),
         "taken0": float(actor.get("taken") or 0.0),
     }
@@ -1538,8 +1678,9 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
     eff1 = st1["eff"]
     climit = float(st1["critLimit"])
 
-    # 1) Outgoing expected damage replay
+    # 1) Outgoing expected damage & raw-power barrier-shred replay
     total_dmg = 0.0
+    total_barrier_shred = 0.0
     d_base_atk = st1["atkBase"] - st0["atkBase"]
     d_gear_conv_hp = (st1["maxLife"] * (eff1["hp_to_atk_pct"] / 100.0)) - (st0["maxLife"] * (eff0["hp_to_atk_pct"] / 100.0))
     d_gear_conv_def = (
@@ -1561,6 +1702,10 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
         )
         return d_base_atk + d_gear_conv_hp * h["hpScaleObs"] + d_gear_conv_def + d_add
 
+    atk_wait_sec = float(ucache.get("atkWaitSec") or (10.0 / 30.0))
+    obs_anim_sec = float(ucache.get("obsAnimSec") or 1.0)
+    live_aspd0 = max(1.0, float(st0["atkSpeed"]))
+
     def _aspd_ratio_for_hit(h):
         pot_m = 1.0 + float(ch.get("pot_aspd", 0.0)) / 100.0
         pas_inb = float(ch.get("passive_inbattle_aspd", 0.0))
@@ -1568,7 +1713,13 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
         inb1 = max(pas_inb, eff1["inbattle_aspd_max"], eff1["os_aspd_5s"] if h["inOs5s"] else 0.0)
         a0 = ch["aspd_chassis"] * pot_m * (1.0 + eff0["main_eng_aspd"] / 100.0) * (1.0 + inb0 / 100.0)
         a1 = ch["aspd_chassis"] * pot_m * (1.0 + eff1["main_eng_aspd"] / 100.0) * (1.0 + inb1 / 100.0)
-        return a1 / max(1.0, a0)
+        if abs(a1 - a0) < 1e-6:
+            return 1.0
+        # Non-linear attack-cycle scaling: ASPD only scales Attacking(4) motion (obs_anim_sec),
+        # while m_attackInterval (atk_wait_sec = 10f = 0.333s) is fixed and unscaled by ASPD.
+        anim0 = obs_anim_sec * (live_aspd0 / max(1.0, a0))
+        anim1 = obs_anim_sec * (live_aspd0 / max(1.0, a1))
+        return (anim0 + atk_wait_sec) / max(0.15, anim1 + atk_wait_sec)
 
     pen_copies0 = eff0["bonus_pen_atk_pct"] / 10.0
     pen_copies1 = eff1["bonus_pen_atk_pct"] / 10.0
@@ -1617,6 +1768,8 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
             crit_r_a = ec1_a / max(1e-6, ec0_a)
             aspd_s = _aspd_ratio_for_hit(h)
             total_dmg += h_dmg * (as1_copies1 / as1_copies0) * base_ratio * dealt_r_a * crit_r_a * aspd_s
+            if h["hitType"] != 3:
+                total_barrier_shred += h.get("count", 1.0) * pow1 * (as1_copies1 / as1_copies0) * aspd_s
             continue
 
         d_os_atk = ch["atk_chassis"] * (1.0 + eff1["main_eng_atk_pct"] / 100.0) * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
@@ -1655,6 +1808,8 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
             trait_proc_ratio = 1.0
 
         total_dmg += h_dmg * base_ratio * dealt_ratio * crit_ratio * aspd_ratio * trait_proc_ratio
+        if h["hitType"] != 3:
+            total_barrier_shred += h.get("count", 1.0) * pow1 * aspd_ratio * trait_proc_ratio
 
     # Synthesize newly added #16 / #10 / #11 bonus hits when baseline had 0 copies
     if pen_copies0 == 0 and pen_copies1 > 0 and ucache["normalSamples"]:
@@ -1686,7 +1841,9 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
                 aspd_s = _aspd_ratio_for_hit(h)
                 b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * (non_gear_dm * df1_b) * max(0.2, h["takenMult"]) * ec1_b * aspd_s
                 total_dmg += b_dmg
+                total_barrier_shred += cnt * raw_p * aspd_s
     total_dmg = max(0.0, total_dmg)
+    barrier_dps = max(0.0, total_barrier_shred) / max(1.0, float(ucache["duration"]))
 
     # 2) Survival & HP trajectory replay
     max_hp = st1["maxLife"]
@@ -1724,6 +1881,11 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
                 if s + dt_s <= dur:
                     extra_heals.append((s + dt_s, max_hp * (dpct / 100.0)))
 
+    rev_windows = ucache.get("revWindows") or []
+    rev_ratio = float(ucache.get("revRatio") or 0.0)
+    def _in_rev_win(t_val):
+        return any(ws <= t_val <= we for ws, we in rev_windows)
+
     merged = list(ucache["incStream"]) + [{"t": t0, "kind": "extra_heal", "amount": a0} for t0, a0 in extra_heals]
     merged.sort(key=lambda x: x["t"])
 
@@ -1734,9 +1896,9 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
             old_m = max_hp
             max_hp = max(1.0, max_hp * ev["scale"])
             if max_hp > old_m:
-                cur_hp = min(max_hp, cur_hp + (max_hp - old_m))
-            else:
-                cur_hp = min(max_hp, cur_hp)
+                cur_hp = max(cur_hp, min(max_hp, cur_hp + (max_hp - old_m)))
+            # Verified from real-battle telemetry: when temporary MaxHP buff (e.g. モネモネ OS) expires,
+            # overflow CurrentLife is retained until damaged down (never clamped to lower max_hp).
         elif k == "barrier_set":
             barrier = max(barrier, ev["life"])
         elif k == "heal":
@@ -1747,12 +1909,34 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
             cur_hp += actual_gain
             net_heal_delta += actual_gain
         elif k == "extra_heal":
+            in_rev = (rev_ratio > 0.0 and _in_rev_win(t))
             if ev["amount"] >= 0:
-                gain = min(max_hp - cur_hp, ev["amount"])
+                h_nom = ev["amount"]
+                gain = max(0.0, min(max_hp - cur_hp, h_nom))
                 cur_hp += gain
                 net_heal_delta += gain
+                if in_rev and h_nom > 0.0:
+                    # Verified reversal law: hurt unit nets gain - rev_ratio*h_nom (-20% at 1.2x), full-HP unit nets -120%
+                    r_dmg = h_nom * rev_ratio
+                    cur_hp -= r_dmg
+                    total_mitigated_taken += r_dmg
+                    net_heal_delta -= r_dmg
             else:
-                cur_hp = max(1.0, cur_hp + ev["amount"])
+                h_rem = -ev["amount"]
+                if in_rev and h_rem > 0.0:
+                    if cur_hp >= max_hp - 1.0:
+                        saved = h_rem * rev_ratio
+                        cur_hp = min(max_hp, cur_hp + saved)
+                        total_mitigated_taken = max(0.0, total_mitigated_taken - saved)
+                        net_heal_delta += saved
+                    else:
+                        net_saved = h_rem * (rev_ratio - 1.0)
+                        cur_hp = min(max_hp, max(1.0, cur_hp + net_saved))
+                        total_mitigated_taken = max(0.0, total_mitigated_taken - h_rem * rev_ratio)
+                        net_heal_delta += net_saved
+                else:
+                    cur_hp = max(1.0, cur_hp - h_rem)
+                    net_heal_delta -= h_rem
         elif k == "rev":
             # Reversal damage scales with healRate change (ignores defense/barrier/evasion!)
             r_amt = ev["amount"] * hr_ratio
@@ -1777,12 +1961,23 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
                 def_ratio = max(0.05, new_b / ev["base"])
 
             d_amt = ev["amount"] * def_ratio * t_ratio * eva_factor
-            total_mitigated_taken += d_amt
-            absorbed = min(barrier, d_amt)
-            barrier -= absorbed
-            cur_hp -= (d_amt - absorbed)
+            if ev["hitType"] != 3 and barrier > 0.0:
+                # Verified from real-battle shieldTrace & ApplyBarrierDamage(int power):
+                # Barrier drains by raw `pow` (evasion still protects it; defense/dealt/taken mults do NOT).
+                bar_hit = (ev["pow"] if ev["pow"] > 0.0 else ev["amount"]) * eva_factor
+                if barrier >= bar_hit:
+                    barrier -= bar_hit
+                    hp_loss = 0.0
+                else:
+                    rem_frac = (bar_hit - barrier) / max(1e-9, bar_hit)
+                    barrier = 0.0
+                    hp_loss = d_amt * rem_frac
+            else:
+                hp_loss = d_amt
+            total_mitigated_taken += hp_loss
+            cur_hp -= hp_loss
 
-        if k in ("dmg", "rev"):
+        if k in ("dmg", "rev", "extra_heal"):
             if cur_hp <= 0.0:
                 if revives:
                     rev_pct = revives.pop(0)
@@ -1812,6 +2007,7 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout):
     return {
         "stats": st1,
         "expectedDamage": total_dmg,
+        "barrierDps": barrier_dps,
         "expectedTaken": total_mitigated_taken,
         "minHpPct": min_hp_pct,
         "endHpPct": end_hp_pct,
@@ -2108,6 +2304,8 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         "blindChance": 0.0,
         "freezeExecChance": 0.0,
         "locksNormal": ("通常回復/攻撃を行わなくなる" in desc or "回復と攻撃を行わなくなる" in desc),
+        "warifuri": ("割り振" in desc),
+        "windupSec": 0.0,
         "hits": 1,
         "targets": 1,
     }
@@ -2180,7 +2378,44 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         spec["blindChance"] = 0.25
     if "凍結状態の敵に攻撃した場合" in desc and "即死" in desc:
         spec["freezeExecChance"] = 0.35 if "中確率" in desc else 0.15
+    if spec["vanHpPerm"] > 0.0 and spec["barrierMaxHpPct"] > 0.0:
+        # Verified from real-battle shieldTrace/hpTrace: シャーコット OS lands ~1.3s after cast
+        spec["windupSec"] = 1.3
     return spec
+
+
+def _extract_passive_os_first_cd_mult(actor):
+    """Return multiplicative first-OS-CD factor from character non-gear Passive type=1038 talents.
+
+    Verified from real exports on シャーコット (firstCool=15s, passive 1038 p=[50,1,0]):
+      - 0x -10% engraving -> 15 * 0.50 * 1.00 = 7.50s (observed 7.47-7.53s)
+      - 1x -10% engraving -> 15 * 0.50 * 0.90 = 6.75s (observed 6.73s)
+      - 2x -10% engraving -> 15 * 0.50 * 0.80 = 6.00s (observed 6.03-6.07s)
+    """
+    abs_list = actor.get("abilities") or []
+    prof = actor.get("profile") or {}
+    if not abs_list and actor.get("kind") == "P" and prof.get("unitId") == 30:
+        return 0.50  # GC'd enemy シャーコット fallback (狂乱の芳香破 -50%)
+    mult = 1.0
+    for ab in abs_list:
+        is_gear = (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10))
+        if is_gear:
+            continue
+        for t in ab.get("talents") or []:
+            if t.get("type") != 1038:
+                continue
+            if str(t.get("timing") or "") != "Passive":
+                continue
+            if "GiveTalent" in str(t.get("cond") or ""):
+                continue
+            p = t.get("p") or []
+            if not p:
+                continue
+            pv = float(p[0])
+            # p[1] == 1 denotes OverSkill first-CD reduction (e.g. [50, 1, 0])
+            if pv > 0.0 and (len(p) < 2 or int(p[1]) == 1):
+                mult *= max(0.15, 1.0 - pv / 100.0)
+    return max(0.15, mult)
 
 
 def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overrides=None):
@@ -2194,6 +2429,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
     first_act = est.get("firstAct") or {}
     dmg_count = est.get("dmgCount") or {}
     heal_count = est.get("healCount") or {}
+    norm_atk_times = est.get("normAtkTimes") or {}
+    heal_act_times = est.get("healActTimes") or {}
     emp_skill_med = est.get("empSkillMult") or {}
     emp_vic_tm_med = est.get("empVicTakenMult") or {}
 
@@ -2217,18 +2454,23 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         # Remove self HP->ATK skill buff if it was already baked into live.power snapshot (avoid L2 double-count)
         l2_power = max(1.0, st["power"] - float(ch.get("l2_skill_hp_atk_in_live", 0.0)))
 
-        # Passive status procs from abilities (freeze / instant death / substitution 1060)
+        # Passive status procs from abilities (freeze / instant death / substitution 1060 / on-hit OS CD 1038 / freeze aura 1006)
         freeze_on_hit = 0.0
         exec_on_hit = 0.0
         sub_base = 0.0
         sub_os = 0.0
+        hit_os_cd_red_sec = 0.0
+        team_frz_vuln = 1.0
+        rev_aura_ratio = 0.0
         passive_revs = []
         for ab in a.get("abilities") or []:
             is_gear = (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10))
+            ab_text = str(ab.get("name") or "") + str(ab.get("desc") or "")
             for t in ab.get("talents") or []:
                 tid = t.get("type")
                 pv = float((t.get("p") or [0])[0])
                 cond = str(t.get("cond") or "")
+                timing = str(t.get("timing") or "")
                 if tid == 515:
                     freeze_on_hit = max(freeze_on_hit, 0.35)
                 elif tid == 519 and kind == "P":
@@ -2238,6 +2480,16 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
                         sub_os = max(sub_os, pv / 100.0)
                     else:
                         sub_base = max(sub_base, pv / 100.0)
+                elif tid == 1038 and timing == "BlockIgnoreHeal" and pv > 0.0 and not is_gear:
+                    # SkillWaitTimeShortening on BlockIgnoreHeal (e.g. T.O.W.E.R.typeR p=[5,1,0] -> 0.5s per body hit)
+                    hit_os_cd_red_sec = max(hit_os_cd_red_sec, pv * 0.1)
+                elif tid == 1006 and pv < 0.0 and not is_gear:
+                    # Team-wide frozen vulnerability aura (e.g. 極北の永久凍土葬 cond=GiveTalent(1) p=[-30] -> 1.30x)
+                    if ("凍結" in ab_text or "凍土" in ab_text) and ("GiveTalent" in cond or "GiveTalent" in timing or "被ダメージ" in ab_text):
+                        team_frz_vuln = max(team_frz_vuln, 1.0 + abs(pv) / 100.0)
+                elif tid == 1094 and pv > 0.0 and not is_gear:
+                    # Dynamic skill-driven heal reversal aura (e.g. ネフェスティス p=[120,0,0] active during AS1/OS)
+                    rev_aura_ratio = max(rev_aura_ratio, pv / 100.0)
                 elif tid == 1041 and not is_gear:
                     if "AutoSkill2Level" in cond and "AutoSkill2Level(3)" not in cond:
                         continue
@@ -2265,34 +2517,51 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         # Verified via GameAssembly.dll: BattleObject.ChangeMotionSpeedForAttackSpeed scales Spine motion
         # timeScale = m_attackSpeed * 0.01f during Attacking(4), while m_attackInterval (10f=0.333s) is
         # fixed and only ticks outside Attacking(4).
+        # Use deduped median inter-swing interval (matching L1) so multi-target volleys / pen procs do not
+        # artificially inflate attack speed and barrier-absorbed hits do not artificially deflate it.
         atk_wait_sec = catalog.get_job_attack_wait_sec(job) if kind != "C" else 999.0
-        sv_obs = a.get("survival") or {}
-        alive_dur = float(sv_obs.get("deathTime") or dur_obs) - engage_t
-        alive_dur = max(3.0, alive_dur)
         obs_acts = h_cnt if is_healer else d_cnt
-        if obs_acts >= 3:
-            base_iv = max(0.45, min(4.5, alive_dur / float(obs_acts)))
+        src_ts_map = heal_act_times if is_healer else norm_atk_times
+        raw_ts = []
+        for ak in all_keys:
+            raw_ts.extend(src_ts_map.get(ak) or ())
+        raw_ts.sort()
+        dedup_ts = []
+        for ts in raw_ts:
+            if not dedup_ts or ts - dedup_ts[-1] >= 0.25:
+                dedup_ts.append(ts)
+        swing_dts = [
+            dedup_ts[i + 1] - dedup_ts[i]
+            for i in range(len(dedup_ts) - 1)
+            if 0.55 <= dedup_ts[i + 1] - dedup_ts[i] <= 4.5
+        ]
+        if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer):
+            atk_interval = 999.0
+            atk_anim_sec = 0.0
+            atk_wait_sec = 999.0
+        elif len(swing_dts) >= 2:
+            base_iv = max(0.55, min(4.5, statistics.median(swing_dts)))
             base_anim_sec = max(0.15, base_iv - atk_wait_sec)
             aspd_scale = st["atkSpeed"] / max(1.0, ch["live0"]["atkSpeed"])
             atk_anim_sec = max(0.12, base_anim_sec / max(0.3, aspd_scale))
             atk_interval = atk_anim_sec + atk_wait_sec
         else:
-            if kind == "C" or (obs_acts == 0 and (a.get("dealt") or 0) == 0 and not is_healer):
-                atk_interval = 999.0
-                atk_anim_sec = 0.0
-                atk_wait_sec = 999.0
-            else:
-                atk_anim_sec = max(0.25, 190.0 / max(50.0, st["atkSpeed"]))
-                atk_interval = atk_anim_sec + atk_wait_sec
+            atk_anim_sec = max(0.25, 190.0 / max(50.0, st["atkSpeed"]))
+            atk_interval = atk_anim_sec + atk_wait_sec
 
         sm_vals = [emp_skill_med[ak] for ak in all_keys if ak in emp_skill_med]
         norm_mult = statistics.median(sm_vals) if sm_vals else (1.0 if kind == "P" else 1.2)
+        atk_rate_base = float(st.get("panelAtk") or l2_power)
         if kind != "P" and not prof and d_cnt > 0:
             l2_power = max(l2_power, float(a.get("dealt") or 0) / d_cnt * 1.25)
+            atk_rate_base = l2_power
 
         skills_parsed = [_parse_skill_spec(sk, pos, catalog=catalog) for sk in (prof.get("skills") or []) if sk.get("kind") in ("奥义", "自动1")]
+        if rev_aura_ratio <= 0.0 and any(s["bilateralRegenPct"] > 0.0 for s in skills_parsed):
+            rev_aura_ratio = 1.20  # Fallback for GC'd enemy ネフェスティス (abilities == [])
         os_ov = os_delay_overrides.get((team, name)) or os_delay_overrides.get(name) or {}
-        os_delay_sec = max(0.0, float(os_ov.get("delaySec") or 0.0)) if isinstance(os_ov, dict) else max(0.0, float(os_ov or 0.0))
+        raw_d = float(os_ov.get("delaySec") or 0.0) if isinstance(os_ov, dict) else float(os_ov or 0.0)
+        os_delay_sec = max(-3.0, raw_d) if team == 1 else max(0.0, raw_d)
         os_first_cast_sec = (
             float(os_ov["firstCastSec"])
             if (isinstance(os_ov, dict) and os_ov.get("firstCastSec") is not None)
@@ -2336,9 +2605,10 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         for p in eff["taken_hp20_van_red"]:
             t_hp20 *= max(0.0, 1.0 - p / 100.0)
 
-        # Fallback for GC'd enemy units (abilities == []) using observed calc.takenMult & mirror unit passives
+        # Fallback for GC'd enemy units (abilities == []) using observed calc.takenMult & mirror unit passives.
+        # Citadel (kind=="C") mitigation is modeled dynamically in deal_hit (alive-vanguard staircase + substitution).
         tm_vals = [emp_vic_tm_med[ak] for ak in all_keys if ak in emp_vic_tm_med]
-        if not (a.get("abilities") or []) and tm_vals:
+        if kind != "C" and not (a.get("abilities") or []) and tm_vals:
             emp_tm = statistics.median(tm_vals)
             t_phys = emp_tm
             t_mag = emp_tm
@@ -2347,7 +2617,9 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             passive_revs = [50.0]
             sub_base = 0.30
             sub_os = 0.60
+            hit_os_cd_red_sec = 0.5
 
+        passive_os_first_cd_mult = _extract_passive_os_first_cd_mult(a)
         units.append({
             "key": k,
             "name": name,
@@ -2358,6 +2630,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "isHealer": is_healer,
             "maxLife": max_hp,
             "power": l2_power,
+            "atkRateBase": atk_rate_base,
+            "osAtkPct": eff["os_atk_pct"],
             "def": st["def"],
             "mdef": st["mdef"],
             "critRate": st["critRate"],
@@ -2382,6 +2656,10 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "execOnHit": exec_on_hit,
             "subBase": sub_base,
             "subOs": sub_os,
+            "hitOsCdRedSec": hit_os_cd_red_sec,
+            "passiveOsFirstCdMult": passive_os_first_cd_mult,
+            "teamFrzVuln": team_frz_vuln,
+            "revAuraRatio": rev_aura_ratio,
             "revives": passive_revs + list(eff["revives"]),
             "dPhys": d_phys, "dMag": d_mag, "dAll": d_all,
             "dHp80": d_hp80, "dFrz": d_frz, "dBlk": d_blk,
@@ -2423,22 +2701,25 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     cits_by_team = {1: [], 2: []}
     non_cits_by_team = {1: [], 2: []}
     prot_by_team = {1: [], 2: []}
+    rev_casters_by_team = {1: [], 2: []}
 
     for idx, u in enumerate(tpl["units"]):
         rng = random.Random((seed * 1000003) ^ (trial_idx * 9973) ^ (u["team"] * 313) ^ (idx * 37))
         os_cd_red = min(0.6, u["eff"]["os_first_cd_pct"] / 100.0)
+        pas_os_mult = float(u.get("passiveOsFirstCdMult", 1.0))
         sk_states = []
         for sk in u["skills"]:
-            fc = sk["firstCool"] * (1.0 - os_cd_red) if sk["kind"] == "奥义" else sk["firstCool"]
+            raw_fc = sk["firstCool"] * pas_os_mult * (1.0 - os_cd_red) if sk["kind"] == "奥义" else sk["firstCool"]
+            fc = raw_fc
             if sk["kind"] == "奥义" and not sk.get("autoActivate", False):
                 if is_pvp and u.get("osFirstCastSec") is None:
                     fc += 3.0  # Player.SkillAutoWaitFrame = 90f (3.0s) for non-auto OS in auto-battle PvP
                 fc_abs = u.get("osFirstCastSec")
                 if fc_abs is not None:
-                    fc = max(fc, float(fc_abs))
-                d_sec = max(0.0, float(u.get("osDelaySec") or 0.0))
-                if d_sec > 0.0:
-                    fc += d_sec
+                    fc = max(raw_fc, float(fc_abs))
+                d_sec = float(u.get("osDelaySec") or 0.0)
+                if d_sec != 0.0:
+                    fc = max(raw_fc, fc + max(-3.0, d_sec))
             sk_states.append([sk, fc, -1.0, 0, -1.0])  # [spec, cd, activeUntil, fired, subTick]
         su = {
             "u": u,
@@ -2469,12 +2750,14 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "dealt": 0.0,
             "healNet": 0.0,
             "revLoss": 0.0,
+            "revHealIn": 0.0,
             "as1LockDelaySec": 0.0,
             "as1CancelledByOs": 0,
             "as1CastTimes": [],
             "osCastTimes": [],
             "killedByExec": False,
             "killedByRev": False,
+            "lastHitCdStep": -1,
             "skills": sk_states,
         }
         st_units.append(su)
@@ -2488,13 +2771,52 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 vans_by_team[tm].append(su)
             if u["subBase"] > 0 or u["subOs"] > 0:
                 prot_by_team[tm].append(su)
+            if u.get("revAuraRatio", 0.0) > 0.0:
+                rev_casters_by_team[tm].append(su)
+
+    if rev_ratio <= 0.0:
+        rev_ratio = max(
+            (rc["u"].get("revAuraRatio", 0.0) for tm in (1, 2) for rc in rev_casters_by_team[tm]),
+            default=0.0,
+        )
 
     # [allHpPct, defPct, mdefPct, until, aspdPct, aspdUntil, vanHpPct, vanUntil]
     tb1 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0]
     tb2 = [0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0]
     team_buffs = {1: tb1, 2: tb2}
+    cur_step = [0]
+    frz_vuln_by_team = {1: 1.0, 2: 1.0}
+    pending_effects = []
+
+    def _shorten_os_cd_on_body_hit(vic_su, t):
+        red = vic_su["u"].get("hitOsCdRedSec", 0.0)
+        if red <= 0.0 or not vic_su["alive"] or vic_su["lastHitCdStep"] == cur_step[0]:
+            return
+        vic_su["lastHitCdStep"] = cur_step[0]
+        for o_sks in vic_su["skills"]:
+            if o_sks[0]["kind"] == "奥义" and t > o_sks[2] and o_sks[1] > 0.0:
+                o_sks[1] = max(0.0, o_sks[1] - red)
+
+    def _apply_van_perm_and_barrier(caster_su, sp, t):
+        my_tm = caster_su["u"]["team"]
+        for al in vans_by_team[my_tm]:
+            if al["alive"]:
+                al["permHpPct"] += sp["vanHpPerm"]
+                refresh_max_hp(al, t)
+                if sp["barrierMaxHpPct"] > 0.0:
+                    b_new = al["maxHp"] * sp["barrierMaxHpPct"]
+                    if b_new > al["barrier"]:
+                        al["barrier"] = b_new
 
     def is_reversal_at(t, team):
+        enemy_tm = 2 if team == 1 else 1
+        casters = rev_casters_by_team[enemy_tm]
+        if casters:
+            # Dynamic skill-driven heal reversal (type=1094): active ONLY while enemy reversal caster's AS1 or OS is active
+            for rc in casters:
+                if rc["alive"] and any(t <= o_sks[2] for o_sks in rc["skills"]):
+                    return True
+            return False
         if not rev_on:
             return False
         wins = rev_wins_by_team.get(team) or []
@@ -2518,9 +2840,9 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         new_m = su["baseMaxHp"] * (1.0 + (su["permHpPct"] + t_hp + v_hp + self_b) * 0.01)
         old_m = su["maxHp"]
         if new_m > old_m + 1.0:
-            su["hp"] = min(new_m, su["hp"] + (new_m - old_m))
-        elif new_m < old_m - 1.0:
-            su["hp"] = min(new_m, su["hp"])
+            su["hp"] = max(su["hp"], min(new_m, su["hp"] + (new_m - old_m)))
+        # Verified from real-battle telemetry: when temporary MaxHP buff (e.g. モネモネ OS) expires,
+        # overflow HP (su["hp"] > new_m) is retained until damaged down, keeping CurrentLife->ATK buffs active.
         su["maxHp"] = new_m
 
     def handle_collapse(su, t, by_exec=False, by_rev=False):
@@ -2559,19 +2881,23 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             target_su["hp"] -= rev_dmg
             target_su["healNet"] -= rev_dmg
             target_su["revLoss"] += rev_dmg
+            target_su["revHealIn"] += gain
             if target_su["hp"] <= 0.0:
                 handle_collapse(target_su, t, by_rev=True)
+            elif rev_dmg > 0.0:
+                _shorten_os_cd_on_body_hit(target_su, t)
 
     def deal_hit(atk_su, vic_su, atk_val, mult, hit_type, t, can_proc=True):
+        """Apply one hit; returns True iff the hit landed and penetrated barrier to deal >0 HP damage."""
         if not vic_su["alive"]:
-            return
+            return False
         au = atk_su["u"]
         vu = vic_su["u"]
         rng = atk_su["rng"]
         if t <= atk_su["blindUntil"] and rng.random() < 0.45:
-            return
+            return False
         if vu["evaProb"] > 0.0 and rng.random() < vu["evaProb"]:
-            return
+            return False
 
         if vu["kind"] == "C":
             for pr in prot_by_team[vu["team"]]:
@@ -2583,9 +2909,22 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     break
 
         if t <= vic_su["os3sUntil"] and vu["osInvuln"]:
-            return
+            return False
 
         pow_v = atk_val * mult
+        # Verified from real-battle shieldTrace & DamageCalculater.ApplyBarrierDamage(int power):
+        # Barrier intercepts non-true (hitType != 3) hits at raw `power` BEFORE defense,
+        # damage-dealt (df), damage-taken (tf), crit, attribute, and arena scale.
+        # Even the breaking hit (0 < barrier <= pow_v) is fully absorbed with 0 HP spillover & no CC proc.
+        if hit_type != 3 and vic_su["barrier"] > 0.0:
+            if pow_v <= 0.0:
+                return False
+            if vic_su["barrier"] > pow_v:
+                vic_su["barrier"] -= pow_v
+            else:
+                vic_su["barrier"] = 0.0
+            return False
+
         if hit_type == 3:
             base_d = pow_v
             df = au["dAll"]
@@ -2618,6 +2957,16 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             tf *= vu["tHp50"]
         if vu["tHp20"] != 1.0 and vic_hp <= vic_mhp * 0.2:
             tf *= vu["tHp20"]
+        # PvP Citadel alive-vanguard damage reduction staircase: -30% per alive vanguard (max 3 -> -90%),
+        # stacks multiplicatively with substitution (e.g., T.O.W.E.R. 0.70/0.40 -> 0.07/0.04/0.28/0.49).
+        if is_pvp and vu["kind"] == "C":
+            alive_vans = sum(1 for v in vans_by_team[vu["team"]] if v["alive"])
+            tf *= max(0.10, 1.0 - 0.30 * min(3, alive_vans))
+        # Team-wide frozen vulnerability aura (e.g. ヒメリナ 極北の永久凍土葬 GiveTalent -30% -> 1.30x for all allies)
+        if t <= vic_su["freezeUntil"]:
+            fv = frz_vuln_by_team[au["team"]]
+            if fv != 1.0:
+                tf *= fv
 
         if hit_type != 3:
             c_rate = au["critRateNoCap"] + (au["as1Crit3s"] if t <= atk_su["as13sUntil"] else 0.0) + (au["osCrit3s"] if t <= atk_su["os3sUntil"] else 0.0)
@@ -2629,20 +2978,15 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
 
         dmg = base_d * df * tf * c_mult * arena_scale
         if dmg <= 0.0:
-            return
-        pool = vic_hp + vic_su["barrier"]
-        atk_su["dealt"] += (dmg if dmg < pool else pool)
-        if vic_su["barrier"] > 0.0:
-            if vic_su["barrier"] >= dmg:
-                vic_su["barrier"] -= dmg
-                return
-            dmg -= vic_su["barrier"]
-            vic_su["barrier"] = 0.0
+            return False
+        atk_su["dealt"] += (dmg if dmg < vic_hp else vic_hp)
         vic_su["hp"] = vic_hp - dmg
 
         if vic_su["hp"] <= 0.0:
             handle_collapse(vic_su, t)
-            return
+            return True
+
+        _shorten_os_cd_on_body_hit(vic_su, t)
 
         if can_proc and vu["kind"] != "C":
             rb = vu["resBonus"]
@@ -2653,12 +2997,16 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 if rng.random() < max(0.02, au["execOnHit"] - rb):
                     vic_su["hp"] = 0.0
                     handle_collapse(vic_su, t, by_exec=True)
+        return True
 
     winner = 0
     end_t = tpl["maxSec"]
     for step in range(1, max_steps + 1):
+        cur_step[0] = step
         t = step * dt
         rev_by_team = {1: is_reversal_at(t, 1), 2: is_reversal_at(t, 2)}
+        frz_vuln_by_team[1] = max((x["u"].get("teamFrzVuln", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
+        frz_vuln_by_team[2] = max((x["u"].get("teamFrzVuln", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
         check_hp_step = (step % 5 == 0)
 
         for su in st_units:
@@ -2674,6 +3022,16 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 if abs((t % iv) - dt) < 1e-5 and t >= iv - 0.01:
                     apply_heal(su, su["maxHp"] * (pct * 0.01), t, rev_by_team[su["u"]["team"]])
 
+        if pending_effects:
+            still_pending = []
+            for eff_t, eff_su, eff_sp in pending_effects:
+                if t + 1e-6 >= eff_t:
+                    if eff_su["alive"]:
+                        _apply_van_perm_and_barrier(eff_su, eff_sp, t)
+                else:
+                    still_pending.append((eff_t, eff_su, eff_sp))
+            pending_effects = still_pending
+
         for su in st_units:
             if not su["alive"]:
                 continue
@@ -2684,10 +3042,13 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             my_team = u["team"]
             foe_team = 2 if my_team == 1 else 1
             cur_atk = u["power"]
+            atk_rb = u["atkRateBase"]
+            if u["osAtkPct"] > 0.0 and t <= su["osActiveUntil"]:
+                cur_atk += atk_rb * (u["osAtkPct"] * 0.01)
             for sks in su["skills"]:
                 if t <= sks[2]:
                     sp = sks[0]
-                    cur_atk += u["power"] * (sp["atkRateDur"] * 0.01) + su["hp"] * (sp["hpToAtkDur"] * 0.01)
+                    cur_atk += atk_rb * (sp["atkRateDur"] * 0.01) + su["hp"] * (sp["hpToAtkDur"] * 0.01)
 
             as1_fired_this_step = False
             for sks in su["skills"]:
@@ -2722,6 +3083,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     dur_s = sp["duration"]
                     if dur_s > 0.0:
                         sks[2] = t + dur_s
+                        if u.get("revAuraRatio", 0.0) > 0.0:
+                            rev_by_team[foe_team] = True
                     if is_os:
                         su["osCastTimes"].append(round(t, 2))
                         # Player.ActivateSkill -> StopAutoSkillForPassiveSkill("オーバースキル発動", -1, true):
@@ -2750,15 +3113,12 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
 
                     if sp["locksNormal"] and dur_s > 0.0:
                         su["lockUntil"] = max(su["lockUntil"], t + dur_s)
-                    if sp["vanHpPerm"] > 0.0 and sks[3] == 1:
-                        for al in vans_by_team[my_team]:
-                            if al["alive"]:
-                                al["permHpPct"] += sp["vanHpPerm"]
-                                refresh_max_hp(al, t)
-                                if sp["barrierMaxHpPct"] > 0.0:
-                                    b_new = al["maxHp"] * sp["barrierMaxHpPct"]
-                                    if b_new > al["barrier"]:
-                                        al["barrier"] = b_new
+                    if sp["vanHpPerm"] > 0.0:
+                        w_sec = float(sp.get("windupSec") or 0.0)
+                        if w_sec > 0.0:
+                            pending_effects.append((t + w_sec, su, sp))
+                        else:
+                            _apply_van_perm_and_barrier(su, sp, t)
                     if sp["teamHpBuff"] > 0.0:
                         tb = team_buffs[my_team]
                         act = (t <= tb[3])
@@ -2792,7 +3152,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     if sp["healCitadelPct"] > 0.0:
                         for al in cits_by_team[my_team]:
                             if al["alive"]:
-                                al["hp"] = min(al["maxHp"], al["hp"] + al["maxHp"] * sp["healCitadelPct"])
+                                al["hp"] = max(al["hp"], min(al["maxHp"], al["hp"] + al["maxHp"] * sp["healCitadelPct"]))
                     if sp["bilateralTargetAtkHeal"] > 0.0:
                         sks[4] = t + 3.0
                         for al in non_cits_by_team[1] + non_cits_by_team[2]:
@@ -2801,17 +3161,19 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     if sp["atkRateNext"] > 0.0 and sp["atkRateNext"] > su["nextAtkBonusPct"]:
                         su["nextAtkBonusPct"] = sp["atkRateNext"]
 
-                    if sp["stopSec"] > 0.0 or sp["hits"] > 1:
+                    if sp["stopSec"] > 0.0 or (sp["hits"] > 1 and dur_s <= 0.0):
                         foes = [f for f in vans_by_team[foe_team] if f["alive"]]
                         if not foes:
                             foes = [f for f in by_team[foe_team] if f["alive"]]
-                        hit_atk = cur_atk * (1.0 + su["nextAtkBonusPct"] * 0.01)
+                        hit_atk = cur_atk + atk_rb * (su["nextAtkBonusPct"] * 0.01)
                         su["nextAtkBonusPct"] = 0.0
                         ht_use = 2 if sp["stopSec"] > 0.0 else u["hitType"]
                         for vic in foes[:sp["targets"]]:
+                            any_pen = False
                             for _ in range(sp["hits"]):
-                                deal_hit(su, vic, hit_atk, 1.0, ht_use, t)
-                            if vic["alive"] and vic["u"]["kind"] != "C":
+                                if deal_hit(su, vic, hit_atk, 1.0, ht_use, t):
+                                    any_pen = True
+                            if any_pen and vic["alive"] and vic["u"]["kind"] != "C":
                                 if sp["stopSec"] > 0.0 and su["rng"].random() < 0.75:
                                     vic["stopUntil"] = max(vic["stopUntil"], t + sp["stopSec"])
                                 if sp["blindChance"] > 0.0 and su["rng"].random() < sp["blindChance"]:
@@ -2847,32 +3209,61 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     if lowest is not None:
                         apply_heal(lowest, cur_atk, t, rev_by_team[my_team])
                 else:
-                    targets = [f for f in vans_by_team[foe_team] if f["alive"]]
-                    if not targets:
-                        targets = [f for f in cits_by_team[foe_team] if f["alive"]]
+                    n_tgt = 1
+                    n_hits = 1
+                    exec_f = 0.0
+                    is_warifuri = False
+                    for sks in su["skills"]:
+                        if t <= sks[2]:
+                            if sks[0]["targets"] > n_tgt:
+                                n_tgt = sks[0]["targets"]
+                            if sks[0]["hits"] > n_hits:
+                                n_hits = sks[0]["hits"]
+                            if sks[0]["freezeExecChance"] > exec_f:
+                                exec_f = sks[0]["freezeExecChance"]
+                            if sks[0].get("warifuri"):
+                                is_warifuri = True
+                    if is_warifuri:
+                        # 割り振り: round-robin over alive vanguards + alive citadel (N=4,T=5->2,1,1,1; N=3,T=5->2,2,1)
+                        pool = [f for f in vans_by_team[foe_team] if f["alive"]] + [c for c in cits_by_team[foe_team] if c["alive"]]
+                        if not pool:
+                            pool = [f for f in non_cits_by_team[foe_team] if f["alive"]]
+                        volley_targets = [pool[i % len(pool)] for i in range(n_tgt)] if pool else []
+                    else:
+                        targets = [f for f in vans_by_team[foe_team] if f["alive"]]
                         if not targets:
-                            targets = [f for f in non_cits_by_team[foe_team] if f["alive"]]
-                    if targets:
-                        n_tgt = 1
-                        exec_f = 0.0
-                        for sks in su["skills"]:
-                            if t <= sks[2]:
-                                if sks[0]["targets"] > n_tgt:
-                                    n_tgt = sks[0]["targets"]
-                                if sks[0]["freezeExecChance"] > exec_f:
-                                    exec_f = sks[0]["freezeExecChance"]
-                        hit_atk = cur_atk * (1.0 + su["nextAtkBonusPct"] * 0.01)
+                            targets = [f for f in cits_by_team[foe_team] if f["alive"]]
+                            if not targets:
+                                targets = [f for f in non_cits_by_team[foe_team] if f["alive"]]
+                        volley_targets = targets[:n_tgt]
+                    if volley_targets:
+                        hit_atk = cur_atk + atk_rb * (su["nextAtkBonusPct"] * 0.01)
                         su["nextAtkBonusPct"] = 0.0
                         pc = u["penCopies"]
-                        for vic in targets[:n_tgt]:
-                            deal_hit(su, vic, hit_atk, u["normMult"], u["hitType"], t)
-                            for _ in range(pc):
-                                if vic["alive"]:
-                                    deal_hit(su, vic, hit_atk, 0.10, 3, t, can_proc=False)
-                            if vic["alive"] and exec_f > 0.0 and t <= vic["freezeUntil"] and vic["hp"] <= vic["maxHp"] * 0.30:
-                                if vic["u"]["kind"] == "P" and su["rng"].random() < exec_f:
-                                    vic["hp"] = 0.0
-                                    handle_collapse(vic, t, by_exec=True)
+                        frozen_before = {id(v): (t <= v["freezeUntil"]) for v in volley_targets}
+                        exec_popped = set()
+                        for vic in volley_targets:
+                            for _h in range(n_hits):
+                                if not vic["alive"]:
+                                    break
+                                was_frozen_before = frozen_before.get(id(vic), False)
+                                pen_hp = deal_hit(su, vic, hit_atk, u["normMult"], u["hitType"], t)
+                                if pen_hp:
+                                    # Verified from 1,130 battles (0/550 orphan pen procs, 0/182 unfrozen->freeze+exec combos):
+                                    # 10% pen proc (1069) ONLY triggers when main hit penetrates barrier;
+                                    # once triggered, each pen proc re-runs Attack-timing status/execute checks,
+                                    # but execute requires target to ALREADY be frozen before the arrow landed (0/182 same-arrow combos).
+                                    for _ in range(pc):
+                                        if vic["alive"]:
+                                            deal_hit(su, vic, hit_atk, 0.10, 3, t, can_proc=True)
+                                    if was_frozen_before and id(vic) not in exec_popped and vic["alive"] and exec_f > 0.0 and vic["hp"] <= vic["maxHp"] * 0.30:
+                                        if vic["u"]["kind"] == "P":
+                                            # 1 + pc independent execute rolls within this volley (at most 1 collapse per target)
+                                            eff_exec = 1.0 - ((1.0 - min(0.99, exec_f)) ** (1 + pc))
+                                            if su["rng"].random() < eff_exec:
+                                                exec_popped.add(id(vic))
+                                                vic["hp"] = 0.0
+                                                handle_collapse(vic, t, by_exec=True)
 
         if is_pvp:
             c2_dead = any(not x["alive"] for x in cits_by_team[2])
@@ -2923,10 +3314,15 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 "revivesUsed": x["revivesUsed"],
                 "healNet": x["healNet"],
                 "revLoss": x["revLoss"],
+                "revHealIn": x["revHealIn"],
                 "as1LockDelaySec": round(x["as1LockDelaySec"], 2),
                 "as1CancelledByOs": x["as1CancelledByOs"],
                 "as1CastTimes": list(x["as1CastTimes"]),
                 "osCastTimes": list(x["osCastTimes"]),
+                "freezeUntil": round(x["freezeUntil"], 2),
+                "barrier": round(x["barrier"], 1),
+                "hp": round(x["hp"], 1),
+                "maxHp": round(x["maxHp"], 1),
             }
             for x in st_units
         ],
@@ -2993,7 +3389,7 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
     trial_wins = []
     durs = []
     loss_reasons = collections.Counter()
-    by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "as1Lock": [], "as1Cancel": [], "team": 1, "name": ""})
+    by_unit = collections.defaultdict(lambda: {"dealt": [], "died": 0, "deathT": [], "revUsed": [], "healNet": [], "revLoss": [], "revHealIn": [], "as1Lock": [], "as1Cancel": [], "team": 1, "name": ""})
 
     for i in range(runs):
         tr = _run_one_mc_trial(tpl, seed, i)
@@ -3023,6 +3419,7 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
             st["revUsed"].append(ur["revivesUsed"])
             st["healNet"].append(ur["healNet"])
             st["revLoss"].append(ur["revLoss"])
+            st["revHealIn"].append(ur.get("revHealIn", 0.0))
             st["as1Lock"].append(ur.get("as1LockDelaySec", 0.0))
             st["as1Cancel"].append(ur.get("as1CancelledByOs", 0))
 
@@ -3045,10 +3442,14 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
             "meanRevivesUsed": statistics.mean(st["revUsed"]),
             "meanHealNet": statistics.mean(st["healNet"]),
             "meanRevLoss": statistics.mean(st["revLoss"]),
+            "meanRevHealIn": statistics.mean(st["revHealIn"]),
+            "meanNetRevDmg": statistics.mean(st["revLoss"]) - statistics.mean(st["revHealIn"]),
             "meanAs1LockDelaySec": round(statistics.mean(st["as1Lock"]), 2) if st["as1Lock"] else 0.0,
             "meanAs1CancelledByOs": round(statistics.mean(st["as1Cancel"]), 3) if st["as1Cancel"] else 0.0,
         })
 
+    sim_enemy_net_rev = sum(r["meanNetRevDmg"] for r in unit_rows if r["team"] == 2)
+    sim_ally_net_rev = sum(r["meanNetRevDmg"] for r in unit_rows if r["team"] == 1)
     return {
         "runs": runs,
         "seed": seed,
@@ -3057,6 +3458,8 @@ def run_monte_carlo_l2(data, catalog, env, runs=2000, seed=42, loadout_overrides
         "timeoutRate": timeouts / float(runs),
         "winRateCi95": [round(ci_lo, 4), round(ci_hi, 4)],
         "avgDurationSec": round(statistics.mean(durs), 2),
+        "simEnemyNetRevDmg": round(sim_enemy_net_rev, 1),
+        "simAllyNetRevDmg": round(sim_ally_net_rev, 1),
         "lossReasons": dict(loss_reasons),
         "unitStats": unit_rows,
         "_trialWins": trial_wins,
@@ -3139,8 +3542,9 @@ def _extract_os_timing_summary(data, catalog):
         cur_l = extract_actor_loadout(a, catalog)
         ch = extract_unit_chassis(a, catalog, cur_l)
         eff = rebuild_stats(ch, catalog, cur_l)["eff"]
+        pas_os_mult = _extract_passive_os_first_cd_mult(a)
         os_cd_red = min(0.6, eff["os_first_cd_pct"] / 100.0)
-        ready_est = round(sp["firstCool"] * (1.0 - os_cd_red), 1)
+        ready_est = round(sp["firstCool"] * pas_os_mult * (1.0 - os_cd_red), 1)
         obs_info = obs_by_unit.get(uname)
         obs_t = round(obs_info["firstT"], 2) if obs_info else None
         obs_cnt = obs_info["count"] if obs_info else 0
@@ -3215,15 +3619,15 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
             for w0, w1 in ally_rev_wins:
                 if (w0 - 1.5) <= ready <= (w1 + 0.5):
                     raw_delays.append(round((w1 - ready + 1.0) * 2.0) / 2.0)
-        raw_delays.extend([3.0, 6.0, 10.0])
+        raw_delays.extend([-3.0, 3.0, 6.0, 10.0])
 
         delays = []
         for d in raw_delays:
-            if d < 1.5 or d > 25.0:
+            if (d < -3.0 or (-1.5 < d < 1.5) or d > 25.0):
                 continue
             if all(abs(d - prev) >= 1.5 for prev in delays):
                 delays.append(d)
-            if len(delays) >= 2:
+            if len(delays) >= 3:
                 break
 
         probes = []
@@ -3606,6 +4010,21 @@ def render_model_markdown(res, catalog, as_section_9=False):
         f"- **建模基线**：`{res['battleFile']}`（关卡 `{res['quest']}`，模式 `{env['mode'].upper()}`，实机时长 {res['durationObserved']:.1f}s，计算耗时 {res['elapsedSec']:.2f}s）"
     )
     lines.append(f"- **场地环境识别**：{rev_s} | 非暴击残差中位数 `×{env['medianNonCritResidual']:.3f}`")
+    rev_net_map = env.get("healReversalNetByTeam") or {}
+    if env["healReversalActive"] and rev_net_map:
+        rn_parts = []
+        for vt, lbl in ((2, "我方→敌方"), (1, "敌方→我方")):
+            rn = rev_net_map.get(vt) or rev_net_map.get(str(vt))
+            if not rn or rn.get("hits", 0) <= 0:
+                continue
+            rn_parts.append(
+                f"{lbl}真实净掉血 **{_fmt_num(rn['netHpDrop'])}**"
+                f"（表面反噬 {_fmt_num(rn['grossRevDmg'])} − 窗内实奶 {_fmt_num(rn['inRevHealLanded'])}"
+                f"［强奶/自回 {_fmt_num(rn['selfOrForcedHealLanded'])} + 奶位 {_fmt_num(rn['healerHealLanded'])}］"
+                f"，另禁疗抵消奶位 {_fmt_num(rn['healerHealLanded'])}）"
+            )
+        if rn_parts:
+            lines.append("- **回复反转净伤害贡献（扣除强奶/窗内实奶）**：" + "；".join(rn_parts))
     inv_sum = res.get("inventory")
     if isinstance(inv_sum, dict) and inv_sum.get("requested", 0) > 0:
         req_n = inv_sum["requested"]
@@ -3670,6 +4089,15 @@ def render_model_markdown(res, catalog, as_section_9=False):
             }
             lr_parts = [f"{lr_map.get(k, k)}: {v}局({v * 100.0 / mc['runs']:.1f}%)" for k, v in sorted(mc["lossReasons"].items(), key=lambda x: -x[1])]
             lines.append("- **败因分布拆解**：" + "；".join(lr_parts))
+        sim_en_rev = float(mc.get("simEnemyNetRevDmg") or 0.0)
+        sim_al_rev = float(mc.get("simAllyNetRevDmg") or 0.0)
+        if sim_en_rev > 1.0 or sim_al_rev > 1.0:
+            rev_mc_parts = []
+            if sim_en_rev > 1.0:
+                rev_mc_parts.append(f"我方对敌反转净掉血 **{_fmt_num(sim_en_rev)}**")
+            if sim_al_rev > 1.0:
+                rev_mc_parts.append(f"敌方对我反转净掉血 **{_fmt_num(sim_al_rev)}**")
+            lines.append("- **L2 仿真反转净伤害（已扣除窗内强奶/实奶）**：" + " | ".join(rev_mc_parts))
         lines.append("")
         lines.append("| 我方角色 | L2 仿真直伤均值 (P10–P90) | 倒坦率 | 均首死时刻 | 均消耗复活 | 治疗净收益(实奶−反转扣血) |")
         lines.append("|---|---:|---:|---:|---:|---:|")
@@ -3962,6 +4390,11 @@ def run_selftest():
                 {"id": 10120, "seriesId": 2, "grade": 4, "isUnique": True, "name": "バルザイの偃月刀", "text": "会心率+20%、会心ダメージ率+25%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[25]]}]},
                 {"id": 10140, "seriesId": 3, "grade": 4, "isUnique": False, "name": "妖星の刀", "text": "貫通率+25％ 与ダメージ+5%", "talents": [{"talentId": 86, "timing": 1, "param": [[25]]}, {"talentId": 1005, "timing": 1, "param": [[5]]}]},
                 {"id": 10030, "seriesId": 4, "grade": 4, "isUnique": False, "name": "時の砂時計", "text": "攻撃速度+25%(同効果は重複しない)、貫通率+5%", "talents": [{"talentId": 26, "timing": 1, "param": [[25]]}, {"talentId": 86, "timing": 1, "param": [[5]]}]},
+                {"id": 78, "seriesId": 76, "grade": 3, "isUnique": True, "name": "炎の剣", "text": "与ダメージ+12％", "talents": [{"talentId": 1005, "timing": 1, "param": [[12]]}]},
+                {"id": 10060, "seriesId": 49, "grade": 4, "isUnique": True, "name": "クトゥルフの邪神像", "text": "攻撃力+20％、味方全ての攻撃力+10%", "talents": [{"talentId": 6, "timing": 1, "param": [[20]]}, {"talentId": 6, "timing": 1, "param": [[10]]}]},
+                {"id": 10110, "seriesId": 36, "grade": 4, "isUnique": False, "name": "腐食の毒薬", "text": "回復率-75% 与ダメージ+20%、現在耐久が80%以上の場合、与ダメージ+5%（前衛のみ）", "talents": [{"talentId": 89, "timing": 1, "param": [[75]]}, {"talentId": 1005, "timing": 1, "param": [[20]]}, {"talentId": 1005, "timing": 1, "param": [[5]]}]},
+                {"id": 99, "seriesId": 99, "grade": 3, "isUnique": False, "name": "水晶玉", "text": "戦闘開始時最大耐久9%分のバリアを付与(前衛のみ、同効果は重複しない)", "talents": [{"talentId": 1042, "timing": 1, "param": [[101], [9]]}]},
+                {"id": 10070, "seriesId": 70, "grade": 4, "isUnique": False, "name": "色あせた光輪", "text": "5秒毎に最大耐久の5%分回復", "talents": [{"talentId": 1021, "timing": 1, "param": [[5]]}]},
             ]}, f)
         with open(os.path.join(md_dir, "engraving.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
@@ -3989,6 +4422,7 @@ def run_selftest():
                 {"id": 11, "text": "オートスキル1発動中、攻撃に攻撃力の20%の魔法ダメージを追加で与える", "conditionCategory": 0},
                 {"id": 16, "text": "攻撃時、攻撃力の10%の貫通ダメージを追加で与える", "conditionCategory": 0},
                 {"id": 5, "text": "現在耐久が20%以下の場合、被ダメージ-40%（前衛のみ）", "conditionCategory": 1},
+                {"id": 6, "text": "現在耐久が80%以上の場合、与ダメージ+20%（前衛のみ）", "conditionCategory": 1},
                 {"id": 28, "text": "耐久が0になると一度だけ最大耐久の30%分を回復し、即復活する（前衛のみ）", "conditionCategory": 1},
             ]}, f)
 
@@ -4426,11 +4860,13 @@ def run_selftest():
         ev_deb_nopen = evaluate_loadout_l1(d_uc, cat, l_deb_nopen)
         l_deb_nospeed = Loadout(artifacts=[], engravings=[{"id": 1, "level": 5, "mutates": [16]}, {"id": 6, "level": 5, "mutates": [16]}])
         ev_deb_nospeed = evaluate_loadout_l1(d_uc, cat, l_deb_nospeed)
-        # Removing 2x pen procs drops 72,000 -> 30,000 (100% + 200%); removing 【撃速】 drops 72,000 -> 72,000 / 1.30
+        # Removing 2x pen procs drops 72,000 -> 30,000 (100% + 200%); removing 【撃速】 scales only motion (not fixed 10f wait)
+        exp_deb_nospeed_ratio = (d_uc["obsAnimSec"] + d_uc["atkWaitSec"]) / (d_uc["obsAnimSec"] * 1.30 + d_uc["atkWaitSec"])
         debuffer_trait_ok = (
             abs(ev_deb_base["expectedDamage"] - 72000.0) < 1e-2
             and abs(ev_deb_nopen["expectedDamage"] - 30000.0) < 1e-2
-            and abs(ev_deb_nospeed["expectedDamage"] - (72000.0 / 1.30)) < 10.0
+            and abs(ev_deb_nospeed["expectedDamage"] - (72000.0 * exp_deb_nospeed_ratio)) < 10.0
+            and ev_deb_nospeed["expectedDamage"] > (72000.0 / 1.30)  # sub-linear due to fixed 0.333s wait
         )
 
         # Regression 15: PvE Boss L1 uses nominal damage (including overflow), whereas PvP uses landed amount
@@ -4549,6 +4985,549 @@ def run_selftest():
             and all(not (os_t0 < ct < os_t0 + 11.9) for ct in r_ov["as1CastTimes"])
         )
 
+        # Regression 19: Artifact %ATK (銀の剣/クトゥルフの邪神像) is additive on panelAtk (calc.atkAdd[].base)
+        # even when teammate Rate+10 & HP->ATK & implicit passive %ATK are present -> 炎の剣 beats 邪神像 on ヒメリナ
+        add_atk_battle = copy.deepcopy(syn_battle)
+        add_atk_battle["actors"][0]["profile"]["base"]["power"] = 2859
+        add_atk_battle["actors"][0]["profile"]["live"]["maxLife"] = 88744
+        add_atk_battle["actors"][0]["profile"]["live"]["power"] = 43058  # mid-buff snapshot w/ 30% HP->ATK + 325% passive
+        add_atk_battle["actors"][0]["profile"]["live"]["critRate"] = 0
+        add_atk_battle["actors"][0]["profile"]["live"]["critRateNoCap"] = 0
+        add_atk_battle["actors"][0]["profile"]["live"]["penetration"] = 100
+        add_atk_battle["actors"][0]["abilities"] = [
+            {"slot": 9, "slotName": "神器", "id": 78, "level": 1, "name": "炎の剣"},
+            {"slot": 10, "slotName": "刻印", "id": 14, "level": 5, "name": "【強獣】の刻印", "talents": [{"timing": "Status", "p": [20, 20, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 2, "level": 1, "name": "物理与ダメージ+10%", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+            {"slot": 10, "slotName": "刻印", "id": 2, "level": 1, "name": "物理与ダメージ+10%", "talents": [{"timing": "Attack", "p": [10, 0, 0]}]},
+        ]
+        add_atk_battle["events"] = [
+            {
+                "t": 5.0 + i, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 50000, "nominal": 50000,
+                "calc": {
+                    "hitType": 1, "attackPower": 43058, "power": 43058, "defense": 0, "effectiveDefense": 0,
+                    "base": 43058, "dealtMult": 1.3552, "takenMult": 1.0, "residual": 1.0,
+                    "atkAdd": [
+                        {"rate": 0, "actual": 26623, "base": 2858.6, "dPower": 26623, "label": "攻击力加算 Actual+30(/refCurrentLife0)"},
+                        {"rate": 0, "actual": 3550, "base": 2858.6, "dPower": 3550, "label": "攻击力加算 Actual+4(/refCurrentLife0)"},
+                        {"rate": 0, "actual": 450, "base": 2858.6, "dPower": 450, "label": "攻击力加算 Actual+100(/refCurrentDefense0)"},
+                        {"rate": 10, "actual": 0, "base": 2858.6, "dPower": 285.9, "label": "攻击力加算 Rate+10"},
+                    ],
+                },
+            }
+            for i in range(10)
+        ]
+        aa_uc = prepare_unit_l1_cache(add_atk_battle, add_atk_battle["actors"][0], cat)
+        ev_flame = evaluate_loadout_l1(aa_uc, cat, aa_uc["loadout0"])
+        l_cthulhu = Loadout(artifacts=[10060], engravings=[{"id": 14, "level": 5, "mutates": [2, 2]}])
+        ev_cthulhu = evaluate_loadout_l1(aa_uc, cat, l_cthulhu)
+        # Replacing 炎の剣 (+12% mult) with クトゥルフの邪神像 (+30% ATK on base 2858.6 = +857.6 -> +2.0% ATK) must DROP damage (~-9.1%)!
+        expected_ratio_cth = ((43058.0 + 2858.6 * 0.30) / 43058.0) / 1.12
+        additive_atk_ok = (
+            abs(aa_uc["chassis"]["live0"]["panelAtk"] - 2858.6) < 2.0
+            and ev_cthulhu["expectedDamage"] < ev_flame["expectedDamage"] * 0.94
+            and abs((ev_cthulhu["expectedDamage"] / ev_flame["expectedDamage"]) - expected_ratio_cth) < 0.015
+        )
+
+        # Regression 20: All damage-dealt bonuses stack multiplicatively (not additively)
+        brava_l = Loadout(
+            artifacts=[10110, 10110],
+            engravings=[{"id": 6, "level": 5, "mutates": [6]}, {"id": 9, "level": 5, "mutates": [6]}],
+        )
+        eff_brava = brava_l.combined_effect(cat, {"position": 1, "tribeId": 1, "attrId": 5, "hitType": 1})
+        df_brava = _dealt_factor(eff_brava, 1, 100.0, [], 0)
+        eff_him = aa_uc["loadout0"].combined_effect(cat, {"position": 2, "tribeId": 1, "attrId": 3, "hitType": 1})
+        df_him = _dealt_factor(eff_him, 1, 100.0, [], 0)
+        mult_dealt_ok = (
+            abs(df_brava - (1.20 * 1.05 * 1.20 * 1.05 * 1.20 * 1.20)) < 1e-6
+            and abs(df_him - (1.12 * 1.10 * 1.10)) < 1e-6
+        )
+
+        # Regression 21: L2 intact barrier blocks freezeOnHit & evasion protects barrier
+        bar_battle = copy.deepcopy(syn_battle)
+        bar_battle["duration"] = 20.0
+        bar_battle["actors"][0]["profile"]["position"] = 1
+        bar_battle["actors"][0]["profile"]["live"]["maxLife"] = 100000
+        bar_battle["actors"][0]["profile"]["live"]["evasion"] = 0
+        bar_battle["actors"][0]["abilities"] = [
+            {"slot": 9, "slotName": "神器", "id": 99, "level": 1, "name": "水晶玉"},  # 9% start barrier = 9000
+        ]
+        bar_battle["actors"][2]["profile"]["live"]["power"] = 1000  # small hits (~700 dmg) cannot break 9000 barrier immediately
+        bar_battle["actors"][2]["abilities"] = [
+            {"slot": 2, "slotName": "特性", "id": 9999, "name": "冰冻测试", "talents": [{"type": 515, "p": [100, 150]}]},
+        ]
+        bar_battle["events"] = [
+            {"t": 2.0, "type": "dmg", "atkKey": 3, "vicKey": 1, "source": 0, "amount": 700, "nominal": 700,
+             "calc": {"hitType": 1, "attackPower": 1000, "power": 1000, "defense": 300, "effectiveDefense": 300, "base": 700, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}}
+        ]
+        env_bar = detect_battle_environment(bar_battle)
+        tpl_bar = build_l2_template(bar_battle, cat, env_bar)
+        tpl_bar["maxSec"] = 8.0  # only ~2-3 hits (<=2100 dmg < 9000 barrier), so ally stays shielded and must NOT freeze
+        u_bar_ally = next(u for u in tpl_bar["units"] if u["name"] == "射手主C")
+        u_bar_ally["atkInterval"] = 999.0  # prevent killing enemy
+        u_bar_foe = next(u for u in tpl_bar["units"] if u["name"] == "重甲敵坦")
+        u_bar_foe["freezeOnHit"] = 1.0
+        tr_shielded = _run_one_mc_trial(tpl_bar, 7, 0)
+        r_sh = next(x for x in tr_shielded["units"] if x["name"] == "射手主C")
+        # Compare against same setup with 0 barrier -> must get frozen!
+        tpl_nobar = copy.deepcopy(tpl_bar)
+        next(u for u in tpl_nobar["units"] if u["name"] == "射手主C")["startBarPct"] = 0.0
+        tr_nobar = _run_one_mc_trial(tpl_nobar, 7, 0)
+        r_nb = next(x for x in tr_nobar["units"] if x["name"] == "射手主C")
+        barrier_blocks_cc_ok = (r_sh["freezeUntil"] <= 0.0 and r_nb["freezeUntil"] > 0.0)
+
+        # Regression 22: Barrier drains by raw power (ignores dealt/taken/def/crit/arena); evasion preserves it
+        tpl_b_mod = copy.deepcopy(tpl_bar)
+        u_bm_foe = next(u for u in tpl_b_mod["units"] if u["name"] == "重甲敵坦")
+        u_bm_ally = next(u for u in tpl_b_mod["units"] if u["name"] == "射手主C")
+        u_bm_foe["dPhys"] = 3.5       # +250% damage-dealt must NOT drain barrier faster
+        u_bm_foe["critRateNoCap"] = 100.0
+        u_bm_foe["critLimit"] = 100.0
+        u_bm_foe["critMult"] = 2.0    # 100% crit must NOT drain barrier faster
+        u_bm_ally["tPhys"] = 0.25     # -75% damage-taken must NOT protect barrier
+        u_bm_ally["def"] = 900.0      # higher DEF must NOT protect barrier
+        tr_b_mod = _run_one_mc_trial(tpl_b_mod, 7, 0)
+        r_bm = next(x for x in tr_b_mod["units"] if x["name"] == "射手主C")
+        tpl_b_eva = copy.deepcopy(tpl_bar)
+        next(u for u in tpl_b_eva["units"] if u["name"] == "射手主C")["evaProb"] = 1.0
+        tr_b_eva = _run_one_mc_trial(tpl_b_eva, 7, 0)
+        r_be = next(x for x in tr_b_eva["units"] if x["name"] == "射手主C")
+        barrier_raw_power_ok = (
+            r_sh["barrier"] > 0.0
+            and abs(r_sh["barrier"] - r_bm["barrier"]) < 1e-6
+            and r_be["barrier"] == 9000.0
+            and r_sh["barrier"] < 9000.0
+        )
+
+        # Regression 23: L1 +25% ASPD yields strictly sub-linear DPS gain (fixed 10f=0.333s inter-attack wait)
+        # Archer with observed 1.20s attack cycle (0.867s motion + 0.333s fixed wait): +25% ASPD -> +16.9%, NOT +25%!
+        aspd_sub_battle = copy.deepcopy(syn_battle)
+        aspd_sub_battle["actors"][0]["profile"]["live"]["atkSpeed"] = 100
+        aspd_sub_battle["actors"][0]["abilities"] = []
+        aspd_sub_battle["events"] = [
+            {"t": 2.0 + 1.2 * i, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 10000, "nominal": 10000,
+             "calc": {"hitType": 1, "attackPower": 10000, "power": 10000, "defense": 0, "effectiveDefense": 0, "base": 10000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}}
+            for i in range(10)
+        ]
+        as_uc = prepare_unit_l1_cache(aspd_sub_battle, aspd_sub_battle["actors"][0], cat)
+        ev_as0 = evaluate_loadout_l1(as_uc, cat, as_uc["loadout0"])
+        ev_as25 = evaluate_loadout_l1(as_uc, cat, Loadout(artifacts=[10030], engravings=[]))  # 時の砂時計 +25% ASPD
+        as25_ratio = ev_as25["expectedDamage"] / max(1.0, ev_as0["expectedDamage"])
+        exp_as25_ratio = 1.2 / ((1.2 - 10.0 / 30.0) / 1.25 + 10.0 / 30.0)  # ~1.1688 (+16.9%)
+        aspd_sublinear_ok = (
+            abs(as25_ratio - exp_as25_ratio) < 1e-3
+            and as25_ratio < 1.20
+            and as25_ratio > 1.10
+        )
+
+        # Regression 24: Overflow HP from temporary teamHpBuff OS (e.g. モネモネ) persists after buff expires
+        ovf_battle = copy.deepcopy(bar_battle)
+        ovf_battle["actors"][0]["profile"]["position"] = 2  # backline, undamaged
+        ovf_battle["actors"][0]["profile"]["live"]["maxLife"] = 100000
+        ovf_battle["actors"][0]["abilities"] = []
+        ovf_battle["actors"][0]["profile"]["skills"] = [
+            {"id": 9901, "kind": "奥义", "name": "溢出测试", "firstCool": 2, "cool": 99, "duration": 5,
+             "desc": "5秒間、味方ヴァイス全ての最大耐久+80%"}
+        ]
+        ovf_battle["actors"][2]["profile"]["live"]["power"] = 0
+        tpl_ovf = build_l2_template(ovf_battle, cat, detect_battle_environment(ovf_battle))
+        tpl_ovf["maxSec"] = 15.0  # OS fires at ~5s, ends at ~10s; at 15s maxHp returns to 100k but hp stays 180k!
+        for uo in tpl_ovf["units"]:
+            uo["atkInterval"] = 999.0
+        tr_ovf = _run_one_mc_trial(tpl_ovf, 7, 0)
+        r_ovf = next(x for x in tr_ovf["units"] if x["name"] == "射手主C")
+        overflow_hp_ok = (abs(r_ovf["maxHp"] - 100000.0) < 1.0 and abs(r_ovf["hp"] - 180000.0) < 1.0)
+
+        # Regression 25 (P0-A): L2 deduped median cadence ignores multi-arrow volley & hitType=3 pen-proc inflation
+        cad_battle = copy.deepcopy(syn_battle)
+        cad_battle["duration"] = 30.0
+        cad_battle["actors"][0]["abilities"] = []
+        cad_evs = []
+        for i in range(6):
+            tv = 2.0 + 1.4 * i
+            for _ in range(5):  # 5 arrows in one volley
+                cad_evs.append({"t": tv, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 5000, "nominal": 5000,
+                                "calc": {"hitType": 1, "attackPower": 5000, "power": 5000, "defense": 0, "effectiveDefense": 0, "base": 5000, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}})
+                cad_evs.append({"t": tv + 0.03, "type": "dmg", "atkKey": 1, "vicKey": 3, "source": 0, "amount": 500, "nominal": 500,
+                                "calc": {"hitType": 3, "attackPower": 5000, "power": 500, "defense": 0, "effectiveDefense": 0, "base": 500, "dealtMult": 1.0, "takenMult": 1.0, "residual": 1.0}})
+        cad_battle["events"] = cad_evs
+        tpl_cad = build_l2_template(cad_battle, cat, detect_battle_environment(cad_battle))
+        u_cad = next(u for u in tpl_cad["units"] if u["name"] == "射手主C")
+        dedup_cadence_ok = abs(u_cad["atkInterval"] - 1.4) < 0.05
+
+        # Regression 26 (P0-B + P0-C): PvP Citadel alive-vanguard staircase (-30% x alive vans) + 割り振り round-robin (N=3, T=5 -> 2,2,1)
+        wf_battle = copy.deepcopy(bar_battle)
+        wf_battle["quest"] = 9999
+        wf_battle["duration"] = 20.0
+        wf_battle["events"] = []
+        wf_battle["actors"] = [
+            {
+                "key": 1, "team": 1, "kind": "P", "name": "割り振り射手", "dealt": 50000, "taken": 0, "heal": 0,
+                "profile": {
+                    "unitId": 999, "position": 2, "job": "アーチャー", "tribeId": 1, "attrId": 1, "hitType": 1,
+                    "live": {"maxLife": 100000, "power": 10000, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0},
+                    "skills": [
+                        {"id": 9910, "kind": "奥义", "name": "割り振りテスト", "firstCool": 1, "cool": 99, "duration": 20,
+                         "desc": "20秒間、攻撃対象数+4（敵に割り振る）"},
+                    ],
+                },
+                "abilities": [],
+            },
+            {
+                "key": 10, "team": 1, "kind": "C", "name": "味方城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 2, "team": 2, "kind": "P", "name": "敵前衛A", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 3, "team": 2, "kind": "P", "name": "敵前衛B", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 20, "team": 2, "kind": "C", "name": "敵城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+        ]
+        tpl_wf = build_l2_template(wf_battle, cat, detect_battle_environment(wf_battle))
+        tpl_wf["arenaScale"] = 1.0
+        tpl_wf["maxSec"] = 5.0  # OS fires at 4.0s (firstCool 1 + 3s auto wait); archer fires exactly 1 volley at ~4.2s
+        u_wf = next(u for u in tpl_wf["units"] if u["name"] == "割り振り射手")
+        u_wf["engageT"] = 4.2
+        u_wf["atkAnimSec"] = 2.0
+        u_wf["atkWaitSec"] = 2.0
+        u_wf["atkInterval"] = 4.0
+        tr_wf = _run_one_mc_trial(tpl_wf, 7, 0)
+        d_van_a = 500000.0 - next(x for x in tr_wf["units"] if x["name"] == "敵前衛A")["hp"]
+        d_van_b = 500000.0 - next(x for x in tr_wf["units"] if x["name"] == "敵前衛B")["hp"]
+        d_cit_2v = 500000.0 - next(x for x in tr_wf["units"] if x["name"] == "敵城壁")["hp"]
+        # N=3 (2 vans + 1 cit), T=5 -> (2, 2, 1): van A & B each take 2*10000=20000; cit takes 1*10000*(1-0.60)=4000!
+        # Also test 3 alive vanguards -> citadel takes 1*10000*0.10 = 1000!
+        wf_battle_3v = copy.deepcopy(wf_battle)
+        wf_battle_3v["actors"].insert(4, {
+            "key": 4, "team": 2, "kind": "P", "name": "敵前衛C", "dealt": 0, "taken": 0, "heal": 0,
+            "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+            "abilities": [],
+        })
+        tpl_wf3 = build_l2_template(wf_battle_3v, cat, detect_battle_environment(wf_battle_3v))
+        tpl_wf3["arenaScale"] = 1.0
+        tpl_wf3["maxSec"] = 5.0
+        u_wf3 = next(u for u in tpl_wf3["units"] if u["name"] == "割り振り射手")
+        u_wf3["engageT"] = 4.2
+        u_wf3["atkAnimSec"] = 2.0
+        u_wf3["atkWaitSec"] = 2.0
+        u_wf3["atkInterval"] = 4.0
+        tr_wf3 = _run_one_mc_trial(tpl_wf3, 7, 0)
+        d_cit_3v = 500000.0 - next(x for x in tr_wf3["units"] if x["name"] == "敵城壁")["hp"]
+        citadel_and_warifuri_ok = (
+            abs(d_van_a - 19400.0) < 1.0
+            and abs(d_van_b - 19400.0) < 1.0
+            and abs(d_cit_2v - 3880.0) < 1.0
+            and abs(d_cit_3v - 970.0) < 1.0
+        )
+
+        # Regression 27 (P1-A): T.O.W.E.R. type=1038 shortens OS CD on body hits ONLY (not barrier absorbs)
+        tw_battle = copy.deepcopy(bar_battle)
+        tw_battle["duration"] = 45.0
+        tw_battle["actors"][0]["profile"]["position"] = 1
+        tw_battle["actors"][0]["profile"]["live"]["maxLife"] = 500000
+        tw_battle["actors"][0]["profile"]["skills"] = [
+            {"id": 9920, "kind": "奥义", "name": "TOWER奥义", "firstCool": 40, "cool": 40, "duration": 10, "desc": "10秒間、物理防御力+50%"}
+        ]
+        tw_battle["actors"][0]["abilities"] = [
+            {"slot": 6, "slotName": "特性", "id": 81, "name": "被弾CD短縮", "talents": [{"type": 1038, "timing": "BlockIgnoreHeal", "p": [5, 1, 0]}]},
+        ]
+        tw_battle["actors"][2]["profile"]["live"]["power"] = 1000
+        tw_battle["actors"][2]["abilities"] = []
+        tpl_tw_body = build_l2_template(tw_battle, cat, detect_battle_environment(tw_battle))
+        tpl_tw_body["maxSec"] = 45.0
+        u_tw_a = next(u for u in tpl_tw_body["units"] if u["name"] == "射手主C")
+        u_tw_a["atkInterval"] = 999.0
+        u_tw_f = next(u for u in tpl_tw_body["units"] if u["name"] == "重甲敵坦")
+        u_tw_f["engageT"] = 1.0
+        u_tw_f["atkAnimSec"] = 0.6
+        u_tw_f["atkWaitSec"] = 0.4
+        u_tw_f["atkInterval"] = 1.0
+        tr_tw_body = _run_one_mc_trial(tpl_tw_body, 7, 0)
+        os_t_body = next(x for x in tr_tw_body["units"] if x["name"] == "射手主C")["osCastTimes"][0]
+        tpl_tw_shield = copy.deepcopy(tpl_tw_body)
+        next(u for u in tpl_tw_shield["units"] if u["name"] == "射手主C")["startBarPct"] = 1.0  # 500k barrier absorbs all 1k hits!
+        tr_tw_shield = _run_one_mc_trial(tpl_tw_shield, 7, 0)
+        os_t_shield = next(x for x in tr_tw_shield["units"] if x["name"] == "射手主C")["osCastTimes"][0]
+        tower_1038_ok = (os_t_body < os_t_shield - 10.0 and abs(os_t_shield - 43.0) < 0.5)
+
+        # Regression 28 (P1-B + P1-C): シャーコット 1.3s OS windup timing race + team-wide frozen vulnerability aura (1.30x)
+        wu_battle = copy.deepcopy(wf_battle)
+        wu_battle["actors"] = [
+            {
+                "key": 1, "team": 1, "kind": "P", "name": "シャーコット役", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {
+                    "position": 2, "job": "サポーター",
+                    "live": {"maxLife": 100000, "power": 0, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0},
+                    "skills": [
+                        {"id": 9930, "kind": "奥义", "name": "永続耐久バリア", "firstCool": 3, "cool": 99, "duration": 0,
+                         "desc": "前衛全ての最大耐久が永続で30%上昇し、最大耐久の30%分のバリアを付与"},
+                    ],
+                },
+                "abilities": [],
+            },
+            {
+                "key": 2, "team": 1, "kind": "P", "name": "モネモネ役", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {
+                    "position": 2, "job": "サポーター",
+                    "live": {"maxLife": 100000, "power": 0, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0},
+                    "skills": [
+                        {"id": 9931, "kind": "自动1", "name": "前衛耐久AS1", "firstCool": 7, "cool": 99, "duration": 10,
+                         "desc": "10秒間、前衛全ての最大耐久+28%"},
+                    ],
+                },
+                "abilities": [],
+            },
+            {
+                "key": 3, "team": 1, "kind": "P", "name": "味方前衛", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 100000, "power": 0, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 10, "team": 1, "kind": "C", "name": "味方城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 19, "team": 2, "kind": "P", "name": "敵ダミー前衛", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 500000, "power": 0, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 20, "team": 2, "kind": "C", "name": "敵城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+        ]
+        tpl_wu_fast = build_l2_template(wu_battle, cat, detect_battle_environment(wu_battle))
+        tpl_wu_fast["maxSec"] = 10.0  # シャーコット OS casts at 6.0s -> lands at 7.3s; モネモネ AS1 casts at 7.0s -> BEFORE 7.3s!
+        tr_wu_fast = _run_one_mc_trial(tpl_wu_fast, 7, 0)
+        bar_fast = next(x for x in tr_wu_fast["units"] if x["name"] == "味方前衛")["barrier"]
+        tpl_wu_slow = copy.deepcopy(tpl_wu_fast)
+        next(u for u in tpl_wu_slow["units"] if u["name"] == "モネモネ役")["skills"][0]["firstCool"] = 8.4  # AFTER 7.3s!
+        tr_wu_slow = _run_one_mc_trial(tpl_wu_slow, 7, 0)
+        bar_slow = next(x for x in tr_wu_slow["units"] if x["name"] == "味方前衛")["barrier"]
+        # Team-wide frozen vulnerability aura (ヒメリナ aura boosts teammate's hit on frozen foe by 1.30x)
+        frz_battle = copy.deepcopy(wf_battle)
+        frz_battle["actors"] = [
+            {
+                "key": 1, "team": 1, "kind": "P", "name": "味方アタッカー", "dealt": 10000, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ファイター", "live": {"maxLife": 100000, "power": 10000, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 2, "team": 1, "kind": "P", "name": "凍土オーラ役", "dealt": 1000, "taken": 0, "heal": 0,
+                "profile": {"position": 2, "job": "アーチャー", "live": {"maxLife": 100000, "power": 100, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [
+                    {"slot": 2, "slotName": "特性", "id": 9940, "name": "極北の永久凍土葬", "desc": "凍結状態の敵の被ダメージ+30%",
+                     "talents": [{"type": 515, "p": [100, 150]}, {"type": 1006, "timing": "GiveTalent", "p": [-30]}]},
+                ],
+            },
+            {
+                "key": 10, "team": 1, "kind": "C", "name": "味方城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 3, "team": 2, "kind": "P", "name": "凍結的", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 20, "team": 2, "kind": "C", "name": "敵城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+        ]
+        tpl_fa_on = build_l2_template(frz_battle, cat, detect_battle_environment(frz_battle))
+        tpl_fa_on["arenaScale"] = 1.0
+        tpl_fa_on["maxSec"] = 4.0
+        u_fa_h = next(u for u in tpl_fa_on["units"] if u["name"] == "凍土オーラ役")
+        u_fa_h["engageT"] = 1.0
+        u_fa_h["freezeOnHit"] = 1.0
+        u_fa_h["atkAnimSec"] = 5.0
+        u_fa_h["atkWaitSec"] = 5.0
+        u_fa_h["atkInterval"] = 10.0
+        u_fa_a = next(u for u in tpl_fa_on["units"] if u["name"] == "味方アタッカー")
+        u_fa_a["engageT"] = 2.0
+        u_fa_a["atkAnimSec"] = 5.0
+        u_fa_a["atkWaitSec"] = 5.0
+        u_fa_a["atkInterval"] = 10.0
+        tr_fa_on = _run_one_mc_trial(tpl_fa_on, 7, 0)
+        d_fa_on = next(x for x in tr_fa_on["units"] if x["name"] == "味方アタッカー")["dealt"]
+        tpl_fa_off = copy.deepcopy(tpl_fa_on)
+        next(u for u in tpl_fa_off["units"] if u["name"] == "凍土オーラ役")["teamFrzVuln"] = 1.0
+        tr_fa_off = _run_one_mc_trial(tpl_fa_off, 7, 0)
+        d_fa_off = next(x for x in tr_fa_off["units"] if x["name"] == "味方アタッカー")["dealt"]
+        windup_and_frz_aura_ok = (
+            abs(bar_fast - 100000.0 * 1.58 * 0.30) < 5.0
+            and abs(bar_slow - 100000.0 * 1.30 * 0.30) < 5.0
+            and abs(d_fa_on / max(1.0, d_fa_off) - 1.30) < 1e-4
+        )
+
+        # Regression 29 (P2-A + P2-B): L1 reversal-aware periodic heal (-120% full HP / -20% hurt) & barrierDps ignores dealtMult
+        p2_battle = copy.deepcopy(aspd_sub_battle)
+        p2_battle["duration"] = 10.0
+        p2_battle["actors"][0]["profile"]["live"]["maxLife"] = 100000
+        p2_battle["actors"][0]["profile"]["live"]["healRate"] = 100
+        # Inject a 1.2x heal-reversal window covering t=3.5..7.5s while unit is at full HP (t=5s periodic heal hits reversal!)
+        p2_battle["events"] = list(aspd_sub_battle["events"]) + [
+            {"t": 4.0, "type": "heal", "atkKey": 2, "vicKey": 1, "amount": 1000, "nominal": 1000},
+            {"t": 4.0, "type": "dmg", "friendly": True, "atkKey": 2, "vicKey": 1, "amount": 1200, "nominal": 1200, "comp2": "回复反噬"},
+            {"t": 6.0, "type": "heal", "atkKey": 2, "vicKey": 1, "amount": 1000, "nominal": 1000},
+            {"t": 6.0, "type": "dmg", "friendly": True, "atkKey": 2, "vicKey": 1, "amount": 1200, "nominal": 1200, "comp2": "回复反噬"},
+        ]
+        p2_uc = prepare_unit_l1_cache(p2_battle, p2_battle["actors"][0], cat)
+        ev_p2_base = evaluate_loadout_l1(p2_uc, cat, Loadout(artifacts=[], engravings=[]))
+        # Equip 色あせた光輪 (10070: every 5s heal 5% maxLife -> t=5s hits 1.2x reversal window at full HP -> +6000 rev taken!)
+        ev_p2_per = evaluate_loadout_l1(p2_uc, cat, Loadout(artifacts=[10070], engravings=[]))
+        ev_p2_flame = evaluate_loadout_l1(p2_uc, cat, Loadout(artifacts=[78], engravings=[]))     # 炎の剣 +12% dealtMult
+        ev_p2_aspd = evaluate_loadout_l1(p2_uc, cat, Loadout(artifacts=[10030], engravings=[]))   # 時の砂時計 +25% ASPD
+        rev_periodic_ok = (
+            abs(p2_uc["revRatio"] - 1.2) < 1e-3
+            # t=5s (inside rev window): +1200 heal gain, -6000 rev dmg -> +6000 expectedTaken & minHpPct dips 98.6%->93.8%
+            # t=10s (outside rev window): +5000 heal gain -> recovers to 98.8% endHpPct
+            and abs((ev_p2_per["expectedTaken"] - ev_p2_base["expectedTaken"]) - 6000.0) < 1.0
+            and ev_p2_per["minHpPct"] < ev_p2_base["minHpPct"] - 4.0
+            and abs(ev_p2_per["endHpPct"] - 98.8) < 0.2
+        )
+        barrier_dps_ok = (
+            ev_p2_base["barrierDps"] > 0.0
+            and abs(ev_p2_flame["barrierDps"] - ev_p2_base["barrierDps"]) < 1e-6  # +12% dealtMult must NOT change barrierDps!
+            and ev_p2_flame["expectedDamage"] > ev_p2_base["expectedDamage"] * 1.10
+            and ev_p2_aspd["barrierDps"] > ev_p2_base["barrierDps"] * 1.10       # +25% ASPD MUST increase barrierDps!
+        )
+        p2_rev_and_bar_dps_ok = rev_periodic_ok and barrier_dps_ok
+
+        # Regression 30: Character Passive type=1038 first-OS-CD reduction stacks multiplicatively with gear -10%
+        # (シャーコット firstCool=15s, passive [50,1,0]: 0x eng=7.5s, 1x eng=6.75s, 2x eng=6.0s)
+        sh_battle = copy.deepcopy(wu_battle)
+        sh_a = next(a for a in sh_battle["actors"] if a["name"] == "シャーコット役")
+        sh_a["profile"]["skills"][0]["id"] = 902  # autoActivate=1 in synthetic over_skill.json
+        sh_a["profile"]["skills"][0]["firstCool"] = 15
+        sh_a["abilities"] = [
+            {"slot": 5, "slotName": "被动", "id": 9950, "name": "狂乱の芳香破",
+             "talents": [{"type": 1038, "timing": "Passive", "p": [50, 1, 0]}]},
+        ]
+        tpl_sh0 = build_l2_template(sh_battle, cat, detect_battle_environment(sh_battle))
+        tpl_sh0["maxSec"] = 12.0
+        os_t_sh0 = next(x for x in _run_one_mc_trial(tpl_sh0, 7, 0)["units"] if x["name"] == "シャーコット役")["osCastTimes"][0]
+        tpl_sh1 = copy.deepcopy(tpl_sh0)
+        next(u for u in tpl_sh1["units"] if u["name"] == "シャーコット役")["eff"]["os_first_cd_pct"] = 10.0
+        os_t_sh1 = next(x for x in _run_one_mc_trial(tpl_sh1, 7, 0)["units"] if x["name"] == "シャーコット役")["osCastTimes"][0]
+        tpl_sh2 = copy.deepcopy(tpl_sh0)
+        next(u for u in tpl_sh2["units"] if u["name"] == "シャーコット役")["eff"]["os_first_cd_pct"] = 20.0
+        os_t_sh2 = next(x for x in _run_one_mc_trial(tpl_sh2, 7, 0)["units"] if x["name"] == "シャーコット役")["osCastTimes"][0]
+        os_timing_sh = _extract_os_timing_summary(sh_battle, cat)
+        sh_ready_est = next(r["readyEstSec"] for r in os_timing_sh if r["unit"] == "シャーコット役")
+        passive_1038_ok = (
+            abs(sh_ready_est - 7.5) < 0.05
+            and abs(os_t_sh0 - 7.6) <= 0.25
+            and abs(os_t_sh1 - 6.8) <= 0.25
+            and abs(os_t_sh2 - 6.0) <= 0.25
+            and os_t_sh2 < os_t_sh1 < os_t_sh0
+        )
+
+        # Regression 31: Dynamic skill-driven heal reversal (ネフェスティス type=1094) rewards intact 6+12+6 chain
+        # vs 2x -10% OS CD which cuts AS1 #2 short via StopAutoSkillForPassiveSkill and reduces total reversal damage!
+        nef_battle = copy.deepcopy(wu_battle)
+        nef_battle["actors"] = [
+            {
+                "key": 1, "team": 1, "kind": "P", "name": "ネフェ役", "dealt": 0, "taken": 0, "heal": 50000,
+                "profile": {
+                    "position": 2, "job": "ヒーラー",
+                    "live": {"maxLife": 100000, "power": 6000, "def": 100, "mdef": 100, "atkSpeed": 150, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0},
+                    "skills": [
+                        {"id": 9960, "kind": "奥义", "name": "熱なき不浄炎の噴出", "firstCool": 25, "cool": 35, "duration": 12,
+                         "desc": "発動時、城壁以外の敵と前衛全ての耐久を対象の現在攻撃力の300%分回復し、12秒間、回復と攻撃を行わなくなるが、3秒毎に対象の最大耐久の8%分回復する"},
+                        {"id": 9961, "kind": "自动1", "name": "緑炎の生気吸収", "firstCool": 6, "cool": 8, "duration": 6,
+                         "desc": "発動時、城壁以外の敵と前衛全ての耐久を対象の現在攻撃力の150%分回復し、6秒間、回復と攻撃を行わなくなるが、3秒毎に対象の最大耐久の6%分回復する"},
+                    ],
+                },
+                "abilities": [
+                    {"slot": 6, "slotName": "潜在", "id": 9962, "name": "ネフェスティス",
+                     "talents": [{"type": 1094, "timing": "Block", "p": [120, 0, 0], "cond": "GiveTalent(1)"}]},
+                ],
+            },
+            {
+                "key": 10, "team": 1, "kind": "C", "name": "味方城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+            {
+                "key": 2, "team": 2, "kind": "P", "name": "敵回復タンク", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 1, "job": "ガード", "live": {"maxLife": 1000000, "power": 0, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [
+                    {"slot": 9, "slotName": "神器", "id": 10070, "level": 1, "name": "色あせた光輪"},
+                ],
+            },
+            {
+                "key": 20, "team": 2, "kind": "C", "name": "敵城壁", "dealt": 0, "taken": 0, "heal": 0,
+                "profile": {"position": 3, "live": {"maxLife": 500000, "power": 0, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+                "abilities": [],
+            },
+        ]
+        tpl_nef0 = build_l2_template(nef_battle, cat, detect_battle_environment(nef_battle))
+        tpl_nef0["maxSec"] = 48.0  # covers full 6+12+6 first wave (20.8s..46.0s)
+        u_nef0 = next(u for u in tpl_nef0["units"] if u["name"] == "ネフェ役")
+        u_nef0["engageT"] = 1.0
+        u_nef0["atkAnimSec"] = 0.8
+        u_nef0["atkWaitSec"] = 0.333
+        u_nef0["atkInterval"] = 1.133
+        tr_nef0 = _run_one_mc_trial(tpl_nef0, 7, 0)
+        rn0 = next(x for x in tr_nef0["units"] if x["name"] == "ネフェ役")
+        foe_rev0 = next(x for x in tr_nef0["units"] if x["name"] == "敵回復タンク")["revLoss"]
+        tpl_nef20 = copy.deepcopy(tpl_nef0)
+        next(u for u in tpl_nef20["units"] if u["name"] == "ネフェ役")["eff"]["os_first_cd_pct"] = 20.0
+        tr_nef20 = _run_one_mc_trial(tpl_nef20, 7, 0)
+        rn20 = next(x for x in tr_nef20["units"] if x["name"] == "ネフェ役")
+        foe_rev20 = next(x for x in tr_nef20["units"] if x["name"] == "敵回復タンク")["revLoss"]
+        dynamic_rev_chain_ok = (
+            rn0["as1CancelledByOs"] == 0
+            and rn20["as1CancelledByOs"] >= 1
+            and foe_rev0 > foe_rev20
+        )
+
+        # Regression 32: Net heal-reversal contribution strictly subtracts in-reversal landed heals (avoiding 6x inflation)
+        rnet_battle = copy.deepcopy(syn_battle)
+        rnet_battle["actors"].append({
+            "key": 4, "team": 2, "kind": "P", "name": "敵ヒーラー", "dealt": 0, "taken": 0, "heal": 100000,
+            "profile": {"position": 2, "job": "ヒーラー", "live": {"maxLife": 50000, "power": 5000, "def": 100, "mdef": 100, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "penetration": 0, "healRate": 100, "evasion": 0}},
+            "abilities": [],
+        })
+        rnet_battle["events"] = [
+            # Tick 1 (hurt target, ネフェスティス forced enemy heal logged as atkKey==vicKey=3): +100k heal, -120k rev -> +20k net drop!
+            {"t": 10.0, "type": "heal", "atkKey": 3, "vicKey": 3, "amount": 100000, "nominal": 100000},
+            {"t": 10.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 3, "amount": 120000, "nominal": 120000, "comp2": "回复反噬"},
+            # Tick 2 (full-HP target, forced heal landed=0, nom=100k): +0 heal, -120k rev -> +120k net drop!
+            {"t": 13.0, "type": "heal", "atkKey": 3, "vicKey": 3, "amount": 0, "nominal": 100000},
+            {"t": 13.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 3, "amount": 120000, "nominal": 120000, "comp2": "回复反噬"},
+            # Tick 3 (enemy healer 4 healing enemy tank 3 inside reversal): +50k heal, -60k rev -> +10k net drop + 50k denied healer!
+            {"t": 15.0, "type": "heal", "atkKey": 4, "vicKey": 3, "amount": 50000, "nominal": 50000},
+            {"t": 15.0, "type": "dmg", "friendly": True, "atkKey": None, "vicKey": 3, "amount": 60000, "nominal": 60000, "comp2": "回复反噬"},
+        ]
+        env_rnet = detect_battle_environment(rnet_battle)
+        rn2 = env_rnet["healReversalNetByTeam"][2]
+        # gross=300k, inRevHeal=150k (self/forced=100k, healer=50k), netHpDrop=150k (NOT 300k!)
+        net_rev_contrib_ok = (
+            abs(rn2["grossRevDmg"] - 300000.0) < 1.0
+            and abs(rn2["inRevHealLanded"] - 150000.0) < 1.0
+            and abs(rn2["netHpDrop"] - 150000.0) < 1.0
+            and abs(rn2["selfOrForcedHealLanded"] - 100000.0) < 1.0
+            and abs(rn2["selfOrForcedNetDrop"] - 140000.0) < 1.0
+            and abs(rn2["healerHealLanded"] - 50000.0) < 1.0
+            and abs(rn2["healerNetDrop"] - 10000.0) < 1.0
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -4578,6 +5557,20 @@ def run_selftest():
             ("Debuffer AS1+20% (#11) scales AS1 proc hits and trailing 4x50% trait ticks", as1_debuffer_ok),
             ("ASPD scales Attacking motion (fixed 10f wait) & normal attack locks AS1", aspd_skill_lock_ok),
             ("OverSkill cancels active AS1 (StopAutoSkillForPassiveSkill) & blocks AS1 while active", os_cancels_as1_ok),
+            ("artifact %ATK is additive on panelAtk (calc.atkAdd.base) under Rate+% & HP->ATK", additive_atk_ok),
+            ("all damage-dealt bonuses stack multiplicatively (2.286144 & 1.3552)", mult_dealt_ok),
+            ("L2 intact barrier absorbs damage and blocks status/CC procs", barrier_blocks_cc_ok),
+            ("barrier drains by raw power (ignores dealt/taken/def/crit; evasion protects)", barrier_raw_power_ok),
+            ("L1 +25% ASPD yields sub-linear DPS gain (+16.9% at 1.2s cycle, not +25%)", aspd_sublinear_ok),
+            ("overflow HP from temporary teamHpBuff OS persists after buff expires", overflow_hp_ok),
+            ("P0-A: L2 deduped median cadence ignores multi-arrow volley & pen-proc inflation", dedup_cadence_ok),
+            ("P0-B/C: PvP Citadel -30%/vanguard staircase & 割り振り round-robin (2,2,1)", citadel_and_warifuri_ok),
+            ("P1-A: T.O.W.E.R. type=1038 shortens OS CD on body hits only (not barrier)", tower_1038_ok),
+            ("P1-B/C: シャーコット 1.3s OS windup race & team-wide 1.30x frozen vulnerability aura", windup_and_frz_aura_ok),
+            ("P2-A/B: L1 reversal-aware periodic heal & barrierDps ignores dealtMult", p2_rev_and_bar_dps_ok),
+            ("Passive type=1038 first-OS-CD stacks multiplicatively with gear -10% (7.5s/6.75s/6.0s)", passive_1038_ok),
+            ("Dynamic skill-driven reversal (1094) rewards intact 6+12+6 chain over -20% OS CD", dynamic_rev_chain_ok),
+            ("Net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_contrib_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
