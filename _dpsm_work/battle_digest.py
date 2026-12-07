@@ -646,6 +646,26 @@ def _analyze_status_and_block_gaps(events, ally_keys, enemy_actors, duration):
     for key ailments (毒/凍結/火傷) and frontline block-granted vulnerability (vicGiveApplied).
     """
     boss_keys = {a.get("key") for a in enemy_actors if a.get("kind") == "Boss"}
+    # Detect enemy team-wide status-gated damage reduction passives (e.g. ク＝ルヴィ 多面体素粒子の噴出 id=20068:
+    # -40% damage taken while Frozen / -40% while Petrified) so gap-loss computes NET multiplier instead of
+    # over-reporting raw attacker-side +30% freeze bonus as a positive "loss" when net factor is < 1.0.
+    enemy_status_dr = {}
+    for ea in (enemy_actors or []):
+        for ab in ea.get("abilities") or []:
+            if (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10)):
+                continue
+            ab_id = ab.get("id")
+            ab_txt = str(ab.get("name") or "") + str(ab.get("desc") or "")
+            for tl in ab.get("talents") or []:
+                if tl.get("type") == 1006:
+                    pv = float((tl.get("p") or [0])[0])
+                    cond = str(tl.get("cond") or "")
+                    if pv > 0.0 and (ab_id == 20068 or "多面体" in ab_txt or (("凍結" in ab_txt or "石化" in ab_txt) and "GiveTalent" in cond)):
+                        dr_fac = max(0.10, 1.0 - pv / 100.0)
+                        if ab_id == 20068 or "凍結" in ab_txt or "GiveTalent(2)" in cond:
+                            enemy_status_dr["凍結"] = min(enemy_status_dr.get("凍結", 1.0), dr_fac)
+                        if ab_id == 20068 or "石化" in ab_txt or "GiveTalent(1)" in cond:
+                            enemy_status_dr["石化"] = min(enemy_status_dr.get("石化", 1.0), dr_fac)
     hits = []
     seen_statuses = set()
     give_samples = []  # (vicGiveApplied, give_mult)
@@ -796,12 +816,15 @@ def _analyze_status_and_block_gaps(events, ally_keys, enemy_actors, duration):
         if st_name not in seen_statuses:
             continue
         m_map = status_atk_mult.get(st_name) or {}
+        dr_fac = enemy_status_dr.get(st_name, 1.0)
+        cond_lbl = f"{st_name}(敌反制×{dr_fac:.2f})" if dr_fac < 0.999 else st_name
         row = _eval_condition(
-            st_name,
+            cond_lbl,
             lambda h, s=st_name: s in h[3],
-            lambda h, mm=m_map: mm.get(h[1], 1.0),
+            lambda h, mm=m_map, dr=dr_fac: mm.get(h[1], 1.0) * dr,
         )
         if row:
+            row["enemyCounterDR"] = dr_fac
             results.append(row)
 
     if len(give_samples) >= 5:
@@ -1083,6 +1106,7 @@ def analyze_single(path, data, master):
     skill_tl = data.get("skillTimeline") or {}
     overflow = data.get("overflowCensus") or {}
     shield_tr = data.get("shieldTrace") or {}
+    enemy_shield_tr = data.get("enemyShieldTrace") or {}
     hp_tr = data.get("hpTrace") or {}
     live_range = data.get("liveRange") or {}
 
@@ -1352,6 +1376,7 @@ def analyze_single(path, data, master):
         "attemptRows": skill_tl.get("attemptRows") or [],
         "bursts": bursts,
         "shieldTrace": shield_tr,
+        "enemyShieldTrace": enemy_shield_tr,
         "hpTrace": hp_tr,
         "liveRange": live_range,
         "teamHeal": team_heal,
@@ -1899,11 +1924,18 @@ def render_digest_markdown(primary, waves, master, baseline=None):
                 + (f" — 主要来源：{atk_s}" if atk_s else "")
             )
 
-    # Shield / HP trace brief
-    sh_units = (primary["shieldTrace"] or {}).get("units") or []
-    sh_active = [u for u in sh_units if (u.get("samples") or 0) > 0 and (u.get("max") or 0) > 0]
-    if sh_active:
-        lines.append("- **护盾观测**：" + "；".join(f"{u.get('name')}(峰值{_fmt_num(u.get('max'))})" for u in sh_active[:6]))
+    # Shield / HP trace brief (ally + v1.7.66 optional enemyShieldTrace)
+    for sh_key, sh_lbl in (("shieldTrace", "我方护盾观测"), ("enemyShieldTrace", "敌方护盾观测")):
+        sh_units = (primary.get(sh_key) or {}).get("units") or []
+        sh_active = [u for u in sh_units if (u.get("samples") or 0) > 0 and ((u.get("peak") or u.get("max") or 0) > 0 or (u.get("absorbed") or 0) > 0)]
+        if sh_active:
+            tot_abs = sum(int(u.get("absorbed") or 0) for u in sh_active)
+            sh_parts = []
+            for u in sorted(sh_active, key=lambda x: -(int(x.get("absorbed") or 0) or int(x.get("peak") or x.get("max") or 0)))[:6]:
+                pk = u.get("peak") or u.get("max") or 0
+                ab = u.get("absorbed") or 0
+                sh_parts.append(f"{u.get('name')}(吸{_fmt_num(ab)}/峰{_fmt_num(pk)})" if ab > 0 else f"{u.get('name')}(峰{_fmt_num(pk)})")
+            lines.append(f"- **{sh_lbl}**（合计吸收 {_fmt_num(tot_abs)}）：" + "；".join(sh_parts))
 
     # 6.1 Status & Block Uptime / Gap-Loss Table
     sg_rows = primary.get("statusGaps") or []
@@ -2476,6 +2508,42 @@ def run_selftest():
             and "回复反转净贡献补充（**ネフェスティス**" in md_rev
         )
 
+        # 26. Enemy status-DR counter (e.g. ク＝ルヴィ id=20068 -40% on Frozen) scales freeze gap-loss to net (0.78 -> 0 loss)
+        ctr_doc = json.loads(json.dumps(cur_exp))
+        ctr_doc["actors"].append({
+            "key": 99, "name": "敵ク＝ルヴィ", "team": 2, "kind": "P", "dealt": 0, "taken": 0,
+            "abilities": [{
+                "slot": 4, "slotName": "被动", "id": 20068, "name": "多面体素粒子の噴出",
+                "talents": [
+                    {"type": 1006, "p": [40, 0, 0], "cond": "GiveTalent(1)"},
+                    {"type": 1006, "p": [40, 0, 0], "cond": "GiveTalent(2)"},
+                ],
+            }],
+        })
+        ctr_doc["events"] = [
+            {
+                "t": 2.0 + i * 2.0, "type": "dmg", "atkKey": 1, "vicKey": 3, "amount": 100000, "nominal": 100000,
+                "calc": {
+                    "victimStatuses": ["凍結"] if i < 4 else [],
+                    "fold": ([{"side": "vic", "kind": "global", "factor": 1.30, "label": "[極北の永久凍土葬] 凍結状態の敵全ての被ダメージ+30%"}] if i < 4 else []),
+                },
+            }
+            for i in range(12)
+        ]
+        ctr_doc["enemyShieldTrace"] = {
+            "schemaVersion": "1.1", "method": "sampled-barrier/1", "sampledUnits": 1, "blindUnits": [],
+            "units": [{"key": 2, "name": "敵ボス", "samples": 4, "peak": 500000, "absorbed": 300000}],
+        }
+        a_ctr = analyze_single(p_cur, ctr_doc, master)
+        md_ctr = render_digest_markdown(a_ctr, [a_ctr], master)
+        frz_rows_ctr = [g for g in a_ctr["statusGaps"] if "凍結" in g["name"]]
+        enemy_frz_counter_ok = (
+            len(frz_rows_ctr) == 1
+            and abs(frz_rows_ctr[0]["totalLost"]) < 1e-6
+            and "凍結(敌反制×0.60)" in md_ctr
+            and "敌方护盾观测" in md_ctr
+        )
+
         checks = [
             ("quest resolved from master", "ショゴス討伐" in md_base and "推荐属性:水" in md_base),
             ("dead talent flagged on base", "[0触发告警]" in md_base and "凍結の聖杯" in md_base),
@@ -2502,6 +2570,7 @@ def run_selftest():
             ("over_skill auto/manual tags rendered", "[奥义·自动] **破防领域**" in md_base and "[奥义·可延后] **氷結斬**" in md_base),
             ("GiveTalent block debuff not false-flagged as dead talent", "ブロックしている敵の被ダメージ+10%（前衛のみ）**[变异] 条件[GiveTalent" not in md_base),
             ("net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_digest_ok),
+            ("enemy ク＝ルヴィ -40% freeze DR counter zeroes fake freeze gap-loss & renders enemyShieldTrace", enemy_frz_counter_ok),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

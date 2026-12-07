@@ -113,5 +113,16 @@ internal static partial class Cases
 		r.True("null-limit-is-fail-open", GivenConditionPolicy.WithinChargeLimit(null));
 		r.True("within-limit-allows-fold", GivenConditionPolicy.WithinChargeLimit(true));
 		r.True("exhausted-limit-skips-fold", !GivenConditionPolicy.WithinChargeLimit(false));
+
+		r.Group("policy/given-dup-hittype");
+		// 1.7.67: once GivenActivateAllows filters single-type hits (1=Phys, 2=Mag, 3=Ignore),
+		// remaining diff-gi entries (e.g. ク＝ルヴィ 石化+凍結 1006/40 & 1006/-40) are distinct-trigger
+		// grants that stack in-game. Hybrid (5) and unreadable (-1) still fall back to IsDuplicateCopy.
+		r.True("phys-hit-allows-distinct-gi-stack", !GivenConditionPolicy.ShouldDedupeDiffGi(1, 2, 1));
+		r.True("magic-hit-allows-distinct-gi-stack", !GivenConditionPolicy.ShouldDedupeDiffGi(1, 2, 2));
+		r.True("ignore-hit-allows-distinct-gi-stack", !GivenConditionPolicy.ShouldDedupeDiffGi(1, 2, 3));
+		r.True("hybrid-hit-dedupes-diff-gi", GivenConditionPolicy.ShouldDedupeDiffGi(1, 2, 5));
+		r.True("unreadable-hittype-dedupes-diff-gi", GivenConditionPolicy.ShouldDedupeDiffGi(1, 2, -1));
+		r.True("hybrid-hit-keeps-same-gi-stacking", !GivenConditionPolicy.ShouldDedupeDiffGi(1, 1, 5));
 	}
 }

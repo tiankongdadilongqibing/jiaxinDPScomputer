@@ -106,4 +106,21 @@ internal static class GivenConditionPolicy
 	{
 		return !limitOk.HasValue || limitOk.Value;
 	}
+
+	/// <summary>1.7.67: whether to apply R113 diff-gi deduplication after <c>GivenActivateAllows</c> has already
+	/// gated per-hit attack-type clauses (<c>IsPhysicalAttack</c>/<c>IsMagicAttack</c>/<c>IsIgnoreAttack</c>).
+	///
+	/// MEASURED 2026-12-07 on v1.7.66 exports (`battle_9999_20261207_220932..221222`, 2,814 hits):
+	///   * Weekly arena `1006/50` (`gi=1` Physical / `gi=2` Magic) was 100% separated by `MatchesHitType`
+	///     on all single-type hits (`hitType` 1/2/3), producing 0 collisions;
+	///   * Every remaining `diffGi` hit (58 / 21 / 5 hits) was `ク＝ルヴィ`'s distinct-trigger pair
+	///     (`gi=1` 石化 vs `gi=2` 凍結 on `1006/40` passive &amp; `1006/-40` OS), which DO stack in-game
+	///     (leaving `resid=0.60` / `0.84` / `1.68` when skipped).
+	/// Therefore skip diff-gi only when `hitType &lt; 0` (unreadable) or `hitType == 5` (hybrid attack that
+	/// matches both Physical and Magic arena copies).</summary>
+	public static bool ShouldDedupeDiffGi(int firstGiveIndex, int currentGiveIndex, int hitType)
+	{
+		if (hitType >= 0 && hitType != 5) return false;
+		return IsDuplicateCopy(firstGiveIndex, currentGiveIndex);
+	}
 }

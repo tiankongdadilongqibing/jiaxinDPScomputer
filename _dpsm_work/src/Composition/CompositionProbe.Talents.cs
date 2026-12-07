@@ -528,7 +528,7 @@ public static partial class CompositionProbe
 					try { gi = t.GetGiveIndex(); } catch { }
 					int firstGi;
 					bool hasFirstGi = appliedCopies.TryGetValue(tkey, out firstGi);
-					if (hasFirstGi && GivenConditionOn && GivenConditionPolicy.IsDuplicateCopy(firstGi, gi))
+					if (hasFirstGi && GivenConditionOn && GivenConditionPolicy.ShouldDedupeDiffGi(firstGi, gi, hitType))
 					{
 						if (measure)
 						{

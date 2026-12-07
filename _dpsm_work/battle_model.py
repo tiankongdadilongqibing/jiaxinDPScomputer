@@ -1466,10 +1466,11 @@ def prepare_unit_l1_cache(data, actor, catalog):
                 t_hp = float(ch.get("to") or f_hp)
                 if f_hp > 0:
                     inc_stream.append({"t": float(ch.get("t") or 0.0), "kind": "maxhp_scale", "scale": t_hp / f_hp})
-    for u in (data.get("shieldTrace") or {}).get("units") or []:
-        if u.get("key") in all_keys:
-            for g in u.get("grants") or []:
-                inc_stream.append({"t": float(g.get("t") or 0.0), "kind": "barrier_set", "life": float(g.get("life") or 0.0)})
+    for sk_key in ("shieldTrace", "enemyShieldTrace"):
+        for u in (data.get(sk_key) or {}).get("units") or []:
+            if u.get("key") in all_keys:
+                for g in u.get("grants") or []:
+                    inc_stream.append({"t": float(g.get("t") or 0.0), "kind": "barrier_set", "life": float(g.get("life") or 0.0)})
     inc_stream.sort(key=lambda x: x["t"])
 
     # Passive character revives (excluding slot 9/10 gear revives)
@@ -2185,6 +2186,10 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         "stopSec": 0.0,
         "blindChance": 0.0,
         "freezeExecChance": 0.0,
+        "cleanseFrzPetSec": 0.0,
+        "aoeFrzPetDur": 0.0,
+        "aoeFrzPetVuln": 0.0,
+        "castPauseSec": 0.0,
         "locksNormal": ("通常回復/攻撃を行わなくなる" in desc or "回復と攻撃を行わなくなる" in desc),
         "warifuri": ("割り振" in desc),
         "windupSec": 0.0,
@@ -2260,6 +2265,15 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         spec["blindChance"] = 0.25
     if "凍結状態の敵に攻撃した場合" in desc and "即死" in desc:
         spec["freezeExecChance"] = 0.35 if "中確率" in desc else 0.15
+    if "石化" in desc and "凍結" in desc and "無効化" in desc:
+        m_imm = re.search(r"(\d+)秒間無効化", desc)
+        spec["cleanseFrzPetSec"] = float(m_imm.group(1)) if m_imm else 5.0
+    if "石化" in desc and "凍結" in desc and "被ダメージがそれぞれ" in desc:
+        m_dur = re.search(r"(\d+)秒間.*被ダメージがそれぞれ", desc)
+        m_pct = re.search(r"被ダメージがそれぞれ(\d+)%増加", desc)
+        spec["aoeFrzPetDur"] = float(m_dur.group(1)) if m_dur else 8.0
+        spec["aoeFrzPetVuln"] = (float(m_pct.group(1)) / 100.0) if m_pct else 0.40
+        spec["castPauseSec"] = 3.5  # Verified from 012-014 exports: ク＝ルヴィ OS pauses normal heals ~3.5s
     if spec["vanHpPerm"] > 0.0 and spec["barrierMaxHpPct"] > 0.0:
         # Verified from real-battle shieldTrace/hpTrace: シャーコット OS lands ~1.3s after cast
         spec["windupSec"] = 1.3
@@ -2343,11 +2357,14 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         sub_os = 0.0
         hit_os_cd_red_sec = 0.0
         team_frz_vuln = 1.0
+        team_frz_dr = 1.0
+        team_pet_dr = 1.0
         rev_aura_ratio = 0.0
         passive_revs = []
         for ab in a.get("abilities") or []:
             is_gear = (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10))
             ab_text = str(ab.get("name") or "") + str(ab.get("desc") or "")
+            ab_id = ab.get("id")
             for t in ab.get("talents") or []:
                 tid = t.get("type")
                 pv = float((t.get("p") or [0])[0])
@@ -2369,6 +2386,14 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
                     # Team-wide frozen vulnerability aura (e.g. 極北の永久凍土葬 cond=GiveTalent(1) p=[-30] -> 1.30x)
                     if ("凍結" in ab_text or "凍土" in ab_text) and ("GiveTalent" in cond or "GiveTalent" in timing or "被ダメージ" in ab_text):
                         team_frz_vuln = max(team_frz_vuln, 1.0 + abs(pv) / 100.0)
+                elif tid == 1006 and pv > 0.0 and not is_gear:
+                    # Team-wide Freeze/Petrify damage reduction aura (e.g. ク＝ルヴィ 多面体素粒子の噴出 id=20068 p=[40] x2 -> 0.60x each)
+                    if ab_id == 20068 or "多面体" in ab_text or (("石化" in ab_text or "凍結" in ab_text) and "GiveTalent" in cond):
+                        dr_fac = max(0.10, 1.0 - pv / 100.0)
+                        if "GiveTalent(1)" in cond or "石化" in ab_text or ab_id == 20068:
+                            team_pet_dr = min(team_pet_dr, dr_fac)
+                        if "GiveTalent(2)" in cond or "凍結" in ab_text or ab_id == 20068:
+                            team_frz_dr = min(team_frz_dr, dr_fac)
                 elif tid == 1094 and pv > 0.0 and not is_gear:
                     # Dynamic skill-driven heal reversal aura (e.g. ネフェスティス p=[120,0,0] active during AS1/OS)
                     rev_aura_ratio = max(rev_aura_ratio, pv / 100.0)
@@ -2541,6 +2566,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "hitOsCdRedSec": hit_os_cd_red_sec,
             "passiveOsFirstCdMult": passive_os_first_cd_mult,
             "teamFrzVuln": team_frz_vuln,
+            "teamFrzDR": team_frz_dr,
+            "teamPetDR": team_pet_dr,
             "revAuraRatio": rev_aura_ratio,
             "revives": passive_revs + list(eff["revives"]),
             "dPhys": d_phys, "dMag": d_mag, "dAll": d_all,
@@ -2624,6 +2651,11 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "lockUntil": -1.0,
             "stopUntil": -1.0,
             "freezeUntil": -1.0,
+            "petrifyUntil": -1.0,
+            "frzPetImmuneUntil": -1.0,
+            "osFrzVulnUntil": -1.0,
+            "osPetVulnUntil": -1.0,
+            "osFrzPetVuln": 1.0,
             "blindUntil": -1.0,
             "revives": list(u["revives"]),
             "revivesUsed": 0,
@@ -2668,6 +2700,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     team_buffs = {1: tb1, 2: tb2}
     cur_step = [0]
     frz_vuln_by_team = {1: 1.0, 2: 1.0}
+    frz_dr_by_team = {1: 1.0, 2: 1.0}
+    pet_dr_by_team = {1: 1.0, 2: 1.0}
     pending_effects = []
 
     def _shorten_os_cd_on_body_hit(vic_su, t):
@@ -2844,11 +2878,25 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         if is_pvp and vu["kind"] == "C":
             alive_vans = sum(1 for v in vans_by_team[vu["team"]] if v["alive"])
             tf *= max(0.10, 1.0 - 0.30 * min(3, alive_vans))
-        # Team-wide frozen vulnerability aura (e.g. ヒメリナ 極北の永久凍土葬 GiveTalent -30% -> 1.30x for all allies)
+        # Team-wide frozen/petrify modifiers:
+        #   - Attacker-side frozen vulnerability aura (ヒメリナ 極北の永久凍土葬 -> 1.30x)
+        #   - Victim-side status DR aura (ク＝ルヴィ 多面体素粒子の噴出 id=20068 -> 0.60x Frozen, 0.60x Petrified)
+        #   - Attacker-side ク＝ルヴィ OS conditional vulnerability (+40% on Frozen, +40% on Petrified)
         if t <= vic_su["freezeUntil"]:
             fv = frz_vuln_by_team[au["team"]]
             if fv != 1.0:
                 tf *= fv
+            fdr = frz_dr_by_team[vu["team"]]
+            if fdr != 1.0:
+                tf *= fdr
+            if t <= vic_su["osFrzVulnUntil"]:
+                tf *= vic_su["osFrzPetVuln"]
+        if t <= vic_su["petrifyUntil"]:
+            pdr = pet_dr_by_team[vu["team"]]
+            if pdr != 1.0:
+                tf *= pdr
+            if t <= vic_su["osPetVulnUntil"]:
+                tf *= vic_su["osFrzPetVuln"]
 
         if hit_type != 3:
             c_rate = au["critRateNoCap"] + (au["as1Crit3s"] if t <= atk_su["as13sUntil"] else 0.0) + (au["osCrit3s"] if t <= atk_su["os3sUntil"] else 0.0)
@@ -2872,7 +2920,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
 
         if can_proc and vu["kind"] != "C":
             rb = vu["resBonus"]
-            if au["freezeOnHit"] > 0.0 and rng.random() < max(0.05, au["freezeOnHit"] - rb):
+            if au["freezeOnHit"] > 0.0 and t > vic_su["frzPetImmuneUntil"] and rng.random() < max(0.05, au["freezeOnHit"] - rb):
                 if t + 4.5 > vic_su["freezeUntil"]:
                     vic_su["freezeUntil"] = t + 4.5
             if au["execOnHit"] > 0.0 and vu["kind"] == "P":
@@ -2889,6 +2937,10 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         rev_by_team = {1: is_reversal_at(t, 1), 2: is_reversal_at(t, 2)}
         frz_vuln_by_team[1] = max((x["u"].get("teamFrzVuln", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
         frz_vuln_by_team[2] = max((x["u"].get("teamFrzVuln", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
+        frz_dr_by_team[1] = min((x["u"].get("teamFrzDR", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
+        frz_dr_by_team[2] = min((x["u"].get("teamFrzDR", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
+        pet_dr_by_team[1] = min((x["u"].get("teamPetDR", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
+        pet_dr_by_team[2] = min((x["u"].get("teamPetDR", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
         check_hp_step = (step % 5 == 0)
 
         for su in st_units:
@@ -2918,7 +2970,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             if not su["alive"]:
                 continue
             u = su["u"]
-            if u["kind"] == "C" or t <= su["stopUntil"] or t <= su["freezeUntil"]:
+            if u["kind"] == "C" or t <= su["stopUntil"] or t <= su["freezeUntil"] or t <= su["petrifyUntil"]:
                 continue
 
             my_team = u["team"]
@@ -2995,6 +3047,32 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
 
                     if sp["locksNormal"] and dur_s > 0.0:
                         su["lockUntil"] = max(su["lockUntil"], t + dur_s)
+                    if sp["castPauseSec"] > 0.0:
+                        su["lockUntil"] = max(su["lockUntil"], t + sp["castPauseSec"])
+                    if sp["cleanseFrzPetSec"] > 0.0:
+                        for al in vans_by_team[my_team]:
+                            if al["alive"]:
+                                al["freezeUntil"] = -1.0
+                                al["petrifyUntil"] = -1.0
+                                al["frzPetImmuneUntil"] = max(al["frzPetImmuneUntil"], t + sp["cleanseFrzPetSec"])
+                    if sp["aoeFrzPetDur"] > 0.0:
+                        a_dur = sp["aoeFrzPetDur"]
+                        a_vuln = 1.0 + sp["aoeFrzPetVuln"]
+                        for foe in non_cits_by_team[foe_team]:
+                            if not foe["alive"] or foe["barrier"] > 0.0 or t <= foe["frzPetImmuneUntil"]:
+                                continue
+                            rb_f = foe["u"]["resBonus"]
+                            p_proc = max(0.10, 0.70 - rb_f)
+                            got_f = su["rng"].random() < p_proc
+                            got_p = su["rng"].random() < p_proc
+                            if got_f:
+                                foe["freezeUntil"] = max(foe["freezeUntil"], t + a_dur)
+                                foe["osFrzVulnUntil"] = max(foe["osFrzVulnUntil"], t + a_dur)
+                                foe["osFrzPetVuln"] = max(foe["osFrzPetVuln"], a_vuln)
+                            if got_p:
+                                foe["petrifyUntil"] = max(foe["petrifyUntil"], t + a_dur)
+                                foe["osPetVulnUntil"] = max(foe["osPetVulnUntil"], t + a_dur)
+                                foe["osFrzPetVuln"] = max(foe["osFrzPetVuln"], a_vuln)
                     if sp["vanHpPerm"] > 0.0:
                         w_sec = float(sp.get("windupSec") or 0.0)
                         if w_sec > 0.0:
@@ -5400,6 +5478,64 @@ def run_selftest():
             and abs(rn2["healerNetDrop"] - 10000.0) < 1.0
         )
 
+        # 43. ク＝ルヴィ kit: passive 20068 dual -40% DR (0.60x Frozen & Petrified), AS1 5s cleanse/immunity, OS AoE + cast pause
+        sp_k_as1 = _parse_skill_spec({
+            "kind": "自动1", "name": "多次元結晶の終絶", "cool": 9, "firstCool": 5, "duration": 0,
+            "desc": "発動時、前衛全ての石化と凍結状態を回復、5秒間無効化する効果を付与する 次回攻撃時のみ攻撃力+900%、3連続回復/攻撃を行う",
+        }, 2, catalog=cat)
+        sp_k_os = _parse_skill_spec({
+            "kind": "奥义", "name": "首なき石塊の脈動", "cool": 25, "firstCool": 20, "duration": 0,
+            "desc": "発動時、戦場の敵全てを高確率で8秒間石化または凍結もしくは両状態にし、石化と凍結状態の場合、8秒間被ダメージがそれぞれ40%増加する効果を付与する",
+        }, 2, catalog=cat)
+        # Verify enemy ク＝ルヴィ passive 20068 reduces incoming damage on frozen target (0.60x vs 1.0x)
+        k_base_env = {
+            "mode": "pvp", "isPvp": True, "healReversalActive": False, "healReversalRatio": 1.0,
+            "healReversalWindows": [], "healReversalWindowsByTeam": {1: [], 2: []}, "medianNonCritResidual": 1.0,
+        }
+        def _mk_k_unit(key, nm, team, hp, pwr, frz_on_hit=0.0, team_frz_vuln=1.0, team_frz_dr=1.0, team_pet_dr=1.0, skills=None):
+            return {
+                "key": key, "name": nm, "team": team, "kind": "P", "pos": 1 if pwr > 5000 else 2,
+                "hitType": 1, "isHealer": (pwr <= 5000), "maxLife": hp, "power": pwr, "atkRateBase": pwr,
+                "osAtkPct": 0.0, "def": 0.0, "mdef": 0.0, "critRate": 0.0, "critRateNoCap": 0.0,
+                "critLimit": 50.0, "critMult": 1.5, "penMult": 1.0, "atkSpeed": 150.0,
+                "inbattleAspdBase": 0.0, "healRateMult": 1.0, "evaProb": 0.0,
+                "eff": {"os_first_cd_pct": 0.0, "periodic_heals": []}, "engageT": 0.2,
+                "atkInterval": 1.0, "atkAnimSec": 0.67, "atkWaitSec": 0.33, "normMult": 1.0,
+                "skills": list(skills or []), "osDelaySec": 0.0, "osFirstCastSec": None,
+                "freezeOnHit": frz_on_hit, "execOnHit": 0.0, "subBase": 0.0, "subOs": 0.0,
+                "hitOsCdRedSec": 0.0, "passiveOsFirstCdMult": 1.0,
+                "teamFrzVuln": team_frz_vuln, "teamFrzDR": team_frz_dr, "teamPetDR": team_pet_dr,
+                "revAuraRatio": 0.0, "revives": [], "dPhys": 1.0, "dMag": 1.0, "dAll": 1.0,
+                "dHp80": 1.0, "dFrz": 1.0, "dBlk": 1.0, "tPhys": 1.0, "tMag": 1.0, "tAll": 1.0,
+                "tHp50": 1.0, "tHp20": 1.0, "osInvuln": False, "penCopies": 0, "as1Crit3s": 0.0,
+                "osCrit3s": 0.0, "osAspd5s": 0.0, "osTeamAspd10s": 0.0, "resBonus": 0.0,
+                "comebackSec": 24.0, "startBarPct": 0.0,
+            }
+        tpl_no_k = {
+            "units": [
+                _mk_k_unit(1, "FreezeDPS", 1, 5_000_000.0, 20_000.0, frz_on_hit=0.95, team_frz_vuln=1.30),
+                _mk_k_unit(2, "EnemyTank", 2, 5_000_000.0, 1_000.0),
+            ],
+            "maxSec": 20.0, "env": k_base_env, "arenaScale": 1.0,
+        }
+        tpl_with_k = {
+            "units": [
+                _mk_k_unit(1, "FreezeDPS", 1, 5_000_000.0, 20_000.0, frz_on_hit=0.95, team_frz_vuln=1.30),
+                _mk_k_unit(2, "EnemyTank", 2, 5_000_000.0, 1_000.0),
+                _mk_k_unit(3, "EnemyKuruvi", 2, 500_000.0, 100.0, team_frz_dr=0.60, team_pet_dr=0.60, skills=[sp_k_as1]),
+            ],
+            "maxSec": 20.0, "env": k_base_env, "arenaScale": 1.0,
+        }
+        r_nok = next(u["dealt"] for u in _run_one_mc_trial(tpl_no_k, 17, 0)["units"] if u["name"] == "FreezeDPS")
+        r_wk = next(u["dealt"] for u in _run_one_mc_trial(tpl_with_k, 17, 0)["units"] if u["name"] == "FreezeDPS")
+        kuruvi_kit_ok = (
+            abs(sp_k_as1["cleanseFrzPetSec"] - 5.0) < 1e-6
+            and abs(sp_k_os["aoeFrzPetDur"] - 8.0) < 1e-6
+            and abs(sp_k_os["aoeFrzPetVuln"] - 0.40) < 1e-6
+            and sp_k_os["castPauseSec"] >= 3.0
+            and r_wk < r_nok * 0.85
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -5443,6 +5579,7 @@ def run_selftest():
             ("Passive type=1038 first-OS-CD stacks multiplicatively with gear -10% (7.5s/6.75s/6.0s)", passive_1038_ok),
             ("Dynamic skill-driven reversal (1094) rewards intact 6+12+6 chain over -20% OS CD", dynamic_rev_chain_ok),
             ("Net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_contrib_ok),
+            ("ク＝ルヴィ passive 0.60x Freeze/Petrify DR, AS1 5s cleanse/immunity & OS cast pause", kuruvi_kit_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

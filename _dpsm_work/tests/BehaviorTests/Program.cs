@@ -175,8 +175,11 @@ internal static class Program
 	/// P0-A (1.7.66): 1920 -> 1937 (+14 in policy/given-activate-hittype for MatchesHitType on
 	/// IsPhysicalAttack/IsMagicAttack/IsIgnoreAttack + hybrid/fail-open, +3 in policy/given-charge-limit
 	/// for WithinChargeLimit fail-open).
+	/// R119b (1.7.67): 1937 -> 1943 (+6 in policy/given-dup-hittype for ShouldDedupeDiffGi: allow
+	/// distinct-trigger diff-gi pairs like ク＝ルヴィ 石化+凍結 to stack on single-type hits while
+	/// keeping hybrid/unreadable dedup).
 	/// </summary>
-	public const int ExpectedCases = 1937;
+	public const int ExpectedCases = 1943;
 
 	private static int Main(string[] args)
 	{
