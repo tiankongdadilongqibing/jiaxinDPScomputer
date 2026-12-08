@@ -330,8 +330,18 @@ def _art_name(catalog, aid):
 def _format_loadout_diff(lo_x, lo_y, catalog):
     ax = collections.Counter(lo_x.artifacts or [])
     ay = collections.Counter(lo_y.artifacts or [])
-    rem_a = [_art_name(catalog, aid) for aid, c in (ax - ay).items() for _ in range(c)]
-    add_a = [_art_name(catalog, aid) for aid, c in (ay - ax).items() for _ in range(c)]
+    rem_ids = [aid for aid, c in (ax - ay).items() for _ in range(c)]
+    add_ids = [aid for aid, c in (ay - ax).items() for _ in range(c)]
+    rem_names = {_art_name(catalog, aid) for aid in rem_ids}
+    add_names = {_art_name(catalog, aid) for aid in add_ids}
+    overlap_names = rem_names & add_names
+
+    def _lbl(aid):
+        nm = _art_name(catalog, aid)
+        return f"{nm}#{aid}" if nm in overlap_names else nm
+
+    rem_a = [_lbl(aid) for aid in rem_ids]
+    add_a = [_lbl(aid) for aid in add_ids]
     parts = []
     if rem_a or add_a:
         parts.append(f"神器(-{'+'.join(rem_a) or '无'} / +{'+'.join(add_a) or '无'})")
@@ -340,8 +350,38 @@ def _format_loadout_diff(lo_x, lo_y, catalog):
     return "；".join(parts) or "配装变更"
 
 
+_INHERENT_VOLATILE_END_STATS = {"atkSpeed", "critRateNoCap", "healRate"}
+
+
+def _build_p25_live(obs_sub):
+    """Aggregate lower-quartile (p25) live stats across identical-loadout battles to strip battle-end temp buffs."""
+    rep_live = dict(obs_sub[0][1].get("live") or {})
+    intra_volatile = set()
+    if len(obs_sub) < 2:
+        return rep_live, intra_volatile
+    for live_k, _, abs_floor in OBS_STATS:
+        vals = [
+            float((a.get("live") or {}).get(live_k))
+            for _, a, _, _, _ in obs_sub
+            if (a.get("live") or {}).get(live_k) is not None
+        ]
+        if len(vals) < 2:
+            continue
+        vals.sort()
+        p25_idx = max(0, (len(vals) - 1) // 4)
+        rep_live[live_k] = vals[p25_idx]
+        vmin, vmax = vals[0], vals[-1]
+        if (vmax - vmin) >= abs_floor:
+            if vmin > 0.0:
+                if (vmax - vmin) / vmin > 0.02:
+                    intra_volatile.add(live_k)
+            elif vmax >= 5.0:
+                intra_volatile.add(live_k)
+    return rep_live, intra_volatile
+
+
 def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
-    """Module B1 (P0): Natural A/B pairs rebuild_stats counterfactual check (>stat_tol -> BLOCK)."""
+    """Module B1 (P0 + P1.5): Natural A/B pairs rebuild_stats check with intra-bucket volatility filtering & p25 baseline."""
     buckets = collections.defaultdict(list)
     for snap in snapshots:
         tmap = _team_loadouts_map(snap)
@@ -362,20 +402,53 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
     ab_pairs_meta = []
     pairs_tested = 0
     mid_buff_power_skipped = 0
+    volatile_downgraded = 0
 
     for bkey, obs_list in buckets.items():
         if len(obs_list) < 2:
             continue
         obs_list.sort(key=lambda x: x[0].get("mtimeSec", 0.0), reverse=True)
+        # Group by identical self loadout first; compute intra-bucket volatility ONLY within identical teammate artifacts
+        # so unmodeled teammate auras are not mistaken for random battle-end snapshot jitter.
+        by_lfp = collections.defaultdict(list)
+        for item in obs_list:
+            by_lfp[_loadout_fp(item[1]["loadout"])].append(item)
+        if len(by_lfp) < 2:
+            continue
+
+        def _tm_gear_fp(snap_i, self_nm):
+            return tuple(sorted(
+                (ta["name"], tuple(sorted((ta.get("loadout") or {}).get("artifacts") or [])))
+                for ta in (snap_i.get("allyActors") or [])
+                if ta["name"] != self_nm
+            ))
+
+        unit_volatile_stats = set()
+        lfp_reps = []  # list of (lfp, rep_tuple, rep_live, count)
+        for lfp, sub in by_lfp.items():
+            sub.sort(key=lambda x: x[0].get("mtimeSec", 0.0), reverse=True)
+            by_tmg = collections.defaultdict(list)
+            for item in sub:
+                by_tmg[_tm_gear_fp(item[0], item[1]["name"])].append(item)
+            for tmg_sub in by_tmg.values():
+                _, tmg_vol = _build_p25_live(tmg_sub)
+                unit_volatile_stats |= tmg_vol
+            # Pick the largest (most consistent) teammate-gear subgroup for clean p25 baseline
+            main_tmg_sub = max(by_tmg.values(), key=lambda g: (len(g), g[0][0].get("mtimeSec", 0.0)))
+            rep_live, _ = _build_p25_live(main_tmg_sub)
+            p25_hp = float(rep_live.get("maxLife") or 0.0)
+            rep_item = min(
+                main_tmg_sub,
+                key=lambda x: (abs(float((x[1].get("live") or {}).get("maxLife") or 0.0) - p25_hp), -x[0].get("mtimeSec", 0.0)),
+            )
+            lfp_reps.append((lfp, rep_item, rep_live, len(main_tmg_sub)))
+        lfp_reps.sort(key=lambda x: x[1][0].get("mtimeSec", 0.0), reverse=True)
+
         seen_lo_pairs = set()
-        for i in range(len(obs_list)):
-            sx, ax, lox, tmapx, scale_x = obs_list[i]
-            lfp_x = _loadout_fp(ax["loadout"])
-            for j in range(i + 1, len(obs_list)):
-                sy, ay, loy, tmapy, scale_y = obs_list[j]
-                lfp_y = _loadout_fp(ay["loadout"])
-                if lfp_x == lfp_y:
-                    continue
+        for i in range(len(lfp_reps)):
+            lfp_x, (sx, ax, lox, tmapx, scale_x), rep_live_x, nx = lfp_reps[i]
+            for j in range(i + 1, len(lfp_reps)):
+                lfp_y, (sy, ay, loy, tmapy, scale_y), rep_live_y, ny = lfp_reps[j]
                 if abs(sx.get("mtimeSec", 0.0) - sy.get("mtimeSec", 0.0)) > max_day_gap * 86400.0:
                     continue
                 dedup_k = (ax["name"], min(lfp_x, lfp_y), max(lfp_x, lfp_y))
@@ -383,19 +456,20 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                     continue
                 seen_lo_pairs.add(dedup_k)
 
-                # Isolate from unmodeled teammate changes when possible: prefer identical teammate roster if available,
-                # still pass exact other_team_aura for both X and Y.
                 other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog)
                 other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog)
                 act_x = _reconstruct_actor_dict(ax)
+                act_x["profile"]["live"] = dict(rep_live_x)
                 ch_x = bm.extract_unit_chassis(
                     act_x, catalog, lox, mode_hp_scale=scale_x, other_team_aura=other_ax,
                 )
                 pred_y = bm.rebuild_stats(ch_x, catalog, loy, other_team_aura=other_ay)
-                live_y = ay.get("live") or {}
+                live_y = rep_live_y
                 pairs_tested += 1
 
-                skip_power = _looks_like_mid_buff_power_snapshot(ax) or _looks_like_mid_buff_power_snapshot(ay)
+                ax_rep = dict(ax, live=rep_live_x)
+                ay_rep = dict(ay, live=rep_live_y)
+                skip_power = _looks_like_mid_buff_power_snapshot(ax_rep) or _looks_like_mid_buff_power_snapshot(ay_rep)
                 if skip_power:
                     mid_buff_power_skipped += 1
 
@@ -420,11 +494,15 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                     denom = max(1.0, abs(obs_v))
                     rel = abs(diff) / denom
                     if rel > stat_tol:
+                        is_vol = (live_k in unit_volatile_stats) or (
+                            live_k in _INHERENT_VOLATILE_END_STATS and (nx < 2 or ny < 2)
+                        )
                         mismatches.append({
                             "stat": live_k,
                             "observed": round(obs_v, 2),
                             "predicted": round(pred_v, 2),
                             "relErrPct": round((diff / denom) * 100.0, 2),
+                            "volatile": is_vol,
                         })
 
                 ab_pairs_meta.append({
@@ -444,31 +522,62 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                 })
 
                 if mismatches:
-                    top_m = max(mismatches, key=lambda m: abs(m["relErrPct"]))
+                    stable_ms = [m for m in mismatches if not m["volatile"]]
+                    vol_ms = [m for m in mismatches if m["volatile"]]
                     diff_s = _format_loadout_diff(lox, loy, catalog)
-                    diags.append(DiagnosticItem(
-                        code="AB_STAT_FORMULA_ERROR",
-                        severity="BLOCK",
-                        layer="B_STAT_AB",
-                        scope="corpus",
-                        target=f"{ax['name']} / {top_m['stat']}",
-                        title=f"自然 A/B 换装属性预测误差 {top_m['relErrPct']:+.1f}% ({diff_s})",
-                        evidence={
-                            "unit": ax["name"],
-                            "battlePair": [sx["file"], sy["file"]],
-                            "gearDiff": diff_s,
-                            "stat": top_m["stat"],
-                            "observed": top_m["observed"],
-                            "predicted": top_m["predicted"],
-                            "relErrPct": top_m["relErrPct"],
-                            "allMismatches": [f"{m['stat']}:{m['relErrPct']:+.1f}%" for m in mismatches[:4]],
-                        },
-                        suspectedCause="rebuild_stats 对该神器/刻印的加算池、乘算池、非叠加规则或跨队友光环建模与实机不一致",
-                        userAction=f"对照 {sx['file']} 与 {sy['file']} 中 {ax['name']} 的 {top_m['stat']} 实测与公式，校准 battle_model.py",
-                        affectedUnits=[ax["name"]],
-                    ))
+                    if stable_ms:
+                        top_m = max(stable_ms, key=lambda m: abs(m["relErrPct"]))
+                        diags.append(DiagnosticItem(
+                            code="AB_STAT_FORMULA_ERROR",
+                            severity="BLOCK",
+                            layer="B_STAT_AB",
+                            scope="corpus",
+                            target=f"{ax['name']} / {top_m['stat']}",
+                            title=f"自然 A/B 换装属性预测误差 {top_m['relErrPct']:+.1f}% ({diff_s})",
+                            evidence={
+                                "unit": ax["name"],
+                                "battlePair": [sx["file"], sy["file"]],
+                                "bucketSamples": [nx, ny],
+                                "gearDiff": diff_s,
+                                "stat": top_m["stat"],
+                                "observed": top_m["observed"],
+                                "predicted": top_m["predicted"],
+                                "relErrPct": top_m["relErrPct"],
+                                "allMismatches": [f"{m['stat']}:{m['relErrPct']:+.1f}%" for m in stable_ms[:4]],
+                            },
+                            suspectedCause="rebuild_stats 对该神器/刻印的加算池、乘算池、非叠加规则或跨队友光环建模与实机不一致",
+                            userAction=f"对照 {sx['file']} 与 {sy['file']} 中 {ax['name']} 的 {top_m['stat']} 实测与公式，校准 battle_model.py",
+                            affectedUnits=[ax["name"]],
+                        ))
+                    for vm in vol_ms:
+                        volatile_downgraded += 1
+                        diags.append(DiagnosticItem(
+                            code="AB_STAT_VOLATILE_SNAPSHOT",
+                            severity="INFO",
+                            layer="B_STAT_AB",
+                            scope="corpus",
+                            target=f"{ax['name']} / {vm['stat']}",
+                            title=f"战终临时 Buff 波动属性偏差 {vm['relErrPct']:+.1f}% ({diff_s})",
+                            evidence={
+                                "unit": ax["name"],
+                                "battlePair": [sx["file"], sy["file"]],
+                                "bucketSamples": [nx, ny],
+                                "stat": vm["stat"],
+                                "observed": vm["observed"],
+                                "predicted": vm["predicted"],
+                                "relErrPct": vm["relErrPct"],
+                                "volatileSnapshot": True,
+                            },
+                            suspectedCause="该属性在同装同队历史场次中存在战终临时 Buff 波动（如奥义攻速/暴击/永续叠血），已自动降级为 INFO",
+                            userAction="如后续插件导出 profile.liveStart，可升级为开局基线精确复核",
+                            affectedUnits=[ax["name"]],
+                        ))
 
-    return diags, ab_pairs_meta, {"pairsTested": pairs_tested, "midBuffPowerSkipped": mid_buff_power_skipped}
+    return diags, ab_pairs_meta, {
+        "pairsTested": pairs_tested,
+        "midBuffPowerSkipped": mid_buff_power_skipped,
+        "volatileDowngraded": volatile_downgraded,
+    }
 
 
 def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
@@ -873,9 +982,29 @@ def run_selftest():
         d_b4, lb = run_corpus_coverage_audit(snaps1, cat, top_n=5)
         b4_ok = (len(lb) >= 1 and "敌强控" in lb[0]["target"] and lb[0]["appearances"] == 5)
 
+        # 3) P1.5: Intra-bucket atkSpeed volatility (300 vs 360 in identical loadout) downgrades atkSpeed mismatch to INFO while maxLife stays BLOCK
+        p_vol1 = _mk_battle("battle_9999_20261208_100006.json", [10050, 10050], 134614, 0, 150, arch_dmg=15000)
+        p_vol2 = _mk_battle("battle_9999_20261208_100007.json", [10050, 10050], 134614, 0, 150, arch_dmg=15000)
+        for p_v, spd_v in ((p_vol1, 300), (p_vol2, 360)):
+            with open(p_v, "r", encoding="utf-8") as f:
+                dv = json.load(f)
+            dv["actors"][0]["profile"]["live"]["atkSpeed"] = spd_v
+            with open(p_v, "w", encoding="utf-8") as f:
+                json.dump(dv, f)
+        # Also remove the earlier non-volatile 100002 so the [10050, 10050] bucket has p25=300 (diverging from 227) & spread 300..360
+        os.remove(os.path.join(exp_dir, "battle_9999_20261208_100002.json"))
+        snaps_v = load_export_snapshots(exp_dir, cat, limit=20, mode="pvp", min_version="1.7.62", cache_path="")
+        d_b1_v, _, st_b1_v = run_stat_ab_audit(snaps_v, cat, stat_tol=0.02)
+        b1_vol_ok = (
+            any(d.code == "AB_STAT_VOLATILE_SNAPSHOT" and d.severity == "INFO" and "atkSpeed" in d.target for d in d_b1_v)
+            and not any(d.code == "AB_STAT_FORMULA_ERROR" and d.severity == "BLOCK" and "atkSpeed" in d.target for d in d_b1_v)
+            and any(d.code == "AB_STAT_FORMULA_ERROR" and d.severity == "BLOCK" for d in d_b1_v)
+        )
+
         checks = [
             ("B-Cache: lightweight snapshot cache roundtrip", cache_ok),
             ("B1: natural A/B rebuild_stats catches >2% HP scaling mismatch as BLOCK", b1_ok),
+            ("B1-P1.5: intra-bucket volatile atkSpeed downgraded to INFO while stable maxLife stays BLOCK", b1_vol_ok),
             ("B2: same-loadout cross-battle drift discovers unmodeled teammate aura artifact", b2_ok),
             ("B3: same-opponent L1 counterfactual damage ratio mismatch flagged as WARN", b3_ok),
             ("B4: corpus coverage leaderboard ranks frequent unmodeled high-impact kits", b4_ok),

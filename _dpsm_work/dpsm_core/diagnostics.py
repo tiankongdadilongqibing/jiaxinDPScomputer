@@ -179,6 +179,9 @@ def gate_recommendations(
         sev = it.get("severity")
         code = str(it.get("code") or "")
         scope = str(it.get("scope") or "")
+        if scope == "recommendation":
+            # Per-candidate warnings bind strictly via cand_diag_map, never leaking to sibling candidates
+            continue
         aff = list(it.get("affectedUnits") or [])
         if sev == "BLOCK":
             if scope == "battle":
@@ -205,23 +208,26 @@ def gate_recommendations(
             codes: list[str] = []
             prompts: list[str] = []
 
-            if uname in blocked_units or (overall == "UNTRUSTED" and (has_l2 or bool(battle_block_codes))):
+            if uname in blocked_units or bool(battle_block_codes):
                 conf = "BLOCKED"
                 codes.extend(unit_block_codes.get(uname, []))
                 codes.extend(battle_block_codes)
                 codes.extend(rec_codes)
                 prompts.append("当前模型回测/机制覆盖存在拦截级错估风险，建议先核查顶部告警项再决定是否换装")
-            elif has_tactical_or_aura or uname in warned_units:
+            elif has_tactical_or_aura or uname in warned_units or (overall == "UNTRUSTED" and has_l2):
                 conf = "CONFIRM_REQUIRED"
                 codes.extend(rec_codes)
                 codes.extend(unit_warn_codes.get(uname, []))
+                if overall == "UNTRUSTED" and has_l2 and not battle_block_codes and uname not in blocked_units:
+                    codes.append("L2_UNCALIBRATED")
+                    prompts.append("L2 胜率受其他主力回测失真影响，请以 L1 指标为准")
                 for d in rec_diags:
                     ua = str(d.get("userAction") or "")
                     if ua:
                         prompts.append(ua)
                 if not prompts and uname in warned_units:
                     prompts.append(f"{uname} 存在残差/机制告警，换装前请结合实机表现复核")
-            elif overall == "CONFIRM_NEEDED":
+            elif bool(battle_warn_codes):
                 conf = "MEDIUM"
                 codes.extend(battle_warn_codes[:2])
                 codes.extend(rec_codes)

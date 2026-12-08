@@ -3984,8 +3984,8 @@ def audit_calc_residuals(export_data, l2_cal=None):
         calc = ev.get("calc")
         if not isinstance(calc, dict):
             continue
-        # Skip untrusted calc pairings, crit hits (theory is pre-crit), source!=0 bonus pen hits, and Citadel targets
-        if calc.get("pairTrusted") is False or ev.get("crit") or ev.get("atkKey") is None or int(ev.get("source") or 0) != 0:
+        # Skip untrusted calc pairings, crit hits (theory is pre-crit), source!=0 bonus pen hits, unknown atkKey, and Citadel targets
+        if calc.get("pairTrusted") is False or ev.get("crit") or ev.get("atkKey") in (None, "", 0) or int(ev.get("source") or 0) != 0:
             continue
         vk = ev.get("vicKey")
         if kind_by_key.get(vk) == "C":
@@ -4304,22 +4304,36 @@ def _evaluate_l2_calibration(env, base_mc, bt, export_data=None):
                     ))
 
             rev_net_map = (env or {}).get("healReversalNetByTeam") or {}
-            obs_enemy_rev = float((rev_net_map.get(2) or {}).get("netLoss") or 0.0)
+            rev_t2 = rev_net_map.get(2) or rev_net_map.get("2") or {}
+            obs_enemy_rev = float(rev_t2.get("netHpDrop") if rev_t2.get("netHpDrop") is not None else (rev_t2.get("netLoss") or 0.0))
             sim_enemy_rev = float(base_mc.get("simEnemyNetRevDmg") or 0.0)
             if env.get("healReversalActive") and max(obs_enemy_rev, sim_enemy_rev) >= 1_000_000.0:
-                rel_rev = abs(sim_enemy_rev - obs_enemy_rev) / max(1.0, obs_enemy_rev)
-                if rel_rev > 0.40:
+                if obs_enemy_rev <= 0.0:
                     diag_items.append(DiagnosticItem(
                         code="L2_MECHANIC_MISMATCH",
                         severity="WARN",
                         layer="A_L2_CAL",
                         scope="battle",
                         target="回复反转净伤害",
-                        title=f"对敌反转净伤偏差 (实测 {obs_enemy_rev / 1e4:.1f}万 vs L2 {sim_enemy_rev / 1e4:.1f}万)",
-                        evidence={"obsNetRev": round(obs_enemy_rev, 0), "simNetRev": round(sim_enemy_rev, 0), "relErrPct": round(rel_rev * 100.0, 1)},
+                        title=f"对敌反转净伤偏差 (实测 0.0万 vs L2 {sim_enemy_rev / 1e4:.1f}万)",
+                        evidence={"obsNetRev": 0.0, "simNetRev": round(sim_enemy_rev, 0), "absDelta": round(sim_enemy_rev, 0)},
                         suspectedCause="反转窗口衔接、敌方治疗频率或自回神器周期在 L2 中存在偏差",
                         userAction="复核双方反转技能轴与周期回血触发次数",
                     ))
+                else:
+                    rel_rev = abs(sim_enemy_rev - obs_enemy_rev) / obs_enemy_rev
+                    if rel_rev > 0.40:
+                        diag_items.append(DiagnosticItem(
+                            code="L2_MECHANIC_MISMATCH",
+                            severity="WARN",
+                            layer="A_L2_CAL",
+                            scope="battle",
+                            target="回复反转净伤害",
+                            title=f"对敌反转净伤偏差 (实测 {obs_enemy_rev / 1e4:.1f}万 vs L2 {sim_enemy_rev / 1e4:.1f}万)",
+                            evidence={"obsNetRev": round(obs_enemy_rev, 0), "simNetRev": round(sim_enemy_rev, 0), "relErrPct": round(rel_rev * 100.0, 1)},
+                            suspectedCause="反转窗口衔接、敌方治疗频率或自回神器周期在 L2 中存在偏差",
+                            userAction="复核双方反转技能轴与周期回血触发次数",
+                        ))
 
         metrics = {
             "wapePct": round(wape, 2),
@@ -4449,20 +4463,21 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
             reasons.append("敌我镜像对位")
         return bool(reasons), list(dict.fromkeys(reasons))
 
-    def _check_pair(uname, cur_l, new_l, target_tag=None):
+    def _check_pair(uname, cur_l, new_l, target_tag=None, team_keeps_water_aura=False):
         act = actors_by_name.get(uname)
         sens, reasons = _is_tactical_sensitive(uname, act)
         if not sens:
             return []
         old_tags = _extract_item_tactical_tags(cur_l, catalog)
         new_tags = _extract_item_tactical_tags(new_l, catalog)
-        # Focus on high-value non-DPS timing/CD/aura tags (skip UTILITY_PROC when tank optimizer explicitly optimizes EHP/revives)
         out = []
         for tag_key, code, risk_desc in (
             ("ASPD_TIMING", "TACTICAL_TIMING_RISK", "攻速与普攻锁帧节奏（可能破坏 6+12+6 等技能轴衔接或镜像错峰窗口）"),
             ("CD_CYCLE", "TACTICAL_TIMING_RISK", "奥义初动/循环轴（可能打断团队技能链衔接）"),
             ("TEAM_AURA", "TEAM_AURA_REMOVAL_RISK", "全队光环收益（若未由其他队友接棒将损失全队属性）"),
         ):
+            if tag_key == "TEAM_AURA" and team_keeps_water_aura:
+                continue
             old_items = old_tags.get(tag_key) or []
             if old_items and not new_tags.get(tag_key):
                 item_s = "/".join(dict.fromkeys(old_items))
@@ -4489,10 +4504,9 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
                 cand_diag_map[(uname, idx)] = diags
                 all_diags.extend(diags)
 
-    for rec_lbl, ov_items in (whatif_overrides or []):
+    for rec_lbl, ov_items, team_keeps_wa in (whatif_overrides or []):
         for uname, cur_l, new_l in ov_items:
-            # Skip TEAM_AURA warning if another teammate carries it in the same recipe (handled via full-team check)
-            diags = _check_pair(uname, cur_l, new_l, target_tag=f"{uname} ({rec_lbl})")
+            diags = _check_pair(uname, cur_l, new_l, target_tag=f"{uname} ({rec_lbl})", team_keeps_water_aura=team_keeps_wa)
             if diags:
                 all_diags.extend(diags)
 
@@ -4576,6 +4590,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
     os_timing = [{k: v for k, v in r.items() if not k.startswith("_")} for r in os_timing_raw]
 
     whatif_results = []
+    whatif_tactical_pairs = []
     if isinstance(whatif, dict):
         recipes = whatif.get("recipes") if isinstance(whatif.get("recipes"), list) else [whatif]
         for rec in recipes:
@@ -4600,8 +4615,11 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 team1_cand_loadouts[act["name"]] = new_l
                 parsed_ovs.append((ov, act, new_l))
 
+            team_keeps_wa = _other_team_water_aura(team1_cand_loadouts, "__NONE__", catalog).get("water_hp_pct", 0.0) > 0.0
+            rec_tac_items = []
             for ov, act, new_l in parsed_ovs:
                 uc = prepare_unit_l1_cache(data, act, catalog)
+                rec_tac_items.append((act["name"], uc["loadout0"], new_l))
                 b_ev = evaluate_loadout_l1(uc, catalog, uc["loadout0"])
                 other_aura1 = _other_team_water_aura(team1_cand_loadouts, act["name"], catalog)
                 n_ev = evaluate_loadout_l1(uc, catalog, new_l, other_team_aura=other_aura1)
@@ -4648,6 +4666,8 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 if os_delay_note:
                     diff_entry["osDelayNote"] = os_delay_note
                 unit_l1_diffs.append(diff_entry)
+            if rec_tac_items:
+                whatif_tactical_pairs.append((lbl, rec_tac_items, team_keeps_wa))
             w_mc = (
                 run_monte_carlo_l2(
                     data, catalog, env, runs=eff_runs, seed=seed,
@@ -4692,7 +4712,9 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
     diag_items.extend(audit_base_to_live_sanity(data))
     diag_items.extend(audit_kit_coverage(data, l2_cal, catalog=catalog))
     diag_items.extend(audit_calc_residuals(data, l2_cal=l2_cal))
-    tac_diags, cand_diag_map = audit_tactical_intent_guardrail(opt_results, data, catalog)
+    tac_diags, cand_diag_map = audit_tactical_intent_guardrail(
+        opt_results, data, catalog, whatif_overrides=whatif_tactical_pairs,
+    )
     diag_items.extend(tac_diags)
     diag_summary = _summarize_diagnostics(diag_items)
     _gate_recommendations(opt_results, diag_summary, cand_diag_map=cand_diag_map)
@@ -6630,6 +6652,58 @@ def run_selftest():
         calc_codes = {d.code for d in calc_diags}
         calc_audit_ok = ("CALC_FORMULA_BIAS" in calc_codes and "UNEXPLAINED_TAKEN_MULT_DROP" in calc_codes)
 
+        # Regression 50 (P1.5 Bug 1): healReversalNetByTeam uses real key 'netHpDrop' (298.1w vs 300.3w -> 0 WARN)
+        rev_env_ok = {"mode": "pvp", "healReversalActive": True, "healReversalNetByTeam": {2: {"netHpDrop": 2981000.0}}}
+        rev_mc_ok = {"winRate": 0.90, "simEnemyNetRevDmg": 3003000.0, "unitStats": []}
+        rev_bt_ok = {
+            "teamRelErrorPct": -2.2, "unitWapePct": 5.4, "unitsInP10P90": 3, "unitsCompared": 3,
+            "observedResult": "win", "observedResultLabel": "胜", "simWinRate": 0.90,
+            "observedDurationSec": 37.0, "simDurationSec": 36.1, "durationErrorSec": -0.9,
+            "units": [{"unit": "ブラヴァ", "modelledDamage": True, "observedDealt": 4000000.0, "simMeanDealt": 3900000.0, "relErrorPct": -2.5, "inP10P90": True}],
+        }
+        cal_rev_clean = _evaluate_l2_calibration(rev_env_ok, rev_mc_ok, rev_bt_ok, export_data={"actors": []})
+        p15_rev_key_ok = (
+            cal_rev_clean.get("status") == "ok"
+            and not any(d.code == "L2_MECHANIC_MISMATCH" for d in (cal_rev_clean.get("_diagItems") or []))
+        )
+
+        # Regression 51 (P1.5 Bugs 2 & 3): scope=="recommendation" no leak + unit BLOCK does not invert sibling unit Top 1/2 vs Top 3
+        g_opts = [
+            {
+                "unit": "ブラヴァ",
+                "topCandidates": [
+                    {"loadout": Loadout(artifacts=[10110, 10110]), "l2WinRate": 0.85},
+                    {"loadout": Loadout(artifacts=[10110, 10030]), "l2WinRate": 0.90},
+                ],
+            },
+            {
+                "unit": "レヴナント",
+                "topCandidates": [
+                    {"loadout": Loadout(artifacts=[10050, 10050]), "l2WinRate": 0.90},
+                    {"loadout": Loadout(artifacts=[10050, 10070])},
+                ],
+            },
+        ]
+        g_tac_item = DiagnosticItem(
+            code="TACTICAL_TIMING_RISK", severity="WARN", layer="A_TACTICAL", scope="recommendation",
+            target="ブラヴァ / 時の砂時計", title="拆沙漏待确认", evidence={}, suspectedCause="时序", userAction="确认",
+            affectedUnits=["ブラヴァ"],
+        )
+        g_other_block = DiagnosticItem(
+            code="L2_CARRY_RESIDUAL_BLOCK", severity="BLOCK", layer="A_L2_CAL", scope="unit",
+            target="ヒメリナ・ラリッサ", title="主力残差高", evidence={}, suspectedCause="残差", userAction="核查",
+            affectedUnits=["ヒメリナ・ラリッサ"],
+        )
+        g_sum = _summarize_diagnostics([g_tac_item, g_other_block])
+        _gate_recommendations(g_opts, g_sum, cand_diag_map={("ブラヴァ", 0): [g_tac_item]})
+        p15_gating_ok = (
+            "TACTICAL_TIMING_RISK" in g_opts[0]["topCandidates"][0]["diagnosticCodes"]
+            and "TACTICAL_TIMING_RISK" not in g_opts[0]["topCandidates"][1]["diagnosticCodes"]
+            and g_opts[1]["topCandidates"][0]["confidence"] == "CONFIRM_REQUIRED"
+            and "L2_UNCALIBRATED" in g_opts[1]["topCandidates"][0]["diagnosticCodes"]
+            and g_opts[1]["topCandidates"][1]["confidence"] == "HIGH"
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -6680,6 +6754,8 @@ def run_selftest():
             ("Layer A2: kit coverage noise suppression (INFO at WAPE=8% vs BLOCK at WAPE=38%)", kit_cov_noise_ok),
             ("Layer A5+C: tactical timing guardrail flags support removing 時の砂時計 as CONFIRM_REQUIRED", tactical_guardrail_ok),
             ("Layer A3: calc formula residual bias & unexplained takenMult step-drop detector", calc_audit_ok),
+            ("P1.5 Bug 1: healReversalNetByTeam uses netHpDrop (298.1w vs 300.3w -> clean ok)", p15_rev_key_ok),
+            ("P1.5 Bugs 2&3: recommendation scope no leak & other-unit BLOCK avoids Top 1/2 vs Top 3 inversion", p15_gating_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
