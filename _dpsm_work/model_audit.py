@@ -1,0 +1,977 @@
+# -*- coding: utf-8 -*-
+"""
+DpsMeter Cross-Battle Model Auditor (Layer B: B1 / B2 / B3 / B4).
+
+Mines natural A/B pairs and same-loadout cross-battle pairs from historical battle exports
+to catch silent counterfactual stat scaling errors, unmodeled team-wide auras, L1 damage
+ratio discrepancies, and frequently occurring unmodeled high-impact kits.
+
+Strictly offline, pure Python 3.11+ standard library.
+
+USAGE:
+    python _dpsm_work/model_audit.py --limit 200 --mode pvp
+    python _dpsm_work/model_audit.py --limit 200 --mode pvp --check-l1 --check-corpus-coverage
+    python _dpsm_work/model_audit.py --selftest
+"""
+
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import statistics
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+REPO = os.path.dirname(ROOT)
+DEFAULT_EXPORTS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "exports")
+DEFAULT_MASTERDATA_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "masterdata")
+DEFAULT_CACHE_PATH = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "models", ".model_audit_cache.json")
+
+import battle_model as bm
+from dpsm_core import (
+    DiagnosticItem,
+    render_diagnostics_markdown,
+    summarize_diagnostics,
+)
+
+CACHE_VERSION = 1
+
+OBS_STATS = (
+    ("maxLife", "maxLife", 10.0),
+    ("power", "power", 10.0),
+    ("def", "def", 10.0),
+    ("mdef", "mdef", 10.0),
+    ("atkSpeed", "atkSpeed", 1.0),
+    ("critRateNoCap", "critRateNoCap", 0.5),
+    ("critDmg", "critDmg", 0.5),
+    ("evasion", "evasion", 0.5),
+    ("healRate", "healRate", 0.5),
+)
+
+
+def _parse_version_tuple(vstr):
+    nums = [int(x) for x in re.findall(r"\d+", str(vstr or ""))]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def _loadout_to_compact_dict(lo):
+    arts = sorted(int(a) for a in (lo.artifacts or ()))
+    engs = []
+    for e in (lo.engravings or ()):
+        engs.append({
+            "id": int(e.get("id") or 0),
+            "level": int(e.get("level") or 5),
+            "mutates": sorted(int(m) for m in (e.get("mutates") or ())),
+        })
+    engs.sort(key=lambda x: (x["id"], x["level"], tuple(x["mutates"])))
+    return {"artifacts": arts, "engravings": engs}
+
+
+def _compact_dict_to_loadout(d):
+    return bm.Loadout(
+        artifacts=list(d.get("artifacts") or []),
+        engravings=[dict(e) for e in (d.get("engravings") or [])],
+    )
+
+
+def _loadout_fp(ldict):
+    return json.dumps(ldict, sort_keys=True, separators=(",", ":"))
+
+
+def _base_fp(actor_snap, lo, catalog):
+    """Fingerprint pre-main-engraving base stats so level-ups are isolated while main-engraving swaps stay pairable."""
+    base = actor_snap.get("base") or {}
+    if not base or not base.get("life"):
+        return None
+    ef = lo.combined_effect(catalog, {
+        "position": actor_snap.get("position", 2),
+        "tribeId": actor_snap.get("tribeId", 0),
+        "attrId": actor_snap.get("attrId", 0),
+        "hitType": actor_snap.get("hitType", 1),
+    })
+    un_hp = float(base.get("life") or 0.0) / max(0.1, 1.0 + ef["main_eng_hp_pct"] / 100.0)
+    un_atk = float(base.get("power") or 0.0) / max(0.1, 1.0 + ef["main_eng_atk_pct"] / 100.0)
+    un_def = float(base.get("def") or 0.0) / max(0.1, 1.0 + ef["main_eng_def_pct"] / 100.0)
+    un_mdef = float(base.get("mdef") or 0.0) / max(0.1, 1.0 + ef["main_eng_mdef_pct"] / 100.0)
+    un_aspd = float(base.get("atkSpeed") or 0.0) / max(0.1, 1.0 + ef["main_eng_aspd"] / 100.0)
+    # Round to ~0.2% bucket to absorb integer truncation between 【活力】 vs 【破壊】
+    def _bkt(v):
+        return int(round(v / max(1.0, abs(v) * 0.002))) if v > 0 else 0
+    return (
+        _bkt(un_hp),
+        _bkt(un_atk),
+        _bkt(un_def),
+        _bkt(un_mdef),
+        int(round(un_aspd)),
+        int(round(float(base.get("critRate") or 0.0))),
+        int(round(float(base.get("critDmg") or 150.0))),
+    )
+
+
+def _has_self_hp_to_atk_skill(actor_snap):
+    for sk in (actor_snap.get("skills") or []):
+        if "現在耐久の" in str(sk.get("desc") or "") and "攻撃力に加算" in str(sk.get("desc") or ""):
+            return True
+    return False
+
+
+def _looks_like_mid_buff_power_snapshot(actor_snap):
+    """Detect profile.live.power captured mid-OS/AS1 (e.g. ヒメリナ 30% HP->ATK active during export)."""
+    live = actor_snap.get("live") or {}
+    base = actor_snap.get("base") or {}
+    l_hp = float(live.get("maxLife") or 0.0)
+    l_atk = float(live.get("power") or 0.0)
+    b_atk = float(base.get("power") or 0.0)
+    if _has_self_hp_to_atk_skill(actor_snap) and l_hp > 0.0 and l_atk >= l_hp * 0.25:
+        return True
+    if b_atk > 0.0 and l_atk >= b_atk * 8.0 and (actor_snap.get("position") or 2) != 1:
+        return True
+    return False
+
+
+def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
+    quest = data.get("quest")
+    is_pvp = (quest == 9999)
+    mode = "pvp" if is_pvp else "pve"
+    ally_actors = []
+    enemy_actors = []
+    for a, _ in bm._group_non_summon_actors(data):
+        if a.get("kind") == "C":
+            continue
+        prof = a.get("profile") or {}
+        base = prof.get("base") or {}
+        live = prof.get("live") or {}
+        lo = bm.extract_actor_loadout(a, catalog)
+        compact_lo = _loadout_to_compact_dict(lo)
+        slim_abs = []
+        for ab in (a.get("abilities") or []):
+            slim_abs.append({
+                "slot": ab.get("slot"),
+                "slotName": ab.get("slotName"),
+                "id": ab.get("id"),
+                "level": ab.get("level"),
+                "name": ab.get("name"),
+                "desc": ab.get("desc"),
+                "talents": ab.get("talents") or [],
+            })
+        slim_skills = [
+            {
+                "id": sk.get("id"),
+                "kind": sk.get("kind"),
+                "name": sk.get("name"),
+                "desc": sk.get("desc"),
+                "firstCool": sk.get("firstCool"),
+                "cool": sk.get("cool"),
+                "duration": sk.get("duration"),
+            }
+            for sk in (prof.get("skills") or [])
+        ]
+        rec = {
+            "key": a.get("key"),
+            "unitId": prof.get("unitId"),
+            "name": a.get("name") or f"#{a.get('key')}",
+            "team": 1 if a.get("team") == 1 else 2,
+            "kind": a.get("kind") or ("P" if a.get("team") == 1 else "E"),
+            "position": prof.get("position") or (1 if (a.get("taken") or 0) > 0 else 2),
+            "attrId": prof.get("attrId", 0),
+            "attrName": prof.get("attrName", ""),
+            "tribeId": prof.get("tribeId", 0),
+            "hitType": prof.get("hitType", 1),
+            "dealt": float(a.get("dealt") or 0.0),
+            "taken": float(a.get("taken") or 0.0),
+            "base": dict(base),
+            "live": dict(live),
+            "loadout": compact_lo,
+            "abilities": slim_abs,
+            "skills": slim_skills,
+        }
+        if rec["team"] == 1:
+            ally_actors.append(rec)
+        else:
+            enemy_actors.append(rec)
+
+    tl_rows = [
+        {"unit": r.get("unit"), "skill": r.get("skill"), "kind": r.get("kind"), "n": int(r.get("n") or len(r.get("t") or []))}
+        for r in ((data.get("skillTimeline") or {}).get("rows") or [])
+    ]
+    return {
+        "file": os.path.basename(path),
+        "path": os.path.abspath(path),
+        "version": str(data.get("version") or ""),
+        "quest": quest,
+        "mode": mode,
+        "duration": float(data.get("duration") or 0.0),
+        "mtimeSec": float(mtime_sec),
+        "allyActors": ally_actors,
+        "enemyActors": enemy_actors,
+        "skillTimelineRows": tl_rows,
+    }
+
+
+def _reconstruct_actor_dict(snap_actor):
+    return {
+        "key": snap_actor.get("key"),
+        "name": snap_actor.get("name"),
+        "team": snap_actor.get("team", 1),
+        "kind": snap_actor.get("kind", "P"),
+        "summon": False,
+        "dealt": snap_actor.get("dealt", 0.0),
+        "taken": snap_actor.get("taken", 0.0),
+        "profile": {
+            "unitId": snap_actor.get("unitId"),
+            "position": snap_actor.get("position", 2),
+            "attrId": snap_actor.get("attrId", 0),
+            "attrName": snap_actor.get("attrName", ""),
+            "tribeId": snap_actor.get("tribeId", 0),
+            "hitType": snap_actor.get("hitType", 1),
+            "base": snap_actor.get("base") or {},
+            "live": snap_actor.get("live") or {},
+            "skills": snap_actor.get("skills") or [],
+        },
+        "abilities": snap_actor.get("abilities") or [],
+    }
+
+
+def load_export_snapshots(
+    exports_dir,
+    catalog,
+    limit=200,
+    mode="pvp",
+    min_version="1.7.62",
+    cache_path=DEFAULT_CACHE_PATH,
+):
+    """Load lightweight battle snapshots with (filename, mtime_ns, size) incremental disk cache."""
+    min_ver_t = _parse_version_tuple(min_version) if min_version else (0, 0, 0)
+    cache_data = {"cacheVersion": CACHE_VERSION, "entries": {}}
+    if cache_path and os.path.isfile(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded.get("cacheVersion") == CACHE_VERSION:
+                cache_data = loaded
+        except Exception:
+            pass
+    entries = cache_data.setdefault("entries", {})
+
+    pattern = os.path.join(exports_dir, "battle_9999_*.json" if mode == "pvp" else "battle_*.json")
+    files = glob.glob(pattern)
+    files.sort(key=lambda p: (os.path.getmtime(p), p), reverse=True)
+
+    snapshots = []
+    cache_dirty = False
+    scanned = 0
+    for p in files:
+        if len(snapshots) >= limit:
+            break
+        scanned += 1
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        fname = os.path.basename(p)
+        ckey = fname
+        centry = entries.get(ckey)
+        if (
+            isinstance(centry, dict)
+            and centry.get("mtime_ns") == st.st_mtime_ns
+            and centry.get("size") == st.st_size
+            and isinstance(centry.get("snap"), dict)
+        ):
+            snap = centry["snap"]
+        else:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+            except Exception:
+                continue
+            snap = _snapshot_from_battle_dict(p, raw, catalog, mtime_sec=st.st_mtime)
+            entries[ckey] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "snap": snap}
+            cache_dirty = True
+
+        if mode != "all" and snap.get("mode") != mode:
+            continue
+        if _parse_version_tuple(snap.get("version")) < min_ver_t:
+            continue
+        if not snap.get("allyActors"):
+            continue
+        snapshots.append(snap)
+
+    if cache_dirty and cache_path:
+        try:
+            parent = os.path.dirname(os.path.abspath(cache_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(cache_data, f, ensure_ascii=False)
+        except Exception:
+            pass
+    return snapshots
+
+
+def _team_loadouts_map(snap):
+    out = {}
+    for a in snap.get("allyActors") or []:
+        out[a["name"]] = _compact_dict_to_loadout(a["loadout"])
+    return out
+
+
+def _art_name(catalog, aid):
+    return str((catalog.artifacts_by_id.get(aid) or {}).get("name") or f"art#{aid}")
+
+
+def _format_loadout_diff(lo_x, lo_y, catalog):
+    ax = collections.Counter(lo_x.artifacts or [])
+    ay = collections.Counter(lo_y.artifacts or [])
+    rem_a = [_art_name(catalog, aid) for aid, c in (ax - ay).items() for _ in range(c)]
+    add_a = [_art_name(catalog, aid) for aid, c in (ay - ax).items() for _ in range(c)]
+    parts = []
+    if rem_a or add_a:
+        parts.append(f"神器(-{'+'.join(rem_a) or '无'} / +{'+'.join(add_a) or '无'})")
+    if lo_x.engravings != lo_y.engravings:
+        parts.append("刻印/变异变更")
+    return "；".join(parts) or "配装变更"
+
+
+def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
+    """Module B1 (P0): Natural A/B pairs rebuild_stats counterfactual check (>stat_tol -> BLOCK)."""
+    buckets = collections.defaultdict(list)
+    for snap in snapshots:
+        tmap = _team_loadouts_map(snap)
+        mode_scale = 9.0 if snap.get("quest") == 9999 else 1.0
+        for a in snap.get("allyActors") or []:
+            if not (a.get("base") and a.get("live")):
+                continue
+            lo = tmap[a["name"]]
+            bfp = _base_fp(a, lo, catalog)
+            if bfp is None:
+                continue
+            uid = a.get("unitId") or a["name"]
+            # Require identical ally teammate roster so cross-composition team buffs stay isolated in B2
+            teammate_roster = tuple(sorted(ta["name"] for ta in (snap.get("allyActors") or []) if ta["name"] != a["name"]))
+            buckets[(uid, snap["mode"], bfp, teammate_roster)].append((snap, a, lo, tmap, mode_scale))
+
+    diags = []
+    ab_pairs_meta = []
+    pairs_tested = 0
+    mid_buff_power_skipped = 0
+
+    for bkey, obs_list in buckets.items():
+        if len(obs_list) < 2:
+            continue
+        obs_list.sort(key=lambda x: x[0].get("mtimeSec", 0.0), reverse=True)
+        seen_lo_pairs = set()
+        for i in range(len(obs_list)):
+            sx, ax, lox, tmapx, scale_x = obs_list[i]
+            lfp_x = _loadout_fp(ax["loadout"])
+            for j in range(i + 1, len(obs_list)):
+                sy, ay, loy, tmapy, scale_y = obs_list[j]
+                lfp_y = _loadout_fp(ay["loadout"])
+                if lfp_x == lfp_y:
+                    continue
+                if abs(sx.get("mtimeSec", 0.0) - sy.get("mtimeSec", 0.0)) > max_day_gap * 86400.0:
+                    continue
+                dedup_k = (ax["name"], min(lfp_x, lfp_y), max(lfp_x, lfp_y))
+                if dedup_k in seen_lo_pairs:
+                    continue
+                seen_lo_pairs.add(dedup_k)
+
+                # Isolate from unmodeled teammate changes when possible: prefer identical teammate roster if available,
+                # still pass exact other_team_aura for both X and Y.
+                other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog)
+                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog)
+                act_x = _reconstruct_actor_dict(ax)
+                ch_x = bm.extract_unit_chassis(
+                    act_x, catalog, lox, mode_hp_scale=scale_x, other_team_aura=other_ax,
+                )
+                pred_y = bm.rebuild_stats(ch_x, catalog, loy, other_team_aura=other_ay)
+                live_y = ay.get("live") or {}
+                pairs_tested += 1
+
+                skip_power = _looks_like_mid_buff_power_snapshot(ax) or _looks_like_mid_buff_power_snapshot(ay)
+                if skip_power:
+                    mid_buff_power_skipped += 1
+
+                mismatches = []
+                crit_lim = float(live_y.get("critRateLimit") or catalog.crit_limit_default or 50.0)
+                for live_k, pred_k, abs_floor in OBS_STATS:
+                    if live_k == "power" and skip_power:
+                        continue
+                    if live_k == "critRateNoCap" and live_y.get("critRateNoCap") is None:
+                        obs_v = float(live_y.get("critRate") or 0.0)
+                        pred_v = float(pred_y.get("critRate") or 0.0)
+                        if obs_v >= crit_lim - 0.1 or pred_v >= crit_lim - 0.1:
+                            continue
+                    else:
+                        if live_y.get(live_k) is None:
+                            continue
+                        obs_v = float(live_y.get(live_k) or 0.0)
+                        pred_v = float(pred_y.get(pred_k) or 0.0)
+                    diff = pred_v - obs_v
+                    if abs(diff) < abs_floor:
+                        continue
+                    denom = max(1.0, abs(obs_v))
+                    rel = abs(diff) / denom
+                    if rel > stat_tol:
+                        mismatches.append({
+                            "stat": live_k,
+                            "observed": round(obs_v, 2),
+                            "predicted": round(pred_v, 2),
+                            "relErrPct": round((diff / denom) * 100.0, 2),
+                        })
+
+                ab_pairs_meta.append({
+                    "unit": ax["name"],
+                    "battleX": sx["file"],
+                    "pathX": sx["path"],
+                    "battleY": sy["file"],
+                    "pathY": sy["path"],
+                    "snapX": sx,
+                    "snapY": sy,
+                    "actorX": ax,
+                    "actorY": ay,
+                    "loadoutX": lox,
+                    "loadoutY": loy,
+                    "diffDesc": _format_loadout_diff(lox, loy, catalog),
+                    "mismatches": mismatches,
+                })
+
+                if mismatches:
+                    top_m = max(mismatches, key=lambda m: abs(m["relErrPct"]))
+                    diff_s = _format_loadout_diff(lox, loy, catalog)
+                    diags.append(DiagnosticItem(
+                        code="AB_STAT_FORMULA_ERROR",
+                        severity="BLOCK",
+                        layer="B_STAT_AB",
+                        scope="corpus",
+                        target=f"{ax['name']} / {top_m['stat']}",
+                        title=f"自然 A/B 换装属性预测误差 {top_m['relErrPct']:+.1f}% ({diff_s})",
+                        evidence={
+                            "unit": ax["name"],
+                            "battlePair": [sx["file"], sy["file"]],
+                            "gearDiff": diff_s,
+                            "stat": top_m["stat"],
+                            "observed": top_m["observed"],
+                            "predicted": top_m["predicted"],
+                            "relErrPct": top_m["relErrPct"],
+                            "allMismatches": [f"{m['stat']}:{m['relErrPct']:+.1f}%" for m in mismatches[:4]],
+                        },
+                        suspectedCause="rebuild_stats 对该神器/刻印的加算池、乘算池、非叠加规则或跨队友光环建模与实机不一致",
+                        userAction=f"对照 {sx['file']} 与 {sy['file']} 中 {ax['name']} 的 {top_m['stat']} 实测与公式，校准 battle_model.py",
+                        affectedUnits=[ax["name"]],
+                    ))
+
+    return diags, ab_pairs_meta, {"pairsTested": pairs_tested, "midBuffPowerSkipped": mid_buff_power_skipped}
+
+
+def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
+    """Module B2 (P0): Detect unexplained cross-battle live stat drift under identical self loadout & attribute to teammate/artifact changes."""
+    buckets = collections.defaultdict(list)
+    for snap in snapshots:
+        tmap = _team_loadouts_map(snap)
+        mode_scale = 9.0 if snap.get("quest") == 9999 else 1.0
+        for a in snap.get("allyActors") or []:
+            if not (a.get("base") and a.get("live")):
+                continue
+            lo = tmap[a["name"]]
+            bfp = _base_fp(a, lo, catalog)
+            if bfp is None:
+                continue
+            lfp = _loadout_fp(a["loadout"])
+            uid = a.get("unitId") or a["name"]
+            buckets[(uid, snap["mode"], bfp, lfp)].append((snap, a, lo, tmap, mode_scale))
+
+    def _teammate_features(snap, self_name):
+        feats = set()
+        for ta in snap.get("allyActors") or []:
+            if ta["name"] == self_name:
+                continue
+            feats.add(f"队友:{ta['name']}")
+            for aid in (ta.get("loadout") or {}).get("artifacts") or []:
+                feats.add(f"队友神器:{_art_name(catalog, aid)}(id={aid})")
+        return feats
+
+    # Track per (stat, feature) drift consistency across all same-loadout pairs
+    feature_drift_hits = collections.defaultdict(list)  # (stat, feature) -> list of (pct_delta, unit, attrName, bX, bY)
+    feature_total_changes = collections.Counter()       # (stat, feature) -> total same-loadout pairs where feature changed
+    drift_events_count = 0
+
+    check_stats = ("maxLife", "power", "def", "mdef", "atkSpeed")
+    for bkey, obs_list in buckets.items():
+        if len(obs_list) < 2:
+            continue
+        obs_list.sort(key=lambda x: x[0].get("mtimeSec", 0.0), reverse=True)
+        # Cap pair comparisons per bucket to recent 12 battles to keep runtime O(N)
+        capped = obs_list[:12]
+        for i in range(len(capped)):
+            sx, ax, lox, tmapx, scale_x = capped[i]
+            fx = _teammate_features(sx, ax["name"])
+            other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog)
+            ch_x = bm.extract_unit_chassis(
+                _reconstruct_actor_dict(ax), catalog, lox, mode_hp_scale=scale_x, other_team_aura=other_ax,
+            )
+            for j in range(i + 1, len(capped)):
+                sy, ay, loy, tmapy, _ = capped[j]
+                if abs(sx.get("mtimeSec", 0.0) - sy.get("mtimeSec", 0.0)) > max_day_gap * 86400.0:
+                    continue
+                fy = _teammate_features(sy, ay["name"])
+                if fx == fy:
+                    continue
+                added = fy - fx
+                removed = fx - fy
+                changed = added | removed
+                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog)
+                pred_y = bm.rebuild_stats(ch_x, catalog, loy, other_team_aura=other_ay)
+                live_x = ax.get("live") or {}
+                live_y = ay.get("live") or {}
+                skip_power = _looks_like_mid_buff_power_snapshot(ax) or _looks_like_mid_buff_power_snapshot(ay)
+
+                for stat in check_stats:
+                    if stat == "power" and skip_power:
+                        continue
+                    vx = float(live_x.get(stat) or 0.0)
+                    vy = float(live_y.get(stat) or 0.0)
+                    py = float(pred_y.get(stat) or 0.0)
+                    if vx <= 10.0 or vy <= 10.0:
+                        continue
+                    for feat in changed:
+                        feature_total_changes[(stat, feat)] += 1
+                    # Unexplained drift = actual live_Y diverges from model pred_Y (which already accounts for modeled auras)
+                    unexp_rel = (vy - py) / max(1.0, py)
+                    if abs(unexp_rel) <= aura_tol:
+                        continue
+                    drift_events_count += 1
+                    # Positive unexplained drift in Y aligns with features added in Y; negative aligns with features removed in Y
+                    aligned_feats = added if unexp_rel > 0 else removed
+                    signed_mag = abs(unexp_rel) * 100.0
+                    for feat in aligned_feats:
+                        feature_drift_hits[(stat, feat)].append((
+                            signed_mag,
+                            ax["name"],
+                            ax.get("attrName") or str(ax.get("attrId") or ""),
+                            sx["file"],
+                            sy["file"],
+                        ))
+
+    diags = []
+    for (stat, feat), hits in feature_drift_hits.items():
+        # Count distinct battle pairs / affected observations
+        distinct_pairs = {(h[1], min(h[3], h[4]), max(h[3], h[4])) for h in hits}
+        support = len(distinct_pairs)
+        total_chg = max(support, feature_total_changes.get((stat, feat), support))
+        precision = support / max(1, total_chg)
+        if support < 2 or precision < 0.75:
+            continue
+        med_mag = statistics.median(h[0] for h in hits)
+        aff_units = sorted({h[1] for h in hits})
+        aff_attrs = sorted({h[2] for h in hits if h[2]})
+        sev = "BLOCK" if (support >= 3 and med_mag >= 5.0) else "WARN"
+        diags.append(DiagnosticItem(
+            code="SUSPECTED_UNMODELED_TEAM_AURA",
+            severity=sev,
+            layer="B_AURA",
+            scope="corpus",
+            target=f"{feat} -> {stat}",
+            title=f"疑似未建模团队光环 (+{med_mag:.1f}% {stat}，支持 {support} 组)",
+            evidence={
+                "feature": feat,
+                "stat": stat,
+                "medianDriftPct": round(med_mag, 2),
+                "support": support,
+                "precision": round(precision, 3),
+                "affectedAttrs": aff_attrs,
+                "samplePair": [hits[0][3], hits[0][4]],
+            },
+            suspectedCause=f"本人底盘与装备完全不变，但 {feat} 进出队伍时目标 {stat} 稳定漂移约 {med_mag:.1f}%",
+            userAction=f"核查 {feat} 是否带有全队/同属性光环效果并在 battle_model.py 中补齐跨队友传导",
+            affectedUnits=aff_units,
+        ))
+    return diags, {"driftEvents": drift_events_count}
+
+
+def run_l1_ab_audit(ab_pairs_meta, catalog, ratio_tol=0.10, min_hits=10):
+    """Module B3 (P1): Cross-battle same-opponent L1 counterfactual per-hit damage ratio check (>10% -> WARN)."""
+    diags = []
+    pairs_checked = 0
+    file_cache = {}
+
+    def _load_full(path):
+        if path not in file_cache:
+            with open(path, "r", encoding="utf-8") as f:
+                file_cache[path] = json.load(f)
+        return file_cache[path]
+
+    for pm in ab_pairs_meta:
+        sx = pm["snapX"]
+        sy = pm["snapY"]
+        # Require same enemy roster to avoid comparing e.g. vs ク＝ルヴィ (-40% DR) against a non-ク＝ルヴィ team
+        ex_names = {e["name"] for e in (sx.get("enemyActors") or [])}
+        ey_names = {e["name"] for e in (sy.get("enemyActors") or [])}
+        if ex_names != ey_names:
+            continue
+        ex_map = {(e.get("unitId") or e["name"]): e for e in (sx.get("enemyActors") or [])}
+        ey_map = {(e.get("unitId") or e["name"]): e for e in (sy.get("enemyActors") or [])}
+        common_foes = []
+        for fid in set(ex_map.keys()) & set(ey_map.keys()):
+            dx = float((ex_map[fid].get("live") or {}).get("def") or 0.0)
+            dy = float((ey_map[fid].get("live") or {}).get("def") or 0.0)
+            mx = float((ex_map[fid].get("live") or {}).get("mdef") or 0.0)
+            my = float((ey_map[fid].get("live") or {}).get("mdef") or 0.0)
+            if dx > 0 and dy > 0 and abs(dx - dy) / max(dx, dy) > 0.10:
+                continue
+            if mx > 0 and my > 0 and abs(mx - my) / max(mx, my) > 0.10:
+                continue
+            common_foes.append(ex_map[fid]["name"])
+        if not common_foes:
+            continue
+
+        try:
+            full_x = _load_full(pm["pathX"])
+            full_y = _load_full(pm["pathY"])
+        except Exception:
+            continue
+
+        uname = pm["unit"]
+        foe_set = set(common_foes)
+
+        def _median_hit_vs_foes(full_d):
+            akey_set = {a.get("key") for a in (full_d.get("actors") or []) if a.get("team") == 1 and a.get("name") == uname and not a.get("summon")}
+            vkey_set = {a.get("key") for a in (full_d.get("actors") or []) if a.get("team") == 2 and a.get("name") in foe_set and not a.get("summon")}
+            vals = []
+            for ev in (full_d.get("events") or []):
+                if ev.get("type") != "dmg" or ev.get("friendly"):
+                    continue
+                if ev.get("atkKey") in akey_set and ev.get("vicKey") in vkey_set:
+                    amt = float(ev.get("amount") or 0.0)
+                    if amt >= 50.0:
+                        vals.append(amt)
+            return vals
+
+        hits_x = _median_hit_vs_foes(full_x)
+        hits_y = _median_hit_vs_foes(full_y)
+        if len(hits_x) < min_hits or len(hits_y) < min_hits:
+            continue
+
+        act_x = next((a for a, _ in bm._group_non_summon_actors(full_x) if a.get("team") == 1 and a.get("name") == uname), None)
+        if not act_x:
+            continue
+        uc_x = bm.prepare_unit_l1_cache(full_x, act_x, catalog)
+        ev_x = bm.evaluate_loadout_l1(uc_x, catalog, pm["loadoutX"])
+        tmapy = _team_loadouts_map(sy)
+        other_ay = bm._other_team_water_aura(tmapy, uname, catalog)
+        ev_y = bm.evaluate_loadout_l1(uc_x, catalog, pm["loadoutY"], other_team_aura=other_ay)
+        if ev_x["expectedDamage"] <= 100.0 or ev_y["expectedDamage"] <= 100.0:
+            continue
+
+        pred_ratio = ev_y["expectedDamage"] / ev_x["expectedDamage"]
+        obs_ratio = statistics.mean(hits_y) / max(1.0, statistics.mean(hits_x))
+        rel_diff = (pred_ratio - obs_ratio) / max(1e-6, obs_ratio)
+        pairs_checked += 1
+        if abs(rel_diff) > ratio_tol:
+            diags.append(DiagnosticItem(
+                code="AB_L1_DAMAGE_RATIO_ERROR",
+                severity="WARN",
+                layer="B_L1_AB",
+                scope="corpus",
+                target=f"{uname} ({pm['diffDesc']})",
+                title=f"同对手换装 L1 伤害倍率偏差 {rel_diff * 100:+.1f}% (预测 {pred_ratio:.2f}x vs 实测 {obs_ratio:.2f}x)",
+                evidence={
+                    "unit": uname,
+                    "battlePair": [sx["file"], sy["file"]],
+                    "commonFoes": common_foes[:3],
+                    "hitsX": len(hits_x),
+                    "hitsY": len(hits_y),
+                    "predRatio": round(pred_ratio, 3),
+                    "obsRatio": round(obs_ratio, 3),
+                    "relErrPct": round(rel_diff * 100.0, 1),
+                },
+                suspectedCause="L1 对该装备组合的暴击/贯通/增伤/攻速或血转攻换算与同对手实机单跳均值存在偏差",
+                userAction=f"对照 {sx['file']} 与 {sy['file']} 的单跳伤害分布，核验 {uname} 的 L1 反事实公式",
+                affectedUnits=[uname],
+            ))
+    return diags, {"l1PairsChecked": pairs_checked}
+
+
+def run_corpus_coverage_audit(snapshots, catalog, top_n=10):
+    """Module B4 (P1): Rank most frequent unmodeled high-impact kits across the battle corpus."""
+    counts = collections.Counter()
+    samples = collections.defaultdict(list)
+    details = {}
+    probe_cal = {"status": "degraded", "metrics": {"wapePct": 25.0, "maxCarryAbsRelErrPct": 25.0}}
+
+    for snap in snapshots:
+        pseudo = {
+            "version": snap.get("version"),
+            "quest": snap.get("quest"),
+            "actors": [_reconstruct_actor_dict(a) for a in (snap.get("allyActors") or []) + (snap.get("enemyActors") or [])],
+            "skillTimeline": {"rows": snap.get("skillTimelineRows") or []},
+        }
+        items = bm.audit_kit_coverage(pseudo, probe_cal, catalog=catalog)
+        for it in items:
+            key = it.target
+            counts[key] += 1
+            if len(samples[key]) < 3:
+                samples[key].append(snap["file"])
+            details[key] = (it.evidence or {}).get("items") or []
+
+    leaderboard = []
+    diags = []
+    for target, cnt in counts.most_common(top_n):
+        row = {
+            "target": target,
+            "appearances": cnt,
+            "unmodeledItems": details.get(target) or [],
+            "sampleBattles": samples.get(target) or [],
+        }
+        leaderboard.append(row)
+        diags.append(DiagnosticItem(
+            code="CORPUS_UNMODELED_KIT_TOP",
+            severity="INFO",
+            layer="B_COVERAGE",
+            scope="corpus",
+            target=target,
+            title=f"语料库高频未完全建模角色（出现 {cnt} 场）",
+            evidence={"appearances": cnt, "items": row["unmodeledItems"][:3], "samples": row["sampleBattles"]},
+            suspectedCause="该角色在近期对局高频出现且含未建模高影响机制",
+            userAction=f"按出场频次优先考虑为 {target} 补齐技能/被动建模",
+        ))
+    return diags, leaderboard
+
+
+def render_audit_markdown(report, verbose=False):
+    lines = [
+        "# DpsMeter 跨战报模型审计报告（Layer B: B1–B4）",
+        "",
+        f"- **扫描战报数**：`{report['snapshotsLoaded']}` 份（模式 `{report['mode']}`，最低版本 `{report['minVersion']}`，耗时 `{report['elapsedSec']:.2f}s`）",
+        f"- **B1 自然 A/B 属性配对**：检验 `{report['stats']['pairsTested']}` 组（跳过中盘加攻快照 `{report['stats']['midBuffPowerSkipped']}` 组）",
+        f"- **B2 同装跨场漂移事件**：检出 `{report['stats']['driftEvents']}` 次",
+    ]
+    if report["stats"].get("l1PairsChecked") is not None:
+        lines.append(f"- **B3 同对手 L1 伤害倍率配对**：检验 `{report['stats']['l1PairsChecked']}` 组")
+    lines.append("")
+    lines.append(render_diagnostics_markdown(report["diagnostics"], max_display=10, verbose=verbose).rstrip())
+    lines.append("")
+
+    if report.get("coverageLeaderboard"):
+        lines.append("## 语料库高频未完全建模机制 Top-10（B4）")
+        lines.append("")
+        lines.append("| 排名 | 目标角色 | 出现场次 | 未完全建模机制摘要 |")
+        lines.append("|---:|---|---:|---|")
+        for idx, r in enumerate(report["coverageLeaderboard"], 1):
+            its = "；".join(r["unmodeledItems"][:3])
+            lines.append(f"| {idx} | {r['target']} | {r['appearances']} | {its} |")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_selftest():
+    with tempfile.TemporaryDirectory(prefix="dpsm_audit_st_") as td:
+        md_dir = os.path.join(td, "masterdata")
+        os.makedirs(md_dir)
+        with open(os.path.join(md_dir, "battle_define.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"define": "Parameter_CriticalRateLimit", "value": "50"}]}, f)
+        with open(os.path.join(md_dir, "over_skill.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": []}, f)
+        with open(os.path.join(md_dir, "artifact.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [
+                {"id": 10010, "seriesId": 1, "grade": 4, "isUnique": False, "name": "帝国騎士の手甲", "text": "会心率+20%、会心ダメージ率+10%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[10]]}]},
+                {"id": 10120, "seriesId": 2, "grade": 4, "isUnique": True, "name": "バルザイの偃月刀", "text": "会心率+20%、会心ダメージ率+25%", "talents": [{"talentId": 78, "timing": 1, "param": [[20]]}, {"talentId": 80, "timing": 1, "param": [[25]]}]},
+                {"id": 10050, "seriesId": 19, "grade": 4, "isUnique": False, "name": "黄金の蜂蜜酒", "text": "最大耐久+20％、回復率+10%", "talents": [{"talentId": 1, "timing": 1, "param": [[20]]}, {"talentId": 89, "timing": 1, "param": [[10]]}]},
+                {"id": 9901, "seriesId": 990, "grade": 3, "isUnique": True, "name": "未知光环之杯", "text": "特殊效果", "talents": []},
+            ]}, f)
+        with open(os.path.join(md_dir, "engraving.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"id": 6, "name": "【活力】の刻印", "abilityId": 6}]}, f)
+        with open(os.path.join(md_dir, "engraving_ability.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"id": 6, "level": 5, "talents": [{"talentId": 1, "timing": 1, "param": [[30]]}]}]}, f)
+        with open(os.path.join(md_dir, "engraving_mutate.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": []}, f)
+
+        cat = bm.ModelCatalog(md_dir)
+        exp_dir = os.path.join(td, "exports")
+        os.makedirs(exp_dir)
+        now_t = time.time()
+
+        def _mk_battle(fname, arch_arts, arch_live_hp, arch_crit, arch_cdmg, ally_extra_art=None, foe_dmg=10000, arch_dmg=10000):
+            actors = [
+                {
+                    "key": 1, "name": "水射手", "team": 1, "kind": "P", "summon": False, "dealt": arch_dmg * 12, "taken": 0,
+                    "profile": {
+                        "unitId": 101, "position": 2, "attrId": 3, "attrName": "水", "hitType": 1,
+                        "base": {"life": 5775, "power": 2383, "def": 280, "mdef": 170, "critRate": 0, "critDmg": 150, "atkSpeed": 227},
+                        "live": {"maxLife": arch_live_hp, "power": 12000, "def": 280, "mdef": 170, "critRate": arch_crit, "critRateNoCap": arch_crit, "critRateLimit": 50, "critDmg": arch_cdmg, "atkSpeed": 227, "healRate": 100 + (20 if 10050 in arch_arts else 0), "evasion": 0},
+                        "skills": [],
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": aid, "level": 1, "name": _art_name(cat, aid)} for aid in arch_arts
+                    ] + [{"slot": 10, "slotName": "刻印", "id": 6, "level": 5, "name": "【活力】の刻印"}],
+                },
+                {
+                    "key": 2, "name": "队友A", "team": 1, "kind": "P", "summon": False, "dealt": 0, "taken": 0,
+                    "profile": {
+                        "unitId": 102, "position": 2, "attrId": 2, "attrName": "火", "hitType": 2,
+                        "base": {"life": 7000, "power": 2000, "def": 200, "mdef": 200, "critRate": 0, "critDmg": 150, "atkSpeed": 150},
+                        "live": {"maxLife": 63000, "power": 4000, "def": 200, "mdef": 200, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "atkSpeed": 150, "healRate": 100, "evasion": 0},
+                        "skills": [],
+                    },
+                    "abilities": ([{"slot": 9, "slotName": "神器", "id": ally_extra_art, "level": 1, "name": _art_name(cat, ally_extra_art)}] if ally_extra_art else []),
+                },
+                {
+                    "key": 3, "name": "敌强控", "team": 2, "kind": "P", "summon": False, "dealt": 0, "taken": arch_dmg * 12,
+                    "profile": {
+                        "unitId": 201, "position": 1, "attrId": 5, "hitType": 1,
+                        "base": {"life": 50000, "power": 5000, "def": 1000, "mdef": 500, "critRate": 0, "critDmg": 150, "atkSpeed": 100},
+                        "live": {"maxLife": 900000, "power": 10000, "def": 1000, "mdef": 500, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "atkSpeed": 100, "healRate": 100, "evasion": 0},
+                        "skills": [{"id": 88801, "kind": "奥义", "name": "无敌壁垒", "desc": "10秒間、味方全体が無敵状態になり、被ダメージ-50%"}],
+                    },
+                    "abilities": [],
+                },
+            ]
+            events = [
+                {"t": float(i), "type": "dmg", "atkKey": 1, "vicKey": 3, "amount": arch_dmg, "nominal": arch_dmg,
+                 "calc": {"hitType": 1, "attackPower": 12000, "power": 12000, "defense": 1000, "effectiveDefense": 1000, "base": 11000, "dealtMult": 1.0, "takenMult": 1.0}}
+                for i in range(1, 13)
+            ]
+            p = os.path.join(exp_dir, fname)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({
+                    "version": "1.7.67", "quest": 9999, "duration": 30.0,
+                    "actors": actors, "events": events,
+                    "skillTimeline": {"rows": [{"unit": "敌强控", "skill": "无敌壁垒", "kind": "奥义", "n": 1, "t": [15.0]}]},
+                }, f)
+            os.utime(p, (now_t, now_t))
+            return p
+
+        # 1) Good A/B pair (exact additive HP 96153 -> 116943) + Bad A/B pair (buggy 134614 -> BLOCK!)
+        _mk_battle("battle_9999_20261208_100001.json", [10120, 10010], 96153, 40, 185, arch_dmg=15000)
+        _mk_battle("battle_9999_20261208_100002.json", [10050, 10050], 134614, 0, 150, arch_dmg=15000)
+        # 2) Same-loadout aura drift across 3 pairs with 未知光环之杯 (+10% HP)
+        _mk_battle("battle_9999_20261208_100003.json", [10120, 10010], 105768, 40, 185, ally_extra_art=9901, arch_dmg=15000)
+        _mk_battle("battle_9999_20261208_100004.json", [10120, 10010], 96153, 40, 185, ally_extra_art=None, arch_dmg=15000)
+        _mk_battle("battle_9999_20261208_100005.json", [10120, 10010], 105768, 40, 185, ally_extra_art=9901, arch_dmg=15000)
+
+        cache_f = os.path.join(td, "audit_cache.json")
+        snaps1 = load_export_snapshots(exp_dir, cat, limit=20, mode="pvp", min_version="1.7.62", cache_path=cache_f)
+        snaps2 = load_export_snapshots(exp_dir, cat, limit=20, mode="pvp", min_version="1.7.62", cache_path=cache_f)
+        cache_ok = (len(snaps1) == 5 and len(snaps2) == 5 and os.path.isfile(cache_f))
+
+        d_b1, ab_meta, _ = run_stat_ab_audit(snaps1, cat, stat_tol=0.02)
+        b1_ok = any(d.code == "AB_STAT_FORMULA_ERROR" and d.severity == "BLOCK" for d in d_b1)
+
+        d_b2, _ = run_team_aura_audit(snaps1, cat, aura_tol=0.015)
+        b2_ok = any(d.code == "SUSPECTED_UNMODELED_TEAM_AURA" and "未知光环之杯" in d.target for d in d_b2)
+
+        d_b3, _ = run_l1_ab_audit(ab_meta, cat, ratio_tol=0.10, min_hits=10)
+        b3_ok = any(d.code == "AB_L1_DAMAGE_RATIO_ERROR" and d.severity == "WARN" for d in d_b3)
+
+        d_b4, lb = run_corpus_coverage_audit(snaps1, cat, top_n=5)
+        b4_ok = (len(lb) >= 1 and "敌强控" in lb[0]["target"] and lb[0]["appearances"] == 5)
+
+        checks = [
+            ("B-Cache: lightweight snapshot cache roundtrip", cache_ok),
+            ("B1: natural A/B rebuild_stats catches >2% HP scaling mismatch as BLOCK", b1_ok),
+            ("B2: same-loadout cross-battle drift discovers unmodeled teammate aura artifact", b2_ok),
+            ("B3: same-opponent L1 counterfactual damage ratio mismatch flagged as WARN", b3_ok),
+            ("B4: corpus coverage leaderboard ranks frequent unmodeled high-impact kits", b4_ok),
+        ]
+        failed = [n for n, ok in checks if not ok]
+        for n, ok in checks:
+            print(f"  [{'PASS' if ok else 'FAIL'}] {n}")
+        print(f"model_audit selftest: {len(checks) - len(failed)}/{len(checks)} PASS")
+        return 0 if not failed else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="DpsMeter cross-battle model auditor (Layer B: B1/B2/B3/B4).")
+    ap.add_argument("--exports-dir", default=DEFAULT_EXPORTS_DIR, help="Directory containing battle_*.json exports.")
+    ap.add_argument("--masterdata-dir", default=DEFAULT_MASTERDATA_DIR, help="Masterdata directory.")
+    ap.add_argument("--limit", type=int, default=200, help="Maximum recent exports to audit.")
+    ap.add_argument("--mode", default="pvp", choices=["pvp", "pve", "all"], help="Battle mode filter.")
+    ap.add_argument("--min-version", default="1.7.62", help="Minimum export schema version.")
+    ap.add_argument("--stat-tol", type=float, default=0.02, help="Relative error threshold for B1 stat audit (default 0.02 = 2%).")
+    ap.add_argument("--aura-tol", type=float, default=0.015, help="Relative drift threshold for B2 aura audit (default 0.015 = 1.5%).")
+    ap.add_argument("--l1-tol", type=float, default=0.10, help="Relative error threshold for B3 L1 damage ratio audit (default 0.10 = 10%).")
+    ap.add_argument("--check-l1", action="store_true", help="Enable B3 same-opponent L1 counterfactual damage ratio audit.")
+    ap.add_argument("--check-corpus-coverage", action="store_true", help="Enable B4 corpus unmodeled-kit leaderboard.")
+    ap.add_argument("--cache", default=DEFAULT_CACHE_PATH, help="Snapshot cache JSON path (pass '' to disable).")
+    ap.add_argument("--out-json", default="", help="Optional output JSON report path.")
+    ap.add_argument("--out-md", default="", help="Optional output Markdown report path.")
+    ap.add_argument("--verbose-diag", action="store_true", help="Show INFO-level diagnostic entries in Markdown.")
+    ap.add_argument("--selftest", action="store_true", help="Run offline synthetic self-test.")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        return run_selftest()
+
+    t0 = time.time()
+    catalog = bm.ModelCatalog(args.masterdata_dir)
+    snapshots = load_export_snapshots(
+        args.exports_dir, catalog,
+        limit=args.limit, mode=args.mode, min_version=args.min_version,
+        cache_path=args.cache,
+    )
+
+    all_diags = []
+    d_b1, ab_meta, st_b1 = run_stat_ab_audit(snapshots, catalog, stat_tol=args.stat_tol)
+    all_diags.extend(d_b1)
+    d_b2, st_b2 = run_team_aura_audit(snapshots, catalog, aura_tol=args.aura_tol)
+    all_diags.extend(d_b2)
+
+    st_b3 = {}
+    if args.check_l1:
+        d_b3, st_b3 = run_l1_ab_audit(ab_meta, catalog, ratio_tol=args.l1_tol)
+        all_diags.extend(d_b3)
+
+    cov_lb = []
+    if args.check_corpus_coverage:
+        d_b4, cov_lb = run_corpus_coverage_audit(snapshots, catalog, top_n=10)
+        all_diags.extend(d_b4)
+
+    diag_summary = summarize_diagnostics(all_diags)
+    elapsed = time.time() - t0
+    report = {
+        "schemaVersion": "1.0",
+        "exportsDir": os.path.abspath(args.exports_dir),
+        "mode": args.mode,
+        "minVersion": args.min_version,
+        "snapshotsLoaded": len(snapshots),
+        "elapsedSec": round(elapsed, 2),
+        "stats": {**st_b1, **st_b2, **st_b3},
+        "diagnostics": diag_summary,
+        "coverageLeaderboard": cov_lb,
+    }
+    md_text = render_audit_markdown(report, verbose=args.verbose_diag)
+
+    if args.out_json:
+        parent = os.path.dirname(os.path.abspath(args.out_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+    if args.out_md:
+        parent = os.path.dirname(os.path.abspath(args.out_md))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(args.out_md, "w", encoding="utf-8") as f:
+            f.write(md_text)
+
+    dc = diag_summary["counts"]
+    print(
+        f"AUDIT OK: snaps={len(snapshots)} abPairs={st_b1['pairsTested']} driftEvents={st_b2['driftEvents']} "
+        f"status={diag_summary['overallStatus']}({dc['BLOCK']}B/{dc['WARN']}W/{dc['INFO']}I) elapsed={elapsed:.2f}s"
+    )
+    if args.out_md:
+        print(f"  md   : {os.path.abspath(args.out_md)}")
+    if args.out_json:
+        print(f"  json : {os.path.abspath(args.out_json)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

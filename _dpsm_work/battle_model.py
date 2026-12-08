@@ -50,12 +50,17 @@ MODELS_DIR = os.path.join(REPO, "BepInEx", "plugins", "DpsMeter", "models")
 DEFAULT_INVENTORY_PATH = os.path.join(REPO, "BepInEx", "config", "dpsmeter_inventory.local.json")
 
 from dpsm_core import (
+    CONFIDENCE_BADGE as _CONFIDENCE_BADGE,
+    DiagnosticItem,
     compute_heal_reversal_net as _compute_heal_reversal_net,
     fmt_num as _fmt_num,
     fmt_signed as _fmt_signed,
     format_reversal_net_summary as _format_reversal_net_summary,
+    gate_recommendations as _gate_recommendations,
     is_auto_over_skill as _core_is_auto_over_skill,
     read_master_rows as _core_read_master_rows,
+    render_diagnostics_markdown as _render_diagnostics_markdown,
+    summarize_diagnostics as _summarize_diagnostics,
     wilson_ci95 as _wilson_ci95,
 )
 
@@ -3729,33 +3734,769 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
     return {"runs": scan_runs, "candidates": cand_out} if cand_out else None
 
 
-def _evaluate_l2_calibration(env, base_mc, bt):
-    """Determine whether L2 win rate is trustworthy or should be suppressed/flagged uncalibrated."""
+def get_modeled_registry():
+    """Dynamically expose ability IDs and talent types modeled by battle_model.py (single source of truth for A2)."""
+    return {
+        "abilityIds": {20068},
+        "ignorableAbilityIds": {403, 11010, 11020, 12001},
+        "talentTypes": {
+            1, 6, 11, 16, 26, 78, 80, 86, 89, 515, 519,
+            1004, 1005, 1006, 1021, 1038, 1041, 1042, 1060, 1094,
+        },
+        "staticPanelTalentTypes": {1, 6, 11, 16, 26, 78, 80, 86, 89, 1001, 1002},
+        "ignorableMarkerTalentTypes": {511, 911, 1029, 1063},
+    }
+
+
+_HIGH_IMPACT_KEYWORDS = (
+    "凍結", "石化", "停止", "眩暈", "スタン", "気絶", "沈黙",
+    "無効", "解除", "ダメージ軽減", "被ダメージ-", "被ダメージを",
+    "反転", "無敵", "不死", "復活", "即死", "身代わり",
+    "バリア", "シールド", "味方全体", "属性の味方",
+    "冻结", "免疫", "净化", "减伤", "反转", "护盾",
+)
+_SEVERE_ENEMY_KEYWORDS = (
+    "凍結", "石化", "停止", "無効", "解除", "ダメージ軽減", "被ダメージ-", "反転", "無敵", "不死", "即死",
+)
+
+
+def _skill_unmodeled_mechanisms(sk, unit_pos, catalog=None):
+    """Compare high-impact keywords in skill desc against fields actually parsed by _parse_skill_spec."""
+    desc = str(sk.get("desc") or "")
+    if not desc:
+        return []
+    sp = _parse_skill_spec(sk, unit_pos, catalog)
+    missing = []
+    if any(k in desc for k in ("解除", "無効", "净化", "免疫")) and sp.get("cleanseFrzPetSec", 0.0) <= 0.0:
+        missing.append("解控/免疫")
+    if any(k in desc for k in ("凍結", "石化", "冻结")) and sp.get("aoeFrzPetDur", 0.0) <= 0.0 and sp.get("freezeExecChance", 0.0) <= 0.0:
+        missing.append("冻结/石化")
+    if "停止" in desc and sp.get("stopSec", 0.0) <= 0.0:
+        missing.append("时间停止")
+    if any(k in desc for k in ("無敵", "不死")):
+        missing.append("无敌/不死")
+    if any(k in desc for k in ("ダメージ軽減", "被ダメージ-", "被ダメージを", "减伤")):
+        missing.append("减伤")
+    if any(k in desc for k in ("バリア", "シールド", "护盾")) and sp.get("barrierAtkMult", 0.0) <= 0.0 and sp.get("barrierMaxHpPct", 0.0) <= 0.0:
+        missing.append("护盾")
+    if any(k in desc for k in ("反転", "反转")) and sp.get("bilateralTargetAtkHeal", 0.0) <= 0.0:
+        missing.append("回复反转")
+    return missing
+
+
+def audit_base_to_live_sanity(export_data):
+    """Layer A1 (P1): Flag extreme base->live stat ratio anomalies without assuming account-wide passives."""
+    items = []
+    if not isinstance(export_data, dict):
+        return items
+    is_pvp = (export_data.get("quest") == 9999)
+    for a, _ in _group_non_summon_actors(export_data):
+        if a.get("kind") == "C":
+            continue
+        prof = a.get("profile") or {}
+        base = prof.get("base") or {}
+        live = prof.get("live") or {}
+        b_hp = float(base.get("life") or 0.0)
+        l_hp = float(live.get("maxLife") or 0.0)
+        b_atk = float(base.get("power") or 0.0)
+        l_atk = float(live.get("power") or 0.0)
+        uname = a.get("name") or f"#{a.get('key')}"
+        side = "ally" if a.get("team") == 1 else "enemy"
+        if b_hp > 0.0 and l_hp > 0.0:
+            ratio = l_hp / b_hp
+            if l_hp < b_hp * 0.98:
+                items.append(DiagnosticItem(
+                    code="BASE_LIVE_OUT_OF_BOUNDS",
+                    severity="WARN",
+                    layer="A_BASE_LIVE",
+                    scope="unit",
+                    target=f"{uname} ({side})",
+                    title=f"live 血量低于 base ({ratio:.2f}x)",
+                    evidence={"baseLife": round(b_hp, 1), "liveMaxLife": round(l_hp, 1), "ratio": round(ratio, 3)},
+                    suspectedCause="导出快照可能异常或存在未建模的最大耐久削减效果",
+                    userAction=f"核对 {uname} 的实机面板与战斗中最大耐久减益",
+                    affectedUnits=[uname] if side == "ally" else [],
+                ))
+            elif is_pvp and (ratio < 7.0 or ratio > 30.0):
+                items.append(DiagnosticItem(
+                    code="BASE_LIVE_OUT_OF_BOUNDS",
+                    severity="WARN",
+                    layer="A_BASE_LIVE",
+                    scope="unit",
+                    target=f"{uname} ({side})",
+                    title=f"PvP 血量倍率越界 ({ratio:.2f}x)",
+                    evidence={"baseLife": round(b_hp, 1), "liveMaxLife": round(l_hp, 1), "ratio": round(ratio, 3), "expectedRange": "[7.0, 30.0]"},
+                    suspectedCause="PvP 9x 血量池外存在超大额未建模耐久倍率或异常快照",
+                    userAction=f"确认 {uname} 是否带有非常规开局血量翻倍被动或导出时已叠加多轮永续增血",
+                    affectedUnits=[uname] if side == "ally" else [],
+                ))
+        if b_atk > 0.0 and l_atk > 0.0 and l_atk < b_atk * 0.5:
+            items.append(DiagnosticItem(
+                code="BASE_LIVE_OUT_OF_BOUNDS",
+                severity="WARN",
+                layer="A_BASE_LIVE",
+                scope="unit",
+                target=f"{uname} ({side})",
+                title=f"live 攻击显著低于 base ({l_atk / b_atk:.2f}x)",
+                evidence={"basePower": round(b_atk, 1), "livePower": round(l_atk, 1)},
+                suspectedCause="导出时可能处于强降攻减益快照",
+                userAction=f"核对 {uname} 的攻击底盘是否被降攻污染",
+                affectedUnits=[uname] if side == "ally" else [],
+            ))
+    return items
+
+
+def audit_kit_coverage(export_data, l2_cal, catalog=None):
+    """Layer A2 (P0): Detect unmodeled high-impact skills/abilities, noise-suppressed when L2 backtest is tight."""
+    items = []
+    if not isinstance(export_data, dict):
+        return items
+    reg = get_modeled_registry()
+    modeled_ab_ids = reg["abilityIds"]
+    ignorable_ab_ids = reg["ignorableAbilityIds"]
+    modeled_tids = reg["talentTypes"]
+    static_tids = reg["staticPanelTalentTypes"]
+    marker_tids = reg["ignorableMarkerTalentTypes"]
+
+    metrics = (l2_cal or {}).get("metrics") or {}
+    wape = float(metrics.get("wapePct") or 0.0)
+    l2_status = str((l2_cal or {}).get("status") or "ok")
+    max_carry_err = float(metrics.get("maxCarryAbsRelErrPct") or 0.0)
+    l2_tight = (l2_status == "ok" and wape < 15.0 and max_carry_err < 20.0)
+
+    tl_casts = collections.Counter()
+    for row in ((export_data.get("skillTimeline") or {}).get("rows") or []):
+        uname = str(row.get("unit") or "")
+        sname = str(row.get("skill") or "")
+        n_cast = int(row.get("n") or len(row.get("t") or []))
+        if uname and sname:
+            tl_casts[(uname, sname)] += n_cast
+
+    for a, _ in _group_non_summon_actors(export_data):
+        if a.get("kind") == "C":
+            continue
+        uname = a.get("name") or f"#{a.get('key')}"
+        is_enemy = (a.get("team") != 1)
+        side = "enemy" if is_enemy else "ally"
+        prof = a.get("profile") or {}
+        pos = prof.get("position") or (1 if (a.get("taken") or 0) > 0 else 2)
+
+        unmodeled_parts = []
+        severe_hit = False
+
+        for ab in (a.get("abilities") or []):
+            if (ab.get("slotName") in ("神器", "刻印", "クラス", "ジョブ")) or (ab.get("slot") in (9, 10)):
+                continue
+            ab_id = ab.get("id")
+            ab_name = str(ab.get("name") or f"ab#{ab_id}")
+            ab_desc = str(ab.get("desc") or "")
+            if ab_id in modeled_ab_ids or ab_id in ignorable_ab_ids or "非表示用" in ab_name:
+                continue
+            tals = ab.get("talents") or []
+            unmod_tids = [
+                int(t.get("type")) for t in tals
+                if t.get("type") is not None
+                and int(t.get("type")) not in modeled_tids
+                and int(t.get("type")) not in static_tids
+                and int(t.get("type")) not in marker_tids
+            ]
+            kw_hit = any(k in ab_desc or k in ab_name for k in _HIGH_IMPACT_KEYWORDS)
+            if (unmod_tids and (kw_hit or any(tid >= 500 for tid in unmod_tids))) or (not tals and kw_hit):
+                unmodeled_parts.append(f"被动《{ab_name}》(id={ab_id}, tids={unmod_tids[:3]})")
+                if any(k in ab_desc or k in ab_name for k in _SEVERE_ENEMY_KEYWORDS) or any(tid in (514, 516, 517, 518, 1007, 1008, 1061) for tid in unmod_tids):
+                    severe_hit = True
+
+        for sk in (prof.get("skills") or []):
+            sname = str(sk.get("name") or f"sk#{sk.get('id')}")
+            kind = str(sk.get("kind") or "")
+            cast_cnt = tl_casts.get((uname, sname), 0)
+            if cast_cnt <= 0 and kind not in ("被动", "パッシブ", "奥义"):
+                continue
+            missing = _skill_unmodeled_mechanisms(sk, pos, catalog)
+            if missing:
+                unmodeled_parts.append(f"{kind}《{sname}》缺[{ '/'.join(missing) }]")
+                if any(m in ("解控/免疫", "冻结/石化", "时间停止", "无敌/不死", "减伤", "回复反转") for m in missing):
+                    severe_hit = True
+
+        if not unmodeled_parts:
+            continue
+
+        if l2_tight:
+            sev = "INFO"
+        elif is_enemy and severe_hit and wape >= 30.0:
+            sev = "BLOCK"
+        else:
+            sev = "WARN"
+
+        items.append(DiagnosticItem(
+            code="UNMODELED_HIGH_IMPACT_KIT",
+            severity=sev,
+            layer="A_COVERAGE",
+            scope="battle" if is_enemy else "unit",
+            target=f"{uname} ({side})",
+            title=f"存在 {len(unmodeled_parts)} 项未完全建模的高影响机制",
+            evidence={
+                "items": unmodeled_parts[:4],
+                "l2WapePct": round(wape, 1),
+                "l2Status": l2_status,
+            },
+            suspectedCause=f"{uname} 的部分运行时控场/减伤/免疫或被动天赋尚未在 L2 仿真中完整实现",
+            userAction=f"若本场回测误差偏大，优先核查 {uname} 上述技能/被动对实战承伤与输出的影响并补齐建模",
+            affectedUnits=[] if is_enemy else [uname],
+        ))
+    return items
+
+
+def audit_calc_residuals(export_data, l2_cal=None):
+    """Layer A3 (P0): Single-pass events[].calc formula residual & unexplained takenMult step-drop detector."""
+    items = []
+    if not isinstance(export_data, dict):
+        return items
+    events = export_data.get("events") or []
+    if not events:
+        return items
+
+    name_by_key = {}
+    team_by_key = {}
+    kind_by_key = {}
+    for a in (export_data.get("actors") or []):
+        k = a.get("key")
+        name_by_key[k] = a.get("name") or f"#{k}"
+        team_by_key[k] = a.get("team", 1)
+        kind_by_key[k] = a.get("kind") or "P"
+
+    metrics = (l2_cal or {}).get("metrics") or {}
+    l2_tight = (
+        isinstance(l2_cal, dict)
+        and l2_cal.get("status") == "ok"
+        and float(metrics.get("wapePct") or 0.0) < 15.0
+        and float(metrics.get("maxCarryAbsRelErrPct") or 0.0) < 20.0
+    )
+
+    group_errs = collections.defaultdict(list)
+    group_obs = collections.defaultdict(list)
+    group_pred = collections.defaultdict(list)
+    vic_taken_seq = collections.defaultdict(list)
+
+    for ev in events:
+        if ev.get("type") != "dmg" or ev.get("friendly"):
+            continue
+        calc = ev.get("calc")
+        if not isinstance(calc, dict):
+            continue
+        # Skip untrusted calc pairings, crit hits (theory is pre-crit), source!=0 bonus pen hits, and Citadel targets
+        if calc.get("pairTrusted") is False or ev.get("crit") or ev.get("atkKey") is None or int(ev.get("source") or 0) != 0:
+            continue
+        vk = ev.get("vicKey")
+        if kind_by_key.get(vk) == "C":
+            continue
+        obs = float(ev.get("nominal") or ev.get("amount") or 0.0)
+        if obs < 50.0:
+            continue
+        ak = ev.get("atkKey")
+        eff_id = calc.get("effectId") or ev.get("source") or 0
+        theory = float(calc.get("theory") or 0.0)
+        if theory <= 0.0:
+            base_v = float(calc.get("base") or 0.0)
+            dm = float(calc.get("dealtMult") or 1.0)
+            tm = float(calc.get("takenMult") or 1.0)
+            theory = base_v * dm * tm
+        res_v = calc.get("residual")
+        if res_v is not None and float(res_v) > 0.0:
+            rv = float(res_v)
+            cd_r = max(1.0, float(calc.get("critDamageRate") or 150.0) / 100.0)
+            # Skip known 割り振り multi-hit integer volleys (2x..5x) and volley*crit multiples
+            is_known_volley = any(
+                abs(rv - float(k)) <= 0.04 * k or abs(rv - k * cd_r) <= 0.04 * k * cd_r
+                for k in (2, 3, 4, 5)
+            ) or abs(rv - cd_r) <= 0.04 * cd_r
+            if is_known_volley:
+                rel_err = None
+            else:
+                rel_err = (1.0 / rv) - 1.0
+        elif theory > 0.0:
+            rel_err = (theory - obs) / obs
+        else:
+            rel_err = None
+        if rel_err is not None:
+            gkey = (ak, vk, eff_id)
+            group_errs[gkey].append(rel_err)
+            group_obs[gkey].append(obs)
+            group_pred[gkey].append(theory if theory > 0.0 else obs * (1.0 + rel_err))
+        tm_val = calc.get("takenMult")
+        if tm_val is not None and float(tm_val) > 0.0:
+            vic_fold_prod = 1.0
+            for f in (calc.get("fold") or []):
+                if f.get("side") == "vic" and f.get("factor") is not None:
+                    vic_fold_prod *= max(0.05, float(f.get("factor")))
+            unexp_tm = float(tm_val) / max(0.05, vic_fold_prod)
+            vic_taken_seq[vk].append((float(ev.get("t") or 0.0), float(tm_val), unexp_tm))
+
+    for (ak, vk, eff_id), errs in group_errs.items():
+        if len(errs) < 5:
+            continue
+        med_err = statistics.median(errs)
+        if abs(med_err) <= 0.05:
+            continue
+        aname = name_by_key.get(ak, f"#{ak}")
+        vname = name_by_key.get(vk, f"#{vk}")
+        sev = "INFO" if l2_tight else ("BLOCK" if abs(med_err) > 0.15 else "WARN")
+        items.append(DiagnosticItem(
+            code="CALC_FORMULA_BIAS",
+            severity=sev,
+            layer="A_CALC",
+            scope="unit",
+            target=f"{aname} -> {vname} (eff={eff_id})",
+            title=f"逐击伤害公式残差中位数 {med_err * 100:+.1f}%",
+            evidence={
+                "samples": len(errs),
+                "medianObs": round(statistics.median(group_obs[(ak, vk, eff_id)]), 1),
+                "medianPred": round(statistics.median(group_pred[(ak, vk, eff_id)]), 1),
+                "medianRelErrPct": round(med_err * 100.0, 2),
+            },
+            suspectedCause="calc 乘区存在未归因倍率（隐藏增/减伤、属性克制或特殊护盾/真伤分支）",
+            userAction=f"抽查 {aname} 攻击 {vname} (effectId={eff_id}) 的 events[].calc 残差项",
+            affectedUnits=[aname] if team_by_key.get(ak) == 1 else [],
+        ))
+
+    for vk, seq in vic_taken_seq.items():
+        if len(seq) < 6:
+            continue
+        seq.sort(key=lambda x: x[0])
+        base_unexp = statistics.median(x[2] for x in seq[:min(5, len(seq))])
+        if base_unexp <= 0.05:
+            continue
+        run_cnt = 0
+        run_start = 0.0
+        min_unexp = base_unexp
+        triggered = None
+        for ts, tm_val, unexp_tm in seq:
+            if unexp_tm <= base_unexp * 0.75:
+                if run_cnt == 0:
+                    run_start = ts
+                    min_unexp = unexp_tm
+                else:
+                    min_unexp = min(min_unexp, unexp_tm)
+                run_cnt += 1
+                if run_cnt >= 3 and triggered is None:
+                    triggered = (run_start, ts, min_unexp)
+            else:
+                run_cnt = 0
+        if triggered is not None:
+            vname = name_by_key.get(vk, f"#{vk}")
+            side = "ally" if team_by_key.get(vk) == 1 else "enemy"
+            drop_pct = (1.0 - triggered[2] / base_unexp) * 100.0
+            items.append(DiagnosticItem(
+                code="UNEXPLAINED_TAKEN_MULT_DROP",
+                severity="WARN",
+                layer="A_CALC",
+                scope="battle" if side == "enemy" else "unit",
+                target=f"{vname} ({side})",
+                title=f"t={triggered[0]:.1f}s 起受击倍率无归因骤降 -{drop_pct:.0f}%",
+                evidence={
+                    "baselineUnexpTakenMult": round(base_unexp, 3),
+                    "droppedUnexpTakenMult": round(triggered[2], 3),
+                    "dropPct": round(drop_pct, 1),
+                    "startSec": round(triggered[0], 1),
+                },
+                suspectedCause="目标在战斗中触发了未被 calc.fold/模型覆盖的动态减伤或状态免伤",
+                userAction=f"核查 {vname} 在 t={triggered[0]:.1f}s 附近触发的减伤技能/被动（如冰冻/石化减伤）",
+                affectedUnits=[vname] if side == "ally" else [],
+            ))
+    return items
+
+
+def _evaluate_l2_calibration(env, base_mc, bt, export_data=None):
+    """Layer A4 (P0): Multi-dimensional L2 backtest calibration gate (WAPE + carry residuals + outcome/survival/mechanics)."""
     is_pve = (env.get("mode") == "pve")
     if is_pve:
         return {
             "calibrated": False,
             "winRateSuppressed": True,
+            "status": "pve_skipped",
             "reason": "pve_mode",
             "message": "PvE 讨伐/副本的胜利条件与多体/分阶段 Boss 血量不适用 PvP 胜率仿真，不输出 L2 胜率；请以 L1 期望输出/EHP 为准",
+            "metrics": {},
+            "_diagItems": [],
         }
+
+    diag_items = []
+    metrics = {}
     if bt:
         team_err = float(bt.get("teamRelErrorPct") or 0.0)
+        wape = float(bt.get("unitWapePct") or 0.0)
         in_band = int(bt.get("unitsInP10P90") or 0)
         compared = int(bt.get("unitsCompared") or 0)
-        if abs(team_err) >= 80.0 or (compared > 0 and in_band == 0):
+        in_band_ratio = (in_band / compared) if compared > 0 else 1.0
+        obs_dur = float(bt.get("observedDurationSec") or 0.0)
+        sim_dur = float(bt.get("simDurationSec") or 0.0)
+        dur_err = float(bt.get("durationErrorSec") or (sim_dur - obs_dur))
+        units = bt.get("units") or []
+        obs_mod_total = sum(float(u.get("observedDealt") or 0.0) for u in units if u.get("modelledDamage"))
+        modelled_units = [u for u in units if u.get("modelledDamage")]
+        modelled_units.sort(key=lambda u: -float(u.get("observedDealt") or 0.0))
+
+        max_carry_abs_err = 0.0
+        # 1) Legacy extreme team error
+        if abs(team_err) >= 80.0:
+            diag_items.append(DiagnosticItem(
+                code="L2_TEAM_ERR_EXTREME",
+                severity="BLOCK",
+                layer="A_L2_CAL",
+                scope="battle",
+                target="全队直伤回测",
+                title=f"全队回测偏差极端 ({team_err:+.1f}%)",
+                evidence={"teamRelErrorPct": round(team_err, 1), "wapePct": round(wape, 1)},
+                suspectedCause="L2 全队输出规模与实机严重偏离，可能缺失核心机制或环境倍率",
+                userAction="先核对未建模机制与实机战报，勿直接采用 L2 胜率结论",
+            ))
+
+        # 2) WAPE gate (prevents positive/negative canceling residuals)
+        if compared > 0 and obs_mod_total >= 50_000.0:
+            if wape >= 35.0:
+                diag_items.append(DiagnosticItem(
+                    code="L2_WAPE_UNTRUSTED",
+                    severity="BLOCK",
+                    layer="A_L2_CAL",
+                    scope="battle",
+                    target="全队回测 WAPE",
+                    title=f"分角色加权误差 WAPE={wape:.1f}% (>=35%)",
+                    evidence={"wapePct": round(wape, 1), "teamRelErrorPct": round(team_err, 1), "inBand": f"{in_band}/{compared}"},
+                    suspectedCause="分角色误差过大（可能被正负抵消掩盖），L2 胜率与换装差值可靠性不足",
+                    userAction="优先核查高残差单卡与敌我未建模技能后再采纳 L2 换装建议",
+                ))
+            elif wape >= 20.0:
+                diag_items.append(DiagnosticItem(
+                    code="L2_WAPE_DEGRADED",
+                    severity="WARN",
+                    layer="A_L2_CAL",
+                    scope="battle",
+                    target="全队回测 WAPE",
+                    title=f"分角色加权误差偏高 WAPE={wape:.1f}%",
+                    evidence={"wapePct": round(wape, 1), "teamRelErrorPct": round(team_err, 1), "inBand": f"{in_band}/{compared}"},
+                    suspectedCause="部分角色输出节奏、减伤或控场覆盖存在误差",
+                    userAction="采纳微弱胜率提升（<3%）前请结合单卡残差复核",
+                ))
+
+        # 3) Core carry single-unit residual gate
+        for rank_idx, u in enumerate(modelled_units):
+            obs_u = float(u.get("observedDealt") or 0.0)
+            sim_u = float(u.get("simMeanDealt") or 0.0)
+            rel_u = float(u.get("relErrorPct") or 0.0)
+            share_pct = (obs_u / obs_mod_total * 100.0) if obs_mod_total > 0 else 0.0
+            is_core = (obs_u >= 50_000.0) and (share_pct >= 15.0 or rank_idx < 2)
+            if not is_core:
+                continue
+            max_carry_abs_err = max(max_carry_abs_err, abs(rel_u))
+            uname = str(u.get("unit") or "?")
+            if abs(rel_u) >= 45.0 and share_pct >= 25.0:
+                diag_items.append(DiagnosticItem(
+                    code="L2_CARRY_RESIDUAL_BLOCK",
+                    severity="BLOCK",
+                    layer="A_L2_CAL",
+                    scope="unit",
+                    target=uname,
+                    title=f"核心主力回测偏差 {rel_u:+.1f}% (占比 {share_pct:.0f}%)",
+                    evidence={"observed": round(obs_u, 0), "predicted": round(sim_u, 0), "relErrPct": round(rel_u, 1), "sharePct": round(share_pct, 1)},
+                    suspectedCause=f"{uname} 的技能倍率、控场停手、护盾破盾或增减伤乘区在 L2 中存在显著错估",
+                    userAction=f"先核实 {uname} 的实机输出曲线与受控/减伤事件，暂缓按 L2 胜率调整该卡配装",
+                    affectedUnits=[uname],
+                ))
+            elif abs(rel_u) >= 25.0:
+                diag_items.append(DiagnosticItem(
+                    code="L2_CARRY_RESIDUAL_WARN",
+                    severity="WARN",
+                    layer="A_L2_CAL",
+                    scope="unit",
+                    target=uname,
+                    title=f"主力角色回测偏差 {rel_u:+.1f}% (占比 {share_pct:.0f}%)",
+                    evidence={"observed": round(obs_u, 0), "predicted": round(sim_u, 0), "relErrPct": round(rel_u, 1), "sharePct": round(share_pct, 1)},
+                    suspectedCause=f"{uname} 的实际攻速/目标分配/护盾或敌方控场覆盖与 L2 假设存在差异",
+                    userAction=f"参考 {uname} 的 L2 推荐时请重点对比 L1 反事实输出与实机手感",
+                    affectedUnits=[uname],
+                ))
+
+        # 4) P10-P90 band coverage
+        if compared > 0 and in_band == 0:
+            diag_items.append(DiagnosticItem(
+                code="L2_ZERO_IN_BAND",
+                severity="BLOCK",
+                layer="A_L2_CAL",
+                scope="battle",
+                target="P10-P90 区间命中",
+                title=f"所有已建模角色 (0/{compared}) 均落出 P10-P90 区间",
+                evidence={"inBand": in_band, "compared": compared, "teamRelErrorPct": round(team_err, 1)},
+                suspectedCause="L2 整体节奏或伤害尺度系统性偏离实机",
+                userAction="排查未建模环境机制或时长偏差，勿信任本场 L2 胜率",
+            ))
+        elif compared >= 2 and in_band_ratio < 0.5:
+            diag_items.append(DiagnosticItem(
+                code="L2_LOW_BAND_COVERAGE",
+                severity="WARN",
+                layer="A_L2_CAL",
+                scope="battle",
+                target="P10-P90 区间命中",
+                title=f"区间覆盖率偏低 ({in_band}/{compared} < 50%)",
+                evidence={"inBand": in_band, "compared": compared},
+                suspectedCause="多名主力的仿真分布与实机偏离",
+                userAction="关注落出区间的角色并核对单卡偏差原因",
+            ))
+
+        # 5) Outcome flip
+        obs_res = str(bt.get("observedResult") or "")
+        sim_wr = float(bt.get("simWinRate") or 0.0)
+        if (obs_res == "win" and sim_wr < 0.20) or (obs_res == "loss" and sim_wr > 0.80):
+            diag_items.append(DiagnosticItem(
+                code="L2_OUTCOME_FLIP",
+                severity="BLOCK" if wape >= 25.0 else "WARN",
+                layer="A_L2_CAL",
+                scope="battle",
+                target="胜负一致性",
+                title=f"实机 {bt.get('observedResultLabel')} 但 L2 胜率 {sim_wr * 100:.1f}%",
+                evidence={"observedResult": obs_res, "simWinRatePct": round(sim_wr * 100.0, 1), "wapePct": round(wape, 1)},
+                suspectedCause="实机关键胜负手（即死/爆发/保命/反转）在 L2 中分布与实机明显相反",
+                userAction="确认该场是否为极小概率运气局，或存在未建模胜负机制",
+            ))
+
+        # 6) Duration mismatch
+        if obs_dur >= 10.0 and abs(dur_err) > max(12.0, 0.25 * obs_dur):
+            diag_items.append(DiagnosticItem(
+                code="L2_DURATION_MISMATCH",
+                severity="WARN",
+                layer="A_L2_CAL",
+                scope="battle",
+                target="战斗时长一致性",
+                title=f"仿真时长 {sim_dur:.1f}s vs 实机 {obs_dur:.1f}s ({dur_err:+.1f}s)",
+                evidence={"observedSec": round(obs_dur, 1), "simSec": round(sim_dur, 1), "deltaSec": round(dur_err, 1)},
+                suspectedCause="前排倒坦速度、破盾效率或回复/减伤循环与实机节奏不同步",
+                userAction="检查前排倒坦时刻与敌方减伤/治疗覆盖",
+            ))
+
+        # 7) Survival & mechanic consistency (when export_data & base_mc are available)
+        if isinstance(export_data, dict) and isinstance(base_mc, dict):
+            sim_by_name = {u["name"]: u for u in (base_mc.get("unitStats") or []) if u.get("team") == 1}
+            for a, _ in _group_non_summon_actors(export_data):
+                if a.get("team") != 1 or a.get("kind") == "C":
+                    continue
+                prof = a.get("profile") or {}
+                if (prof.get("position") or 2) != 1:
+                    continue
+                sv = a.get("survival") or {}
+                uname = a.get("name") or ""
+                su = sim_by_name.get(uname)
+                if not sv or not su:
+                    continue
+                obs_deaths = int(sv.get("deaths") or 0)
+                min_hp = float(sv.get("minHpPct") if sv.get("minHpPct") is not None else 100.0)
+                coll = float(su.get("collapseRate") or 0.0)
+                if (obs_deaths == 0 and min_hp > 30.0 and coll >= 0.60) or (obs_deaths > 0 and coll <= 0.15):
+                    diag_items.append(DiagnosticItem(
+                        code="L2_SURVIVAL_MISMATCH",
+                        severity="WARN",
+                        layer="A_L2_CAL",
+                        scope="unit",
+                        target=uname,
+                        title=f"生存状态错配 (实机死{obs_deaths}次/最低{min_hp:.0f}% vs L2倒坦{coll * 100:.0f}%)",
+                        evidence={"obsDeaths": obs_deaths, "obsMinHpPct": round(min_hp, 1), "simCollapsePct": round(coll * 100.0, 1)},
+                        suspectedCause="坦度/复活/敌方即死或回复反转扣血与实机存在明显偏差",
+                        userAction=f"核对 {uname} 的实机复活触发、护盾吸收与受反噬血量曲线",
+                        affectedUnits=[uname],
+                    ))
+
+            rev_net_map = (env or {}).get("healReversalNetByTeam") or {}
+            obs_enemy_rev = float((rev_net_map.get(2) or {}).get("netLoss") or 0.0)
+            sim_enemy_rev = float(base_mc.get("simEnemyNetRevDmg") or 0.0)
+            if env.get("healReversalActive") and max(obs_enemy_rev, sim_enemy_rev) >= 1_000_000.0:
+                rel_rev = abs(sim_enemy_rev - obs_enemy_rev) / max(1.0, obs_enemy_rev)
+                if rel_rev > 0.40:
+                    diag_items.append(DiagnosticItem(
+                        code="L2_MECHANIC_MISMATCH",
+                        severity="WARN",
+                        layer="A_L2_CAL",
+                        scope="battle",
+                        target="回复反转净伤害",
+                        title=f"对敌反转净伤偏差 (实测 {obs_enemy_rev / 1e4:.1f}万 vs L2 {sim_enemy_rev / 1e4:.1f}万)",
+                        evidence={"obsNetRev": round(obs_enemy_rev, 0), "simNetRev": round(sim_enemy_rev, 0), "relErrPct": round(rel_rev * 100.0, 1)},
+                        suspectedCause="反转窗口衔接、敌方治疗频率或自回神器周期在 L2 中存在偏差",
+                        userAction="复核双方反转技能轴与周期回血触发次数",
+                    ))
+
+        metrics = {
+            "wapePct": round(wape, 2),
+            "teamRelErrorPct": round(team_err, 2),
+            "inBandRatio": round(in_band_ratio, 3),
+            "maxCarryAbsRelErrPct": round(max_carry_abs_err, 2),
+            "durationErrorSec": round(dur_err, 2),
+        }
+        has_block = any(d.severity == "BLOCK" for d in diag_items)
+        has_warn = any(d.severity == "WARN" for d in diag_items)
+        if has_block:
             return {
                 "calibrated": False,
                 "winRateSuppressed": False,
+                "status": "uncalibrated",
                 "reason": "backtest_uncalibrated",
                 "teamRelErrorPct": round(team_err, 2),
+                "unitWapePct": round(wape, 2),
                 "unitsInP10P90": in_band,
                 "unitsCompared": compared,
-                "message": f"未校准（回测全队偏差 {team_err:+.1f}%，落入 P10–P90 {in_band}/{compared} 人，L2 胜率不可信）",
+                "metrics": metrics,
+                "message": f"未校准（回测全队偏差 {team_err:+.1f}%，WAPE {wape:.1f}%，落入 P10–P90 {in_band}/{compared} 人，L2 胜率不可信）",
+                "_diagItems": diag_items,
             }
+        if has_warn:
+            return {
+                "calibrated": True,
+                "winRateSuppressed": False,
+                "status": "degraded",
+                "reason": "backtest_degraded",
+                "teamRelErrorPct": round(team_err, 2),
+                "unitWapePct": round(wape, 2),
+                "unitsInP10P90": in_band,
+                "unitsCompared": compared,
+                "metrics": metrics,
+                "message": f"降级校准（WAPE {wape:.1f}%，存在单卡/时长/机制告警，请结合顶部待确认项审阅）",
+                "_diagItems": diag_items,
+            }
+        return {
+            "calibrated": True,
+            "winRateSuppressed": False,
+            "status": "ok",
+            "reason": "ok",
+            "teamRelErrorPct": round(team_err, 2),
+            "unitWapePct": round(wape, 2),
+            "unitsInP10P90": in_band,
+            "unitsCompared": compared,
+            "metrics": metrics,
+            "_diagItems": [],
+        }
+
     if base_mc is not None:
-        return {"calibrated": True, "winRateSuppressed": False, "reason": "ok"}
+        return {"calibrated": True, "winRateSuppressed": False, "status": "ok", "reason": "ok", "metrics": {}, "_diagItems": []}
     return None
+
+
+def _extract_item_tactical_tags(loadout, catalog):
+    """Extract non-DPS tactical utility tags from a Loadout's artifacts & mutates."""
+    tags = {}
+    if loadout is None or catalog is None:
+        return tags
+    for aid in (loadout.artifacts or ()):
+        r = catalog.artifacts_by_id.get(aid) or {}
+        nm = str(r.get("name") or f"art#{aid}")
+        txt = str(r.get("text") or "")
+        ef = catalog.artifact_effect(aid, None)
+        if ef.get("inbattle_aspd_max", 0.0) > 0.0 or "時の砂時計" in nm or "攻撃速度" in txt:
+            tags.setdefault("ASPD_TIMING", []).append(nm)
+        if ef.get("os_first_cd_pct", 0.0) > 0.0 or "クールタイム" in txt:
+            tags.setdefault("CD_CYCLE", []).append(nm)
+        if ef.get("aura_water_hp_pct", 0.0) > 0.0 or ef.get("aura_water_atk_pct", 0.0) > 0.0 or "水神クタアト" in nm or "味方全" in txt or "属性の味方" in txt:
+            tags.setdefault("TEAM_AURA", []).append(nm)
+        if ef.get("revives") or ef.get("start_barrier_nostack") or any(k in txt for k in ("復活", "無敵", "バリア", "解除", "反転")):
+            tags.setdefault("UTILITY_PROC", []).append(nm)
+    for eng in (loadout.engravings or ()):
+        for mid in (eng.get("mutates") or ()):
+            ef = catalog.mutate_effect(mid, None)
+            mtxt = str((catalog.mutates.get(mid) or {}).get("text") or f"mut#{mid}")
+            if ef.get("os_team_aspd_10s", 0.0) > 0.0 or ef.get("os_aspd_5s", 0.0) > 0.0:
+                tags.setdefault("ASPD_TIMING", []).append(mtxt[:20])
+            if ef.get("os_first_cd_pct", 0.0) > 0.0:
+                tags.setdefault("CD_CYCLE", []).append(mtxt[:20])
+            if ef.get("revives") or ef.get("os_invuln_3s"):
+                tags.setdefault("UTILITY_PROC", []).append(mtxt[:20])
+    return tags
+
+
+def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_overrides=None):
+    """Layer A5 (P0): Flag recommendations that remove timing/CD/aura/utility gear from tactical-sensitive units."""
+    all_diags = []
+    cand_diag_map = {}
+    if not isinstance(export_data, dict):
+        return all_diags, cand_diag_map
+
+    actors_by_name = {}
+    enemy_names = set()
+    ally_total_dealt = 0.0
+    for a, _ in _group_non_summon_actors(export_data):
+        if a.get("kind") == "C":
+            continue
+        nm = a.get("name") or ""
+        if a.get("team") == 1:
+            actors_by_name[nm] = a
+            ally_total_dealt += float(a.get("dealt") or 0.0)
+        else:
+            enemy_names.add(nm)
+
+    def _is_tactical_sensitive(uname, act):
+        if not act:
+            return False, []
+        reasons = []
+        dealt = float(act.get("dealt") or 0.0)
+        share_pct = (dealt / ally_total_dealt * 100.0) if ally_total_dealt > 0.0 else 0.0
+        if share_pct < 12.0:
+            reasons.append(f"低伤害占比({share_pct:.1f}%)")
+        prof = act.get("profile") or {}
+        for sk in (prof.get("skills") or []):
+            desc = str(sk.get("desc") or "")
+            if any(k in desc for k in ("反転", "解除", "無効", "凍結", "石化", "停止")):
+                reasons.append("核心机制/控场/反转技能")
+                break
+        for ab in (act.get("abilities") or []):
+            if any(int(t.get("type") or 0) == 1094 for t in (ab.get("talents") or [])):
+                reasons.append("回复反转光环")
+                break
+        if uname in enemy_names:
+            reasons.append("敌我镜像对位")
+        return bool(reasons), list(dict.fromkeys(reasons))
+
+    def _check_pair(uname, cur_l, new_l, target_tag=None):
+        act = actors_by_name.get(uname)
+        sens, reasons = _is_tactical_sensitive(uname, act)
+        if not sens:
+            return []
+        old_tags = _extract_item_tactical_tags(cur_l, catalog)
+        new_tags = _extract_item_tactical_tags(new_l, catalog)
+        # Focus on high-value non-DPS timing/CD/aura tags (skip UTILITY_PROC when tank optimizer explicitly optimizes EHP/revives)
+        out = []
+        for tag_key, code, risk_desc in (
+            ("ASPD_TIMING", "TACTICAL_TIMING_RISK", "攻速与普攻锁帧节奏（可能破坏 6+12+6 等技能轴衔接或镜像错峰窗口）"),
+            ("CD_CYCLE", "TACTICAL_TIMING_RISK", "奥义初动/循环轴（可能打断团队技能链衔接）"),
+            ("TEAM_AURA", "TEAM_AURA_REMOVAL_RISK", "全队光环收益（若未由其他队友接棒将损失全队属性）"),
+        ):
+            old_items = old_tags.get(tag_key) or []
+            if old_items and not new_tags.get(tag_key):
+                item_s = "/".join(dict.fromkeys(old_items))
+                out.append(DiagnosticItem(
+                    code=code,
+                    severity="WARN",
+                    layer="A_TACTICAL",
+                    scope="recommendation",
+                    target=target_tag or f"{uname} / {item_s}",
+                    title=f"建议拆除战术/功能装【{item_s}】需人工确认",
+                    evidence={"unit": uname, "removedTag": tag_key, "removedItems": old_items, "sensitivity": reasons},
+                    suspectedCause=f"移除【{item_s}】会影响{risk_desc}，离线模型未穷尽所有微观帧级错峰博弈",
+                    userAction=f"拆除【{item_s}】前请确认不影响【{uname}】的既有配轴、全队光环接棒或镜像错峰策略",
+                    affectedUnits=[uname],
+                ))
+        return out
+
+    for opt in (opt_results or []):
+        uname = str(opt.get("unit") or "")
+        cur_l = opt.get("currentLoadout")
+        for idx, cand in enumerate(opt.get("topCandidates") or []):
+            diags = _check_pair(uname, cur_l, cand.get("loadout"))
+            if diags:
+                cand_diag_map[(uname, idx)] = diags
+                all_diags.extend(diags)
+
+    for rec_lbl, ov_items in (whatif_overrides or []):
+        for uname, cur_l, new_l in ov_items:
+            # Skip TEAM_AURA warning if another teammate carries it in the same recipe (handled via full-team check)
+            diags = _check_pair(uname, cur_l, new_l, target_tag=f"{uname} ({rec_lbl})")
+            if diags:
+                all_diags.extend(diags)
+
+    return all_diags, cand_diag_map
 
 
 def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
@@ -3942,10 +4683,23 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
 
     obs_res_code, has_obs_res, obs_res_lbl = _infer_observed_result(data)
     bt_res = run_backtest(data, catalog, env, runs=eff_runs, seed=seed, base_mc=base_mc) if (eff_runs > 0 and base_mc) else None
-    l2_cal = _evaluate_l2_calibration(env, base_mc, bt_res)
+    l2_cal = _evaluate_l2_calibration(env, base_mc, bt_res, export_data=data)
+
+    # Layer A (A1/A2/A3/A4/A5) + Layer C unified diagnostics & recommendation confidence gating
+    diag_items = []
+    if isinstance(l2_cal, dict):
+        diag_items.extend(l2_cal.get("_diagItems") or [])
+    diag_items.extend(audit_base_to_live_sanity(data))
+    diag_items.extend(audit_kit_coverage(data, l2_cal, catalog=catalog))
+    diag_items.extend(audit_calc_residuals(data, l2_cal=l2_cal))
+    tac_diags, cand_diag_map = audit_tactical_intent_guardrail(opt_results, data, catalog)
+    diag_items.extend(tac_diags)
+    diag_summary = _summarize_diagnostics(diag_items)
+    _gate_recommendations(opt_results, diag_summary, cand_diag_map=cand_diag_map)
+
     elapsed = time.time() - t0
     return {
-        "schemaVersion": "1.1",
+        "schemaVersion": "1.2",
         "battleFile": os.path.basename(battle_path),
         "battlePath": battle_path,
         "quest": data.get("quest"),
@@ -3958,6 +4712,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
         "inventory": inv_summary,
         "l2SkippedReason": l2_skipped_reason,
         "l2Calibration": l2_cal,
+        "diagnostics": diag_summary,
         "baselineSim": base_mc,
         "backtest": bt_res,
         "osTiming": os_timing,
@@ -4070,7 +4825,7 @@ def run_backtest(data, catalog, env, runs=1000, seed=42, base_mc=None):
     }
 
 
-def render_model_markdown(res, catalog, as_section_9=False):
+def render_model_markdown(res, catalog, as_section_9=False, verbose_diag=False):
     lines = []
     h_top = "## 9. 战斗建模推演（L1 全词条池寻优 + L2 蒙特卡洛胜率仿真）" if as_section_9 else "# DpsMeter 离线战斗建模报告（L1 配装寻优 + L2 蒙特卡洛仿真）"
     h_sub = "###" if as_section_9 else "##"
@@ -4118,6 +4873,18 @@ def render_model_markdown(res, catalog, as_section_9=False):
             "已默认跳过 L2 仅输出 L1 配装寻优（如需强制查看 L2 回测偏差，请加 `--force-pve-l2` 或 `--backtest`）。"
         )
     lines.append("")
+
+    diag_sum = res.get("diagnostics")
+    if isinstance(diag_sum, dict):
+        diag_md = _render_diagnostics_markdown(
+            diag_sum,
+            max_display=5,
+            verbose=verbose_diag,
+            heading=f"{h_sub} 疑似错估项 / 待确认项",
+        )
+        if diag_md:
+            lines.append(diag_md.rstrip())
+            lines.append("")
 
     mc = res["baselineSim"]
     bt = res.get("backtest")
@@ -4313,11 +5080,18 @@ def render_model_markdown(res, catalog, as_section_9=False):
                         l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}% ±{ci_h:.1f}%, {sig_tag})**"
                     else:
                         l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**"
+                conf = cand.get("confidence") or "HIGH"
+                conf_badge = _CONFIDENCE_BADGE.get(conf, "")
+                diag_codes = cand.get("diagnosticCodes") or []
+                code_note = f" `({','.join(diag_codes[:2])})`" if (diag_codes and conf in ("CONFIRM_REQUIRED", "BLOCKED")) else ""
+                rank_lbl = f"参考候选 #{idx}" if conf == "BLOCKED" else f"**Top {idx}**"
                 lines.append(
-                    f"  - **Top {idx}**{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
+                    f"  - {rank_lbl}{conf_badge}{code_note}{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
                     f"有效生命 **{_fmt_num(c_ev['ehpIndex'])}** ({cand['ehpDeltaPct']:+.1f}%) | "
                     f"面板 HP:{_fmt_num(c_st['maxLife'])}/ATK:{_fmt_num(c_st['power'])}/会:{c_st['critRate']:.0f}%/贯:{c_st['penetration']:.0f}%/避:{c_st['evasion']:.0f}%/速:{c_st['atkSpeed']:.0f}{l2_s}"
                 )
+                if conf == "CONFIRM_REQUIRED" and cand.get("confirmationPrompt"):
+                    lines.append(f"    - *待确认：{cand['confirmationPrompt']}*")
         lines.append("")
 
     if res["whatifResults"]:
@@ -4377,6 +5151,10 @@ def serialize_model_json(res, catalog):
         {**wr, "mc": _clean_mc(wr.get("mc"))}
         for wr in (res.get("whatifResults") or [])
     ]
+    l2_cal_clean = (
+        {k: v for k, v in res["l2Calibration"].items() if not k.startswith("_")}
+        if isinstance(res.get("l2Calibration"), dict) else res.get("l2Calibration")
+    )
     out = {
         "schemaVersion": res["schemaVersion"],
         "battleFile": res["battleFile"],
@@ -4389,7 +5167,8 @@ def serialize_model_json(res, catalog):
         "environment": env_clean,
         "inventory": res.get("inventory"),
         "l2SkippedReason": res.get("l2SkippedReason"),
-        "l2Calibration": res.get("l2Calibration"),
+        "l2Calibration": l2_cal_clean,
+        "diagnostics": res.get("diagnostics"),
         "baselineSim": _clean_mc(res["baselineSim"]),
         "backtest": res.get("backtest"),
         "osTiming": res.get("osTiming"),
@@ -4411,6 +5190,9 @@ def serialize_model_json(res, catalog):
                 "expectedDamage": round(c["eval"]["expectedDamage"], 1),
                 "ehpIndex": round(c["eval"]["ehpIndex"], 1),
                 "minHpPct": round(c["eval"]["minHpPct"], 1),
+                "confidence": c.get("confidence", "HIGH"),
+                "diagnosticCodes": c.get("diagnosticCodes") or [],
+                "confirmationPrompt": c.get("confirmationPrompt"),
                 "loadout": c["loadout"].to_dict(catalog),
                 "stats": st,
             }
@@ -5749,6 +6531,105 @@ def run_selftest():
             and st_tank_noaura["atkBase"] < st_tank_transfer["atkBase"] * 0.95
         )
 
+        # Regression 46: Layer A4 canceling residuals (teamErr=+4.9% but carry +69.1% -> BLOCK uncalibrated)
+        bt_cancel = {
+            "teamRelErrorPct": 4.9,
+            "unitWapePct": 28.6,
+            "unitsInP10P90": 2,
+            "unitsCompared": 3,
+            "observedResult": "win",
+            "observedResultLabel": "胜",
+            "simWinRate": 0.40,
+            "observedDurationSec": 90.0,
+            "simDurationSec": 98.0,
+            "durationErrorSec": 8.0,
+            "units": [
+                {"unit": "ブラヴァ", "modelledDamage": True, "observedDealt": 8427000.0, "simMeanDealt": 7228000.0, "relErrorPct": -14.2, "inP10P90": True},
+                {"unit": "ヒメリナ・ラリッサ", "modelledDamage": True, "observedDealt": 3075000.0, "simMeanDealt": 5201000.0, "relErrorPct": 69.1, "inP10P90": False},
+                {"unit": "レヴナント", "modelledDamage": True, "observedDealt": 639000.0, "simMeanDealt": 486000.0, "relErrorPct": -24.0, "inP10P90": True},
+            ],
+        }
+        cal_cancel = _evaluate_l2_calibration({"mode": "pvp"}, {"winRate": 0.40}, bt_cancel)
+        cancel_codes = {d.code for d in (cal_cancel.get("_diagItems") or [])}
+        l2_cal_cancel_ok = (
+            cal_cancel.get("status") == "uncalibrated"
+            and cal_cancel.get("calibrated") is False
+            and "L2_CARRY_RESIDUAL_BLOCK" in cancel_codes
+        )
+
+        # Regression 47: Layer A2 kit coverage noise suppression (INFO at WAPE=8% vs BLOCK at WAPE=38%)
+        cov_battle = {
+            "version": "1.7.67", "quest": 9999, "duration": 60.0,
+            "actors": [
+                {
+                    "key": 1, "name": "未知强敌", "team": 2, "kind": "P", "summon": False,
+                    "dealt": 500000, "taken": 500000,
+                    "profile": {
+                        "position": 1, "skills": [
+                            {"id": 99901, "kind": "奥义", "name": "绝对无敌", "desc": "10秒間、味方全体が無敵状態になり、被ダメージ-50%"}
+                        ]
+                    },
+                    "abilities": [
+                        {"slot": 2, "slotName": "特性", "id": 99902, "name": "未知免伤", "desc": "凍結・石化状態の敵からのダメージ軽減", "talents": [{"type": 1061, "p": [50]}]}
+                    ],
+                }
+            ],
+            "skillTimeline": {"rows": [{"unit": "未知强敌", "skill": "绝对无敌", "kind": "奥义", "n": 2, "t": [15.0, 45.0]}]},
+        }
+        cov_tight = audit_kit_coverage(cov_battle, {"status": "ok", "metrics": {"wapePct": 8.0, "maxCarryAbsRelErrPct": 10.0}}, catalog=cat)
+        cov_bad = audit_kit_coverage(cov_battle, {"status": "uncalibrated", "metrics": {"wapePct": 38.0, "maxCarryAbsRelErrPct": 50.0}}, catalog=cat)
+        kit_cov_noise_ok = (
+            len(cov_tight) == 1 and cov_tight[0].severity == "INFO"
+            and len(cov_bad) == 1 and cov_bad[0].severity == "BLOCK"
+        )
+
+        # Regression 48: Layer A5 + Layer C tactical timing guardrail (support removing 時の砂時計 -> CONFIRM_REQUIRED)
+        tac_battle = {
+            "version": "1.7.67", "quest": 9999, "duration": 30.0,
+            "actors": [
+                {
+                    "key": 1, "name": "ネフェスティス", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 10000, "taken": 0,
+                    "profile": {"position": 2, "skills": [{"id": 1, "kind": "自动1", "name": "反転", "desc": "回復反転を付与"}]},
+                    "abilities": [{"slot": 9, "slotName": "神器", "id": 10030, "name": "時の砂時計"}],
+                },
+                {"key": 2, "name": "主力输出", "team": 1, "kind": "P", "summon": False, "dealt": 2000000, "taken": 0, "profile": {"position": 1}, "abilities": []},
+                {"key": 3, "name": "ネフェスティス", "team": 2, "kind": "P", "summon": False, "dealt": 10000, "taken": 0, "profile": {"position": 2}, "abilities": []},
+            ],
+        }
+        tac_opts = [{
+            "unit": "ネフェスティス",
+            "currentLoadout": Loadout(artifacts=[10050, 10030], engravings=[]),
+            "topCandidates": [{"loadout": Loadout(artifacts=[10050, 10050], engravings=[])}],
+        }]
+        tac_diags, tac_map = audit_tactical_intent_guardrail(tac_opts, tac_battle, cat)
+        tac_sum = _summarize_diagnostics(tac_diags)
+        _gate_recommendations(tac_opts, tac_sum, cand_diag_map=tac_map)
+        tac_cand = tac_opts[0]["topCandidates"][0]
+        tactical_guardrail_ok = (
+            tac_sum["overallStatus"] == "CONFIRM_NEEDED"
+            and tac_cand.get("confidence") == "CONFIRM_REQUIRED"
+            and "TACTICAL_TIMING_RISK" in (tac_cand.get("diagnosticCodes") or [])
+            and bool(tac_cand.get("confirmationPrompt"))
+        )
+
+        # Regression 49: Layer A3 calc residual bias & unexplained takenMult step-drop
+        calc_battle = {
+            "version": "1.7.67", "quest": 9999, "duration": 20.0,
+            "actors": [
+                {"key": 1, "name": "我方C", "team": 1, "kind": "P", "summon": False},
+                {"key": 2, "name": "敌方坦", "team": 2, "kind": "P", "summon": False},
+            ],
+            "events": [
+                {"t": float(i), "type": "dmg", "atkKey": 1, "vicKey": 2, "amount": 10000, "nominal": 10000,
+                 "calc": {"effectId": 101, "theory": 12500, "takenMult": 1.0 if i < 6 else 0.6, "fold": []}}
+                for i in range(1, 11)
+            ],
+        }
+        calc_diags = audit_calc_residuals(calc_battle)
+        calc_codes = {d.code for d in calc_diags}
+        calc_audit_ok = ("CALC_FORMULA_BIAS" in calc_codes and "UNEXPLAINED_TAKEN_MULT_DROP" in calc_codes)
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -5795,6 +6676,10 @@ def run_selftest():
             ("ク＝ルヴィ passive 0.60x Freeze/Petrify DR, AS1 5s cleanse/immunity & OS cast pause", kuruvi_kit_ok),
             ("In-battle %HP artifacts dilute additively in PvP 9.0x pool (96.2k -> 116.9k not 134.6k)", additive_hp_pool_ok),
             ("水神クタアト team-wide Water (+10% HP/ATK) aura transfers via non-Water carrier", water_aura_transfer_ok),
+            ("Layer A4: L2 calibration catches canceling carry residual (+69.1% despite +4.9% teamErr)", l2_cal_cancel_ok),
+            ("Layer A2: kit coverage noise suppression (INFO at WAPE=8% vs BLOCK at WAPE=38%)", kit_cov_noise_ok),
+            ("Layer A5+C: tactical timing guardrail flags support removing 時の砂時計 as CONFIRM_REQUIRED", tactical_guardrail_ok),
+            ("Layer A3: calc formula residual bias & unexplained takenMult step-drop detector", calc_audit_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
@@ -5847,6 +6732,7 @@ def main(argv=None):
     ap.add_argument("--out-md", default="", help="Output Markdown report path.")
     ap.add_argument("--out-json", default="", help="Output structured JSON report path.")
     ap.add_argument("--backtest", action="store_true", help="Run L2 backtest-only accuracy check vs observed battle telemetry.")
+    ap.add_argument("--verbose-diag", action="store_true", help="Show INFO-level diagnostic entries in Markdown output.")
     ap.add_argument("--selftest", action="store_true", help="Run offline synthetic self-test.")
     args = ap.parse_args(argv)
 
@@ -5928,7 +6814,7 @@ def main(argv=None):
         force_pve_l2=args.force_pve_l2,
     )
 
-    md_text = render_model_markdown(res, catalog, as_section_9=False)
+    md_text = render_model_markdown(res, catalog, as_section_9=False, verbose_diag=args.verbose_diag)
     json_obj = serialize_model_json(res, catalog)
 
     stem = os.path.splitext(os.path.basename(target_path))[0]
@@ -5968,9 +6854,12 @@ def main(argv=None):
                 f"[WARN] inventory ownedArtifactIds: {inv_s['matchedInCatalog']}/{inv_s['requested']} matched in catalog "
                 "but 0 in candidate pool; falling back to current artifacts + engraving/mutate search."
             )
+    diag_cli = res.get("diagnostics") or {}
+    dc = diag_cli.get("counts") or {}
+    diag_s = f" diag={diag_cli.get('overallStatus', 'TRUSTED')}({dc.get('BLOCK', 0)}B/{dc.get('WARN', 0)}W)" if diag_cli else ""
     print(
         f"MODEL OK: quest={res['quest']} mode={res['environment']['mode']} units={len(res['optimizations'])} "
-        f"runs={args.runs}{wr_s} elapsed={res['elapsedSec']:.2f}s"
+        f"runs={args.runs}{wr_s}{diag_s} elapsed={res['elapsedSec']:.2f}s"
     )
     print(f"  source : {target_path}")
     print(f"  md     : {out_md}")
