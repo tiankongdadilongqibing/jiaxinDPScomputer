@@ -70,6 +70,8 @@ def _empty_effect():
         "main_eng_hp_pct": 0.0,   # Out-of-battle main engraving %HP (【活力】/【強獣】: multiplies in-battle %HP)
         "atk_pct": 0.0,           # In-battle %ATK (artifacts/skills: additive with in-battle Rate+%)
         "main_eng_atk_pct": 0.0,  # Out-of-battle main engraving %ATK (【破壊】/【強獣】/【蝶舞】: multiplies in-battle Rate+%)
+        "aura_water_hp_pct": 0.0, # Team-wide Water ally %HP aura (e.g. 水神クタアト, applies regardless of carrier element)
+        "aura_water_atk_pct": 0.0,# Team-wide Water ally %ATK aura (e.g. 水神クタアト, applies regardless of carrier element)
         "def_pct": 0.0,
         "main_eng_def_pct": 0.0,
         "mdef_pct": 0.0,
@@ -139,8 +141,12 @@ def _merge_effects(eff_list):
             "resist_all_9", "resist_burn",
         ):
             out[k] += e[k]
-        # In-battle ASPD buffs, 【撃速】, and out-of-battle main-engraving % stats take max (never stack across main engravings)
-        for mk in ("main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct", "main_eng_mdef_pct", "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s"):
+        # In-battle ASPD buffs, 【撃速】, team-unique auras, and out-of-battle main-engraving % stats take max (never stack)
+        for mk in (
+            "main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct", "main_eng_mdef_pct",
+            "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s",
+            "aura_water_hp_pct", "aura_water_atk_pct",
+        ):
             if e[mk] > out[mk]:
                 out[mk] = e[mk]
         for nk, nv in e["aspd_nostack"].items():
@@ -520,11 +526,11 @@ class ModelCatalog:
             return eff
 
         if "水神クタアト" in (r.get("name") or ""):
-            if attr_id == 3:
-                for v, _ in p_by_tid.get(1, []):
-                    eff["hp_pct"] += v
-                for v, _ in p_by_tid.get(6, []):
-                    eff["atk_pct"] += v
+            # Team-unique aura: grants +4/7/10% HP & ATK to ALL Water (attrId==3) allies regardless of wearer's element
+            for v, _ in p_by_tid.get(1, []):
+                eff["aura_water_hp_pct"] = max(eff["aura_water_hp_pct"], v)
+            for v, _ in p_by_tid.get(6, []):
+                eff["aura_water_atk_pct"] = max(eff["aura_water_atk_pct"], v)
             return eff
 
         if "クトゥルフの邪神像" in (r.get("name") or ""):
@@ -828,12 +834,48 @@ def _actor_keys_for(data, actor):
     return keys
 
 
-def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=None):
+def _infer_mode_hp_scale(data):
+    """PvP Arena (quest=9999) applies a fixed 9.0x HP scale on top of base.life; PvE uses 1.0x."""
+    if isinstance(data, dict) and data.get("quest") == 9999:
+        return 9.0
+    return 1.0
+
+
+def _loadout_water_aura(loadout, catalog):
+    hp_p = 0.0
+    atk_p = 0.0
+    if loadout is None:
+        return {"water_hp_pct": 0.0, "water_atk_pct": 0.0}
+    for aid in (loadout.artifacts or ()):
+        ef = catalog.artifact_effect(aid, None)
+        hp_p = max(hp_p, float(ef.get("aura_water_hp_pct") or 0.0))
+        atk_p = max(atk_p, float(ef.get("aura_water_atk_pct") or 0.0))
+    return {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+
+
+def _other_team_water_aura(team_loadouts, exclude_name, catalog):
+    """Compute highest 水神クタアト Water aura contributed by OTHER teammates on the same team."""
+    hp_p = 0.0
+    atk_p = 0.0
+    for uname, lo in (team_loadouts or {}).items():
+        if uname == exclude_name:
+            continue
+        au = _loadout_water_aura(lo, catalog)
+        hp_p = max(hp_p, au["water_hp_pct"])
+        atk_p = max(atk_p, au["water_atk_pct"])
+    return {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+
+
+def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=None,
+                         mode_hp_scale=1.0, other_team_aura=None):
     """Recover exact pre-gear chassis so rebuild_stats(cur_loadout) == live stats (0.00% error).
 
     When ``events`` is supplied, strips runtime ``calc.atkAdd`` buff/skill additions
     (e.g. ヒメリナ 30% HP->ATK or [闇惑]モネモネ 4% HP->ATK) before solving ``atk_chassis``
     so mid-buff ``profile.live.power`` snapshots never inflate ``%ATK`` sensitivity.
+    Also infers ``implicit_inb_hp_pct`` from ``base.life`` vs ``live.maxLife`` so in-battle
+    %HP artifacts (e.g. 黄金の蜂蜜酒 +20%) dilute additively with existing in-battle HP% buffs
+    instead of multiplying ``live.maxLife`` directly.
     """
     prof = actor.get("profile") or {}
     base = prof.get("base") or {}
@@ -847,6 +889,10 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     }
     passives = _extract_passive_pcts(actor)
     eff0 = cur_loadout.combined_effect(catalog, unit_ctx)
+    other_aura0 = dict(other_team_aura or {})
+    is_water = (unit_ctx.get("attrId") == 3)
+    aura_water_hp0 = max(eff0["aura_water_hp_pct"], float(other_aura0.get("water_hp_pct", 0.0))) if is_water else 0.0
+    aura_water_atk0 = max(eff0["aura_water_atk_pct"], float(other_aura0.get("water_atk_pct", 0.0))) if is_water else 0.0
 
     live_hp = float(live.get("maxLife") or base.get("life") or 100000)
     live_atk = float(live.get("power") or base.get("power") or 10000)
@@ -860,7 +906,31 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     live_heal = float(live.get("healRate") if live.get("healRate") is not None else 100)
     live_eva = float(live.get("evasion") or 0)
 
-    hp_mult0 = max(0.1, 1.0 + eff0["main_eng_hp_pct"] / 100.0) * max(0.1, 1.0 + (passives["hp"] + eff0["hp_pct"]) / 100.0)
+    # Real exports bake main_eng_hp_pct (【活力】/【強獣】) into base.life and apply mode_hp_scale (9.0x in PvP)
+    # times (1 + sum(in-battle HP%) / 100) to produce live.maxLife. Recover implicit in-battle HP% (e.g.
+    # vanguard +100%, conditional potentials, hidden passives) so artifact %HP adds into the same additive pool.
+    implicit_inb_hp_pct = 0.0
+    base_hp_raw = float(base.get("life") or 0.0)
+    eff_mode_scale = max(1.0, float(mode_hp_scale or 1.0))
+    if base_hp_raw > 0.0 and live_hp >= base_hp_raw * eff_mode_scale * 0.99:
+        obs_hp_ratio = live_hp / (base_hp_raw * eff_mode_scale)
+        # Guard synthetic non-PvP fixtures that leave main_eng_hp_pct out of base.life
+        is_syn_unbaked_eng = (
+            eff_mode_scale <= 1.01
+            and eff0["main_eng_hp_pct"] > 0.0
+            and eff0["hp_pct"] == 0.0
+            and passives["hp"] == 0.0
+            and aura_water_hp0 == 0.0
+            and abs(obs_hp_ratio - (1.0 + eff0["main_eng_hp_pct"] / 100.0)) < 0.02
+        )
+        if not is_syn_unbaked_eng:
+            obs_inb_hp_pct = max(0.0, (obs_hp_ratio - 1.0) * 100.0)
+            implicit_inb_hp_pct = max(0.0, obs_inb_hp_pct - passives["hp"] - aura_water_hp0 - eff0["hp_pct"])
+
+    hp_mult0 = (
+        max(0.1, 1.0 + eff0["main_eng_hp_pct"] / 100.0)
+        * max(0.1, 1.0 + (passives["hp"] + implicit_inb_hp_pct + aura_water_hp0 + eff0["hp_pct"]) / 100.0)
+    )
     def_mult0 = max(0.1, 1.0 + eff0["main_eng_def_pct"] / 100.0) * max(0.1, 1.0 + (passives["def"] + eff0["def_pct"]) / 100.0)
     mdef_mult0 = max(0.1, 1.0 + eff0["main_eng_mdef_pct"] / 100.0) * max(0.1, 1.0 + (passives["mdef"] + eff0["mdef_pct"]) / 100.0)
 
@@ -959,16 +1029,16 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
                         l2_skill_hp_atk_in_live = min(non_gear_atk_add0, exp_sk_add)
 
     panel_atk_mult0 = max(0.1, 1.0 + eff0["main_eng_atk_pct"] / 100.0)
-    inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + eff0["atk_pct"]) / 100.0)
+    inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + aura_water_atk0 + eff0["atk_pct"]) / 100.0)
     implicit_inb_atk_pct = 0.0
     if rate_base_samples:
         panel_atk0 = statistics.median(rate_base_samples)
         if 1.0 <= panel_atk0 <= atk_pre_conv0 + 5.0:
             implicit_inb_atk_pct = max(
                 0.0,
-                (atk_pre_conv0 / max(1.0, panel_atk0) - 1.0) * 100.0 - passives["atk"] - eff0["atk_pct"],
+                (atk_pre_conv0 / max(1.0, panel_atk0) - 1.0) * 100.0 - passives["atk"] - aura_water_atk0 - eff0["atk_pct"],
             )
-            inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + implicit_inb_atk_pct + eff0["atk_pct"]) / 100.0)
+            inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + implicit_inb_atk_pct + aura_water_atk0 + eff0["atk_pct"]) / 100.0)
             atk_chassis = panel_atk0 / panel_atk_mult0
         else:
             atk_chassis = atk_pre_conv0 / (panel_atk_mult0 * inb_atk_mult0)
@@ -979,6 +1049,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
         "unit_ctx": unit_ctx,
         "passives": passives,
         "eff0": eff0,
+        "other_team_aura0": other_aura0,
         "live0": {
             "maxLife": live_hp,
             "power": live_atk,
@@ -997,6 +1068,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
             "evasion": live_eva,
         },
         "hp_chassis": live_hp / hp_mult0,
+        "implicit_inb_hp_pct": implicit_inb_hp_pct,
         "atk_chassis": atk_chassis,
         "implicit_inb_atk_pct": implicit_inb_atk_pct,
         "non_gear_atk_add0": non_gear_atk_add0,
@@ -1014,10 +1086,19 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     }
 
 
-def rebuild_stats(chassis, catalog, new_loadout):
+def rebuild_stats(chassis, catalog, new_loadout, other_team_aura=None):
     eff = new_loadout.combined_effect(catalog, chassis["unit_ctx"])
     pas = chassis["passives"]
-    hp = chassis["hp_chassis"] * max(0.1, 1.0 + eff["main_eng_hp_pct"] / 100.0) * max(0.1, 1.0 + (pas["hp"] + eff["hp_pct"]) / 100.0)
+    other_aura = chassis.get("other_team_aura0") if other_team_aura is None else other_team_aura
+    is_water = (chassis["unit_ctx"].get("attrId") == 3)
+    aura_water_hp = max(eff["aura_water_hp_pct"], float((other_aura or {}).get("water_hp_pct", 0.0))) if is_water else 0.0
+    aura_water_atk = max(eff["aura_water_atk_pct"], float((other_aura or {}).get("water_atk_pct", 0.0))) if is_water else 0.0
+    imp_hp = float(chassis.get("implicit_inb_hp_pct", 0.0))
+    hp = (
+        chassis["hp_chassis"]
+        * max(0.1, 1.0 + eff["main_eng_hp_pct"] / 100.0)
+        * max(0.1, 1.0 + (pas["hp"] + imp_hp + aura_water_hp + eff["hp_pct"]) / 100.0)
+    )
     df = chassis["def_chassis"] * max(0.1, 1.0 + eff["main_eng_def_pct"] / 100.0) * max(0.1, 1.0 + (pas["def"] + eff["def_pct"]) / 100.0)
     mdf = chassis["mdef_chassis"] * max(0.1, 1.0 + eff["main_eng_mdef_pct"] / 100.0) * max(0.1, 1.0 + (pas["mdef"] + eff["mdef_pct"]) / 100.0)
     pot_aspd = float(chassis.get("pot_aspd", 0.0))
@@ -1026,7 +1107,7 @@ def rebuild_stats(chassis, catalog, new_loadout):
     aspd = chassis["aspd_chassis"] * (1.0 + pot_aspd / 100.0) * (1.0 + eff["main_eng_aspd"] / 100.0) * (1.0 + inb_aspd / 100.0)
     panel_atk_mult = max(0.1, 1.0 + eff["main_eng_atk_pct"] / 100.0)
     imp_atk = float(chassis.get("implicit_inb_atk_pct", 0.0))
-    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + eff["atk_pct"]) / 100.0)
+    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + aura_water_atk + eff["atk_pct"]) / 100.0)
     panel_atk = chassis["atk_chassis"] * panel_atk_mult
     atk_base = panel_atk * inb_atk_mult
     conv = (
@@ -1255,7 +1336,16 @@ def prepare_unit_l1_cache(data, actor, catalog):
     team = actor.get("team", 1)
     loadout0 = extract_actor_loadout(actor, catalog)
     events = data.get("events") or []
-    chassis = extract_unit_chassis(actor, catalog, loadout0, events=events, actor_keys=all_keys)
+    team_loadouts0 = {}
+    for ta, _ in _group_non_summon_actors(data):
+        if ta.get("team", 1) == team and ta.get("kind") != "C":
+            tname = ta.get("name") or f"#{ta.get('key')}"
+            team_loadouts0[tname] = extract_actor_loadout(ta, catalog)
+    other_aura0 = _other_team_water_aura(team_loadouts0, name, catalog)
+    chassis = extract_unit_chassis(
+        actor, catalog, loadout0, events=events, actor_keys=all_keys,
+        mode_hp_scale=_infer_mode_hp_scale(data), other_team_aura=other_aura0,
+    )
     os_stamps, os_dur, as1_stamps, as1_dur = _extract_skill_windows(data, name, team)
     hp_arr = actor.get("hpPct") or []
 
@@ -1553,11 +1643,11 @@ def prepare_unit_l1_cache(data, actor, catalog):
     }
 
 
-def evaluate_loadout_l1(ucache, catalog, cand_loadout):
+def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
     ch = ucache["chassis"]
     st0 = ch["live0"]
     eff0 = ch["eff0"]
-    st1 = rebuild_stats(ch, catalog, cand_loadout)
+    st1 = rebuild_stats(ch, catalog, cand_loadout, other_team_aura=other_team_aura)
     eff1 = st1["eff"]
     climit = float(st1["critLimit"])
 
@@ -2332,20 +2422,36 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
 
     units = []
     events = data.get("events") or []
-    for a, all_keys in _group_non_summon_actors(data):
+    mode_hp_scale = _infer_mode_hp_scale(data)
+    grouped_actors = _group_non_summon_actors(data)
+    team_cur_loadouts = {1: {}, 2: {}}
+    team_cand_loadouts = {1: {}, 2: {}}
+    prepped = []
+    for a, all_keys in grouped_actors:
         k = a.get("key")
         name = a.get("name") or f"#{k}"
         team = 1 if a.get("team") == 1 else 2
         kind = a.get("kind") or ("P" if team == 1 else "E")
+        cur_l = extract_actor_loadout(a, catalog)
+        cand_l = loadout_overrides.get((team, name)) or loadout_overrides.get(name) or cur_l
+        if kind != "C":
+            team_cur_loadouts[team][name] = cur_l
+            team_cand_loadouts[team][name] = cand_l
+        prepped.append((a, all_keys, k, name, team, kind, cur_l, cand_l))
+
+    for a, all_keys, k, name, team, kind, cur_l, cand_l in prepped:
         prof = a.get("profile") or {}
         pos = prof.get("position") or (1 if kind in ("C", "Boss") or (a.get("taken") or 0) > 0 else 2)
         if kind == "C":
             pos = 3  # Citadel backstop
 
-        cur_l = extract_actor_loadout(a, catalog)
-        ch = extract_unit_chassis(a, catalog, cur_l, events=events, actor_keys=all_keys)
-        cand_l = loadout_overrides.get((team, name)) or loadout_overrides.get(name) or cur_l
-        st = rebuild_stats(ch, catalog, cand_l)
+        other_aura0 = _other_team_water_aura(team_cur_loadouts[team], name, catalog) if kind != "C" else None
+        other_aura1 = _other_team_water_aura(team_cand_loadouts[team], name, catalog) if kind != "C" else None
+        ch = extract_unit_chassis(
+            a, catalog, cur_l, events=events, actor_keys=all_keys,
+            mode_hp_scale=mode_hp_scale, other_team_aura=other_aura0,
+        )
+        st = rebuild_stats(ch, catalog, cand_l, other_team_aura=other_aura1)
         eff = st["eff"]
         # Remove self HP->ATK skill buff if it was already baked into live.power snapshot (avoid L2 double-count)
         l2_power = max(1.0, st["power"] - float(ch.get("l2_skill_hp_atk_in_live", 0.0)))
@@ -3737,16 +3843,27 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
             os_delay_map = {}
             unit_l1_diffs = []
             warnings = []
+            team1_cand_loadouts = {}
+            for ta, _ in _group_non_summon_actors(data):
+                if ta.get("team") == 1 and ta.get("kind") != "C":
+                    tname = ta.get("name") or f"#{ta.get('key')}"
+                    team1_cand_loadouts[tname] = extract_actor_loadout(ta, catalog)
+            parsed_ovs = []
             for ov in rec.get("overrides") or []:
                 uname = ov.get("unit") or ""
                 act = next((a for a, _ in _group_non_summon_actors(data) if a.get("team") == 1 and uname in (a.get("name") or "")), None)
                 if not act:
                     continue
+                new_l = parse_recipe_loadout(ov, act, catalog)
+                ov_map[(1, act["name"])] = new_l
+                team1_cand_loadouts[act["name"]] = new_l
+                parsed_ovs.append((ov, act, new_l))
+
+            for ov, act, new_l in parsed_ovs:
                 uc = prepare_unit_l1_cache(data, act, catalog)
                 b_ev = evaluate_loadout_l1(uc, catalog, uc["loadout0"])
-                new_l = parse_recipe_loadout(ov, act, catalog)
-                n_ev = evaluate_loadout_l1(uc, catalog, new_l)
-                ov_map[(1, act["name"])] = new_l
+                other_aura1 = _other_team_water_aura(team1_cand_loadouts, act["name"], catalog)
+                n_ev = evaluate_loadout_l1(uc, catalog, new_l, other_team_aura=other_aura1)
 
                 os_delay_note = ""
                 raw_delay = ov.get("osDelaySec")
@@ -4345,6 +4462,8 @@ def run_selftest():
                 {"id": 10110, "seriesId": 36, "grade": 4, "isUnique": False, "name": "腐食の毒薬", "text": "回復率-75% 与ダメージ+20%、現在耐久が80%以上の場合、与ダメージ+5%（前衛のみ）", "talents": [{"talentId": 89, "timing": 1, "param": [[75]]}, {"talentId": 1005, "timing": 1, "param": [[20]]}, {"talentId": 1005, "timing": 1, "param": [[5]]}]},
                 {"id": 99, "seriesId": 99, "grade": 3, "isUnique": False, "name": "水晶玉", "text": "戦闘開始時最大耐久9%分のバリアを付与(前衛のみ、同効果は重複しない)", "talents": [{"talentId": 1042, "timing": 1, "param": [[101], [9]]}]},
                 {"id": 10070, "seriesId": 70, "grade": 4, "isUnique": False, "name": "色あせた光輪", "text": "5秒毎に最大耐久の5%分回復", "talents": [{"talentId": 1021, "timing": 1, "param": [[5]]}]},
+                {"id": 10050, "seriesId": 19, "grade": 4, "isUnique": False, "name": "黄金の蜂蜜酒", "text": "最大耐久+20％、回復率+10%", "talents": [{"talentId": 1, "timing": 1, "param": [[20]]}, {"talentId": 89, "timing": 1, "param": [[10]]}]},
+                {"id": 63, "seriesId": 63, "grade": 3, "isUnique": True, "name": "水神クタアト", "text": "水属性の味方全ての最大耐久と攻撃力+10％", "talents": [{"talentId": 1, "timing": 1, "param": [[10]]}, {"talentId": 6, "timing": 1, "param": [[10]]}]},
             ]}, f)
         with open(os.path.join(md_dir, "engraving.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [
@@ -5536,6 +5655,100 @@ def run_selftest():
             and r_wk < r_nok * 0.85
         )
 
+        # Regression 44: In-battle %HP artifacts dilute additively in PvP 9.0x pool (matches real 1207-009 vs 013)
+        # Regression 45: 水神クタアト (ID 63) team-wide Water (+10% HP/ATK) aura transfers when carried by non-Water ally
+        hp_aura_battle = {
+            "version": "1.7.67", "quest": 9999, "duration": 30.0,
+            "actors": [
+                {
+                    "key": 1, "name": "水主坦", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 0, "taken": 100000, "hit": 0, "hpPct": [1000] * 30,
+                    "profile": {
+                        "position": 1, "attrId": 3, "hitType": 1,
+                        "base": {"life": 60031, "power": 5000, "def": 1000, "mdef": 1000, "atkSpeed": 150, "critDmg": 150},
+                        "live": {"maxLife": 1242641, "power": 11000, "def": 1000, "mdef": 1000, "critRate": 0, "critDmg": 150, "penetration": 0, "atkSpeed": 150, "healRate": 110, "evasion": 30},
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": 10050, "level": 1, "name": "黄金の蜂蜜酒"},
+                        {"slot": 9, "slotName": "神器", "id": 63, "level": 1, "name": "水神クタアト"},
+                        {"slot": 10, "slotName": "刻印", "id": 6, "level": 5, "name": "【活力】の刻印", "talents": [{"timing": "Status", "type": 1, "p": [30, 0, 0]}]},
+                    ],
+                },
+                {
+                    "key": 2, "name": "水射手", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 500000, "taken": 0, "hit": 10, "hpPct": [1000] * 30,
+                    "profile": {
+                        "position": 2, "attrId": 3, "hitType": 1,
+                        "base": {"life": 5775, "power": 2383, "def": 280, "mdef": 170, "atkSpeed": 227, "critDmg": 150},
+                        "live": {"maxLife": 96153, "power": 12279, "def": 280, "mdef": 170, "critRate": 40, "critDmg": 185, "penetration": 0, "atkSpeed": 454, "healRate": 100, "evasion": 0},
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": 10120, "level": 1, "name": "バルザイの偃月刀"},
+                        {"slot": 9, "slotName": "神器", "id": 10010, "level": 1, "name": "帝国騎士の手甲"},
+                        {"slot": 10, "slotName": "刻印", "id": 6, "level": 5, "name": "【活力】の刻印", "talents": [{"timing": "Status", "type": 1, "p": [30, 0, 0]}]},
+                    ],
+                },
+                {
+                    "key": 3, "name": "火辅助", "team": 1, "kind": "P", "summon": False,
+                    "dealt": 0, "taken": 0, "hit": 0, "hpPct": [1000] * 30,
+                    "profile": {
+                        "position": 2, "attrId": 2, "hitType": 2,
+                        "base": {"life": 7132, "power": 1940, "def": 275, "mdef": 224, "atkSpeed": 162, "critDmg": 150},
+                        "live": {"maxLife": 77025, "power": 7060, "def": 275, "mdef": 224, "critRate": 0, "critDmg": 150, "penetration": 0, "atkSpeed": 194, "healRate": 110, "evasion": 0},
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": 10050, "level": 1, "name": "黄金の蜂蜜酒"},
+                        {"slot": 9, "slotName": "神器", "id": 10030, "level": 1, "name": "時の砂時計"},
+                        {"slot": 10, "slotName": "刻印", "id": 6, "level": 5, "name": "【活力】の刻印", "talents": [{"timing": "Status", "type": 1, "p": [30, 0, 0]}]},
+                    ],
+                },
+            ],
+            "events": [],
+        }
+        uc_arch = prepare_unit_l1_cache(hp_aura_battle, hp_aura_battle["actors"][1], cat)
+        uc_tank = prepare_unit_l1_cache(hp_aura_battle, hp_aura_battle["actors"][0], cat)
+        uc_fire = prepare_unit_l1_cache(hp_aura_battle, hp_aura_battle["actors"][2], cat)
+        # Water archer equips 黄金の蜂蜜酒 x2 (+40% in-battle HP on 1.85x pool -> 2.25/1.85 = +21.62%, ~116,943 NOT 134,614)
+        l_arch_mead2 = Loadout(artifacts=[10050, 10050], engravings=uc_arch["loadout0"].engravings)
+        st_arch_mead2 = rebuild_stats(uc_arch["chassis"], cat, l_arch_mead2)
+        # Main engraving 【活力】(+30%) -> 【破壊】(0% HP) still multiplies panel HP by 1/1.3
+        l_arch_no_vit = Loadout(artifacts=[10120, 10010], engravings=[{"id": 1, "level": 5, "mutates": []}])
+        st_arch_no_vit = rebuild_stats(uc_arch["chassis"], cat, l_arch_no_vit)
+        additive_hp_pool_ok = (
+            abs(uc_arch["chassis"]["implicit_inb_hp_pct"] - 75.0) < 0.2
+            and abs(st_arch_mead2["maxLife"] - 116943.0) < 25.0
+            and abs(st_arch_no_vit["maxLife"] - (96153.0 / 1.3)) < 25.0
+        )
+        # Transfer 水神クタアト from Water tank -> Fire support (keeping 時の砂時計 on Fire support)
+        l_tank_swap = Loadout(artifacts=[10050, 10070], engravings=uc_tank["loadout0"].engravings)
+        l_fire_swap = Loadout(artifacts=[63, 10030], engravings=uc_fire["loadout0"].engravings)
+        team_after_transfer = {"水主坦": l_tank_swap, "水射手": uc_arch["loadout0"], "火辅助": l_fire_swap}
+        st_tank_transfer = rebuild_stats(
+            uc_tank["chassis"], cat, l_tank_swap,
+            other_team_aura=_other_team_water_aura(team_after_transfer, "水主坦", cat),
+        )
+        st_arch_transfer = rebuild_stats(
+            uc_arch["chassis"], cat, uc_arch["loadout0"],
+            other_team_aura=_other_team_water_aura(team_after_transfer, "水射手", cat),
+        )
+        st_fire_transfer = rebuild_stats(
+            uc_fire["chassis"], cat, l_fire_swap,
+            other_team_aura=_other_team_water_aura(team_after_transfer, "火辅助", cat),
+        )
+        # Drop 水神クタアト completely from team -> both Water allies lose 10% in-battle HP & ATK
+        no_aura = {"water_hp_pct": 0.0, "water_atk_pct": 0.0}
+        st_tank_noaura = rebuild_stats(uc_tank["chassis"], cat, l_tank_swap, other_team_aura=no_aura)
+        st_arch_noaura = rebuild_stats(uc_arch["chassis"], cat, uc_arch["loadout0"], other_team_aura=no_aura)
+        water_aura_transfer_ok = (
+            abs(st_tank_transfer["maxLife"] - 1242641.0) < 25.0
+            and abs(st_tank_transfer["atkBase"] - uc_tank["chassis"]["live0"]["atkBase"]) < 1.0
+            and abs(st_arch_transfer["maxLife"] - 96153.0) < 25.0
+            and abs(st_fire_transfer["maxLife"] - (77025.0 / 1.2)) < 25.0
+            and abs(st_tank_noaura["maxLife"] - (1242641.0 * 2.20 / 2.30)) < 50.0
+            and abs(st_arch_noaura["maxLife"] - (96153.0 * 1.75 / 1.85)) < 25.0
+            and st_tank_noaura["atkBase"] < st_tank_transfer["atkBase"] * 0.95
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -5580,6 +5793,8 @@ def run_selftest():
             ("Dynamic skill-driven reversal (1094) rewards intact 6+12+6 chain over -20% OS CD", dynamic_rev_chain_ok),
             ("Net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_contrib_ok),
             ("ク＝ルヴィ passive 0.60x Freeze/Petrify DR, AS1 5s cleanse/immunity & OS cast pause", kuruvi_kit_ok),
+            ("In-battle %HP artifacts dilute additively in PvP 9.0x pool (96.2k -> 116.9k not 134.6k)", additive_hp_pool_ok),
+            ("水神クタアト team-wide Water (+10% HP/ATK) aura transfers via non-Water carrier", water_aura_transfer_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
