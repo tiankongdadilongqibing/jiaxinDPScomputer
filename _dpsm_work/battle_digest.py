@@ -1041,14 +1041,27 @@ def _detect_dead_talents(actor, master):
             ab_txt = master.ability_text(slot_name, ab_id, ab.get("level", 0), ab_obj=ab)[:90]
             if ab_txt == str(ab_name).strip():
                 ab_txt = ""
+            cond_set = sorted(set(zero_conds))[:3]
+            sv_a = actor.get("survival") or {}
+            a_deaths = int(sv_a.get("deathCount") or (1 if sv_a.get("dead") else 0))
+            a_min_hp = sv_a.get("minHpPct")
+            safety_note = ""
+            if cond_set and all(c == "Dead" for c in cond_set) and a_deaths == 0:
+                safety_note = "保底生存词条(本场0退场，若已有即复活先拦住归0则不会走到退场回归；非必洗废词条)"
+            elif cond_set and all(c.startswith("HpRate(") for c in cond_set) and a_min_hp is not None:
+                m_thr = re.search(r"HpRate\((\d+)\)", cond_set[0])
+                if m_thr and float(a_min_hp) > float(m_thr.group(1)):
+                    safety_note = f"保底生存词条(本场最低血{float(a_min_hp):.0f}%未触及≤{m_thr.group(1)}%阈值；非必洗废词条)"
             dead.append({
                 "slot": slot_name,
                 "name": ab_name,
                 "id": ab_id,
                 "level": ab.get("level", 0),
                 "isMutate": is_eng_mut,
-                "conds": sorted(set(zero_conds))[:3],
+                "conds": cond_set,
                 "text": ab_txt,
+                "isSafetyNet": bool(safety_note),
+                "safetyNote": safety_note,
             })
     return dead
 
@@ -1203,8 +1216,9 @@ def analyze_single(path, data, master):
             flags.append(f"友伤/反转({_fmt_num(a.get('friendly'))})")
 
         dead_talents = _detect_dead_talents(a, master)
-        if dead_talents:
-            flags.append(f"0触发词条×{len(dead_talents)}")
+        non_safety_dead = [dt for dt in dead_talents if not dt.get("isSafetyNet")]
+        if non_safety_dead:
+            flags.append(f"0触发词条×{len(non_safety_dead)}")
 
         ally_rows.append({
             "key": k,
@@ -1852,7 +1866,10 @@ def render_digest_markdown(primary, waves, master, baseline=None):
                 lv_tag = "[变异]" if dt.get("isMutate") else f"(Lv{dt['level']})"
                 cond_s = f" 条件[{','.join(dt['conds'])}]" if dt["conds"] else ""
                 desc_s = f" — {dt['text']}" if dt["text"] else ""
-                lines.append(f"  - [0触发告警] `{dt['slot']}` **{dt['name']}**{lv_tag}{cond_s}{desc_s}")
+                if dt.get("isSafetyNet"):
+                    lines.append(f"  - [本场未触发·保底词条] `{dt['slot']}` **{dt['name']}**{lv_tag}{cond_s} — {dt['safetyNote']}")
+                else:
+                    lines.append(f"  - [0触发告警] `{dt['slot']}` **{dt['name']}**{lv_tag}{cond_s}{desc_s}")
     if not any_dead:
         lines.append("- 未检出触发型神器/刻印/专武/潜在 0 触发告警。")
     lines.append("")
@@ -2544,6 +2561,24 @@ def run_selftest():
             and "敌方护盾观测" in md_ctr
         )
 
+        # 27. Safety-net Dead / HpRate(20) on 0-death high-HP ally labeled [本场未触发·保底词条] (not [0触发告警])
+        sn_doc = json.loads(json.dumps(ctr_doc))
+        sn_doc["actors"][0]["survival"] = {"minHpPct": 95.0, "endHpPct": 100.0, "dead": False, "deathCount": 0}
+        sn_doc["actors"][0]["abilities"] = [
+            {"slot": 10, "slotName": "刻印", "id": 21, "level": 1, "name": "初回復帰時間が50%短縮（前衛のみ）",
+             "talents": [{"i": 0, "type": 1042, "timing": "Dead", "p": [50, 0, 0], "cond": "Dead"}]},
+            {"slot": 10, "slotName": "刻印", "id": 5, "level": 1, "name": "現在耐久が20%以下の場合、被ダメージ-40%（前衛のみ）",
+             "talents": [{"i": 0, "type": 1006, "timing": "Block", "p": [40, 0, 0], "cond": "HpRate(20)"}]},
+        ]
+        sn_doc["actors"][0]["talents"] = []
+        a_sn = analyze_single(p_cur, sn_doc, master)
+        md_sn = render_digest_markdown(a_sn, [a_sn], master)
+        safety_net_ok = (
+            "[本场未触发·保底词条]" in md_sn
+            and "[0触发告警]" not in md_sn
+            and "0触发词条×" not in md_sn
+        )
+
         checks = [
             ("quest resolved from master", "ショゴス討伐" in md_base and "推荐属性:水" in md_base),
             ("dead talent flagged on base", "[0触发告警]" in md_base and "凍結の聖杯" in md_base),
@@ -2571,6 +2606,7 @@ def run_selftest():
             ("GiveTalent block debuff not false-flagged as dead talent", "ブロックしている敵の被ダメージ+10%（前衛のみ）**[变异] 条件[GiveTalent" not in md_base),
             ("net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_digest_ok),
             ("enemy ク＝ルヴィ -40% freeze DR counter zeroes fake freeze gap-loss & renders enemyShieldTrace", enemy_frz_counter_ok),
+            ("safety-net Dead/HpRate(20) on 0-death high-HP ally labeled [本场未触发·保底词条]", safety_net_ok),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:

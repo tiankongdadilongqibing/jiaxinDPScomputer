@@ -202,7 +202,7 @@ def gate_recommendations(
             rec_diags = [_to_item_dict(d) for d in (cand_diag_map.get((uname, idx)) or [])]
             rec_codes = [str(d.get("code") or "") for d in rec_diags]
             has_tactical_or_aura = any(
-                c in ("TACTICAL_TIMING_RISK", "TEAM_AURA_REMOVAL_RISK") for c in rec_codes
+                c in ("TACTICAL_TIMING_RISK", "TEAM_AURA_REMOVAL_RISK", "EVASION_SHIELD_CC_RISK") for c in rec_codes
             )
             has_l2 = ("l2WinRate" in cand)
             codes: list[str] = []

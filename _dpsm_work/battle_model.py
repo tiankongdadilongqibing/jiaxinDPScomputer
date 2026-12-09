@@ -27,6 +27,7 @@ USAGE:
 """
 
 import argparse
+import bisect
 import collections
 import copy
 import glob
@@ -88,6 +89,7 @@ def _empty_effect():
         "move_pct": 0.0,
         "crit_rate": 0.0,
         "crit_dmg": 0.0,
+        "oncrit_1s_cdmg": 0.0,    # Dynamic 1s on-crit critDmg proc (e.g. バルザイの偃月刀 id=10120: +5% for 1s after crit)
         "pen": 0.0,
         "heal_rate": 0.0,
         "evasion": 0.0,
@@ -150,7 +152,7 @@ def _merge_effects(eff_list):
         for mk in (
             "main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct", "main_eng_mdef_pct",
             "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s",
-            "aura_water_hp_pct", "aura_water_atk_pct",
+            "aura_water_hp_pct", "aura_water_atk_pct", "oncrit_1s_cdmg",
         ):
             if e[mk] > out[mk]:
                 out[mk] = e[mk]
@@ -527,7 +529,7 @@ class ModelCatalog:
             if cvals:
                 eff["crit_dmg"] += cvals[0]
                 if len(cvals) > 1:
-                    eff["crit_dmg"] += cvals[1] * 0.5  # 1s on-crit proc average uptime
+                    eff["oncrit_1s_cdmg"] = max(eff["oncrit_1s_cdmg"], cvals[1])
             return eff
 
         if "水神クタアト" in (r.get("name") or ""):
@@ -1605,6 +1607,33 @@ def prepare_unit_l1_cache(data, actor, catalog):
         if is_normal_cadence:
             normal_hit_samples.append(rec)
 
+    # Precompute exact number of prior hits from this unit in the preceding 1.0s window for each hit
+    # (drives exact renewal-process uptime of バルザイの偃月刀 1s +5% on-crit critDmg bonus).
+    out_ts_sorted = sorted(float(h["t"]) for h in out_hits)
+    for h in out_hits:
+        th = float(h["t"])
+        lo_i = bisect.bisect_left(out_ts_sorted, th - 1.0)
+        hi_i = bisect.bisect_left(out_ts_sorted, th)
+        h["prev1sHits"] = min(8, max(0, hi_i - lo_i))
+    mean_prev_1s = (sum(h["prev1sHits"] for h in out_hits) / len(out_hits)) if out_hits else 0.0
+
+    # Extract real-battle shieldTrace & survival observations for tactical evasion/reforge ROI guardrails
+    sh_abs = 0.0
+    sh_peak = 0.0
+    sh_last = 0.0
+    sh_breaks = 0
+    st_blk = data.get("shieldTrace") if team == 1 else data.get("enemyShieldTrace")
+    if isinstance(st_blk, dict):
+        for su_t in (st_blk.get("units") or []):
+            if (su_t.get("key") in all_keys) or (su_t.get("name") == name):
+                sh_abs = max(sh_abs, float(su_t.get("absorbed") or 0.0))
+                sh_peak = max(sh_peak, float(su_t.get("peak") or 0.0))
+                sh_last = max(sh_last, float(su_t.get("lastLife") or 0.0))
+                sh_breaks = max(sh_breaks, sum(1 for x in (su_t.get("absorbs") or []) if x.get("kind") != "absorbed"))
+    sv_obs = actor.get("survival") or {}
+    obs_deaths = int(sv_obs.get("deathCount") or (1 if sv_obs.get("dead") else 0))
+    obs_min_hp_pct = float(sv_obs.get("minHpPct") if sv_obs.get("minHpPct") is not None else 100.0)
+
     # Exact state-bucketing of out_hits so 30MB Raid Boss exports (3,000+ hits) run in <0.2s with 0% error
     bucket_map = {}
     bucket_order = []
@@ -1628,6 +1657,7 @@ def prepare_unit_l1_cache(data, actor, catalog):
             round(h["dealtMult0"], 3),
             h["isPenProc"], h["isAs1Proc"], h["isDebufferTraitProc"], h["isNormalCadence"],
             round(h["takenMult"], 3),
+            h["prev1sHits"],
         )
         if bkey in bucket_map:
             bucket_map[bkey]["amount"] += h["amount"]
@@ -1771,6 +1801,9 @@ def prepare_unit_l1_cache(data, actor, catalog):
         "hasDebufferTrait": has_onhit_dot_trait,
         "atkWaitSec": atk_wait_sec,
         "obsAnimSec": obs_anim_sec,
+        "meanPrev1sHits": mean_prev_1s,
+        "shieldObs": {"absorbed": sh_abs, "peak": sh_peak, "lastLife": sh_last, "breaks": sh_breaks},
+        "survivalObs": {"deaths": obs_deaths, "minHpPct": obs_min_hp_pct},
         "direct0": sum(h["basisDmg"] for h in out_hits),
         "taken0": float(actor.get("taken") or 0.0),
     }
@@ -1831,9 +1864,23 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
     pen_copies1 = eff1["bonus_pen_atk_pct"] / 10.0
     as1_copies0 = (eff0["as1_bonus_phys_pct"] + eff0["as1_bonus_mag_pct"]) / 20.0
     as1_copies1 = (eff1["as1_bonus_phys_pct"] + eff1["as1_bonus_mag_pct"]) / 20.0
+    oncrit_cd0 = float(eff0.get("oncrit_1s_cdmg") or 0.0)
+    oncrit_cd1 = float(eff1.get("oncrit_1s_cdmg") or 0.0)
+    mean_prev1s = float(ucache.get("meanPrev1sHits") or 0.0)
+
+    def _eff_crit_mult(cr_pct, base_cd_pct, oncrit_bonus, prev_1s, spd_scale=1.0):
+        cr = max(0.0, min(1.0, cr_pct / 100.0))
+        if cr <= 0.0:
+            return 1.0
+        dyn_bonus = 0.0
+        if oncrit_bonus > 0.0 and prev_1s > 0.0:
+            p_act = 1.0 - ((1.0 - cr) ** max(0.0, prev_1s * max(0.2, spd_scale)))
+            dyn_bonus = oncrit_bonus * p_act
+        return 1.0 + cr * ((base_cd_pct + dyn_bonus) / 100.0 - 1.0)
 
     for h in ucache["outHits"]:
         h_dmg = h.get("basisDmg", h["amount"])
+        h_prev1s = float(h.get("prev1sHits") or 0.0)
         if h["isPenProc"] and pen_copies0 > 0:
             if pen_copies1 <= 0:
                 continue
@@ -1843,12 +1890,12 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
             df0_p = _dealt_factor(eff0, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             df1_p = _dealt_factor(eff1, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             dealt_r_p = df1_p / max(1e-6, df0_p)
+            aspd_s = _aspd_ratio_for_hit(h)
             c0_p = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
             c1_p = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
-            ec0_p = 1.0 + (c0_p / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
-            ec1_p = 1.0 + (c1_p / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+            ec0_p = _eff_crit_mult(c0_p, st0["critDmg"], oncrit_cd0, h_prev1s, 1.0)
+            ec1_p = _eff_crit_mult(c1_p, st1["critDmg"], oncrit_cd1, h_prev1s, aspd_s)
             crit_r_p = ec1_p / max(1e-6, ec0_p)
-            aspd_s = _aspd_ratio_for_hit(h)
             total_dmg += h_dmg * (pen_copies1 / pen_copies0) * atk_scale * dealt_r_p * crit_r_p * aspd_s
             continue
 
@@ -1867,12 +1914,12 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
             df0_a = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             df1_a = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             dealt_r_a = df1_a / max(1e-6, df0_a)
+            aspd_s = _aspd_ratio_for_hit(h)
             c0_a = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
             c1_a = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
-            ec0_a = 1.0 + (c0_a / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
-            ec1_a = 1.0 + (c1_a / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+            ec0_a = _eff_crit_mult(c0_a, st0["critDmg"], oncrit_cd0, h_prev1s, 1.0)
+            ec1_a = _eff_crit_mult(c1_a, st1["critDmg"], oncrit_cd1, h_prev1s, aspd_s)
             crit_r_a = ec1_a / max(1e-6, ec0_a)
-            aspd_s = _aspd_ratio_for_hit(h)
             total_dmg += h_dmg * (as1_copies1 / as1_copies0) * base_ratio * dealt_r_a * crit_r_a * aspd_s
             if h["hitType"] != 3:
                 total_barrier_shred += h.get("count", 1.0) * pow1 * (as1_copies1 / as1_copies0) * aspd_s
@@ -1896,13 +1943,12 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
         df1 = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
         dealt_ratio = df1 / max(1e-6, df0)
 
+        aspd_ratio = _aspd_ratio_for_hit(h) if (h["isNormalCadence"] or h.get("isDebufferTraitProc")) else 1.0
         c0 = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
         c1 = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
-        ec0 = 1.0 + (c0 / 100.0) * (st0["critDmg"] / 100.0 - 1.0)
-        ec1 = 1.0 + (c1 / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
+        ec0 = _eff_crit_mult(c0, st0["critDmg"], oncrit_cd0, h_prev1s, 1.0)
+        ec1 = _eff_crit_mult(c1, st1["critDmg"], oncrit_cd1, h_prev1s, aspd_ratio)
         crit_ratio = ec1 / max(1e-6, ec0)
-
-        aspd_ratio = _aspd_ratio_for_hit(h) if (h["isNormalCadence"] or h.get("isDebufferTraitProc")) else 1.0
         # Debuffer class trait (type=1093, 4x50% on-attack): both #16 pen-proc and #10/#11 AS1-proc trigger 4x50%
         # (AS1-proc ticks inherit the AS1 ATK snapshot and land up to 4s after AS1 ends)
         if h.get("isDebufferTraitProc"):
@@ -1926,8 +1972,8 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
             non_gear_dm = max(1.0, h.get("dealtMult0", 1.0) / max(1e-6, df0_norm))
             df1_pen = _dealt_factor(eff1, 3, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             c1_p = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
-            ec1_p = 1.0 + (c1_p / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
             aspd_s = _aspd_ratio_for_hit(h)
+            ec1_p = _eff_crit_mult(c1_p, st1["critDmg"], oncrit_cd1, mean_prev1s, aspd_s)
             total_dmg += cnt * pen_copies1 * (0.10 * atk1) * (non_gear_dm * df1_pen) * max(0.2, h["takenMult"]) * ec1_p * aspd_s
 
     for bonus_key, b_ht in (("as1_bonus_phys_pct", 1), ("as1_bonus_mag_pct", 2)):
@@ -1943,8 +1989,8 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
                 non_gear_dm = max(1.0, h.get("dealtMult0", 1.0) / max(1e-6, df0_norm))
                 df1_b = _dealt_factor(eff1, b_ht, h["hpPct"], h["vicStatuses"], h["vicBlocking"])
                 c1_b = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
-                ec1_b = 1.0 + (c1_b / 100.0) * (st1["critDmg"] / 100.0 - 1.0)
                 aspd_s = _aspd_ratio_for_hit(h)
+                ec1_b = _eff_crit_mult(c1_b, st1["critDmg"], oncrit_cd1, mean_prev1s, aspd_s)
                 b_dmg = cnt * max(raw_p * 0.05, raw_p - eff_d) * (non_gear_dm * df1_b) * max(0.2, h["takenMult"]) * ec1_b * aspd_s
                 total_dmg += b_dmg
                 total_barrier_shred += cnt * raw_p * aspd_s
@@ -2160,6 +2206,49 @@ def choose_unit_objective(actor, requested_obj):
     return "dps"
 
 
+def _classify_loadout_change_cost(cur_l, new_l):
+    """Classify real in-game reforging cost of switching from cur_l to new_l.
+
+    Artifact swaps are cheap/reversible; swapping main engravings or rolling mutate sub-stats
+    has real in-game resource cost and must clear a meaningful ROI threshold.
+    """
+    if cur_l is None or new_l is None:
+        return {"tier": "ZERO_CHANGE", "label": "保持现装", "artChanges": 0, "mainEngChanges": 0, "mutChanges": 0}
+    c_arts = collections.Counter(cur_l.artifacts or [])
+    n_arts = collections.Counter(new_l.artifacts or [])
+    art_chg = sum((n_arts - c_arts).values())
+    c_mains = collections.Counter(int(e.get("id") or 0) for e in (cur_l.engravings or []))
+    n_mains = collections.Counter(int(e.get("id") or 0) for e in (new_l.engravings or []))
+    main_chg = sum((n_mains - c_mains).values())
+    c_muts = collections.Counter(int(m) for e in (cur_l.engravings or []) for m in (e.get("mutates") or []))
+    n_muts = collections.Counter(int(m) for e in (new_l.engravings or []) for m in (e.get("mutates") or []))
+    mut_chg = sum((n_muts - c_muts).values())
+    # Also check if same multiset of mutates moved between different main engravings
+    if main_chg == 0 and mut_chg == 0:
+        c_pairs = sorted((int(e.get("id") or 0), tuple(sorted(int(m) for m in (e.get("mutates") or [])))) for e in (cur_l.engravings or []))
+        n_pairs = sorted((int(e.get("id") or 0), tuple(sorted(int(m) for m in (e.get("mutates") or [])))) for e in (new_l.engravings or []))
+        if c_pairs != n_pairs:
+            mut_chg = 1
+    if art_chg == 0 and main_chg == 0 and mut_chg == 0:
+        return {"tier": "ZERO_CHANGE", "label": "保持现装", "artChanges": 0, "mainEngChanges": 0, "mutChanges": 0}
+    if main_chg == 0 and mut_chg == 0:
+        return {"tier": "ARTIFACT_ONLY", "label": f"低成本:仅换神器×{art_chg}", "artChanges": art_chg, "mainEngChanges": 0, "mutChanges": 0}
+    parts = []
+    if main_chg > 0:
+        parts.append(f"换主刻印×{main_chg}")
+    if mut_chg > 0:
+        parts.append(f"洗副词条×{mut_chg}")
+    if art_chg > 0:
+        parts.append(f"换神器×{art_chg}")
+    return {
+        "tier": "ENGRAVING_REFORGE",
+        "label": "高成本:" + "/".join(parts),
+        "artChanges": art_chg,
+        "mainEngChanges": main_chg,
+        "mutChanges": mut_chg,
+    }
+
+
 def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=False,
                      exclude_teammate_unique=True, inventory=None, top_k=5):
     ucache = prepare_unit_l1_cache(data, actor, catalog)
@@ -2347,6 +2436,7 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
     for sc, tl, ev in ranked[:top_k]:
         d_dmg_pct = ((ev["expectedDamage"] - base_eval["expectedDamage"]) * 100.0 / base_eval["expectedDamage"]) if base_eval["expectedDamage"] > 0 else 0.0
         d_ehp_pct = ((ev["ehpIndex"] - base_eval["ehpIndex"]) * 100.0 / base_eval["ehpIndex"]) if base_eval["ehpIndex"] > 0 else 0.0
+        d_bar_pct = ((ev["barrierDps"] - base_eval["barrierDps"]) * 100.0 / base_eval["barrierDps"]) if base_eval.get("barrierDps", 0.0) > 0 else 0.0
         top_out.append({
             "score": sc,
             "scoreDeltaPct": ((sc - base_score) * 100.0 / abs(base_score)) if base_score else 0.0,
@@ -2354,6 +2444,8 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
             "eval": ev,
             "dmgDeltaPct": d_dmg_pct,
             "ehpDeltaPct": d_ehp_pct,
+            "barrierDeltaPct": d_bar_pct,
+            "swapCost": _classify_loadout_change_cost(cur_loadout, tl),
         })
 
     return {
@@ -2365,6 +2457,8 @@ def optimize_unit_l1(data, actor, catalog, objective="auto", lock_artifacts=Fals
         "baselineScore": base_score,
         "evaluatedCount": len(candidates) + len(scored_arts) + len(scored_mains),
         "inventory": inv_stats,
+        "shieldObs": ucache.get("shieldObs") or {},
+        "survivalObs": ucache.get("survivalObs") or {},
         "topCandidates": top_out,
     }
 
@@ -2906,6 +3000,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "critRateNoCap": st["critRateNoCap"],
             "critLimit": float(st["critLimit"]),
             "critMult": st["critDmg"] / 100.0,
+            "oncrit1sCdmg": float(eff.get("oncrit_1s_cdmg") or 0.0) / 100.0,
             "penMult": (100.0 - st["penetration"]) / 100.0,
             "atkSpeed": st["atkSpeed"],
             "inbattleAspdBase": st["inbattleAspdBase"],
@@ -3019,6 +3114,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "os3sUntil": -1.0,
             "os5sUntil": -1.0,
             "as13sUntil": -1.0,
+            "critCdmg1sUntil": -1.0,
             "lockUntil": -1.0,
             "stopUntil": -1.0,
             "freezeUntil": -1.0,
@@ -3287,7 +3383,13 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             c_rate = au["critRateNoCap"] + (au["as1Crit3s"] if t <= atk_su["as13sUntil"] else 0.0) + (au["osCrit3s"] if t <= atk_su["os3sUntil"] else 0.0)
             if c_rate > au["critLimit"]:
                 c_rate = au["critLimit"]
-            c_mult = au["critMult"] if (c_rate > 0.0 and rng.random() < c_rate * 0.01) else 1.0
+            if c_rate > 0.0 and rng.random() < c_rate * 0.01:
+                oc_b = float(au.get("oncrit1sCdmg") or 0.0)
+                c_mult = au["critMult"] + (oc_b if (oc_b > 0.0 and t <= atk_su["critCdmg1sUntil"]) else 0.0)
+                if oc_b > 0.0:
+                    atk_su["critCdmg1sUntil"] = t + 1.0
+            else:
+                c_mult = 1.0
         else:
             c_mult = 1.0
 
@@ -4809,8 +4911,8 @@ def _extract_item_tactical_tags(loadout, catalog):
     return tags
 
 
-def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_overrides=None):
-    """Layer A5 (P0): Flag recommendations that remove timing/CD/aura/utility gear from tactical-sensitive units."""
+def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_overrides=None, l2_cal=None):
+    """Layer A5 (P0 + Post-P2): Flag timing/CD/aura removals, evasion-shield-CC collapse risks, and low-ROI reforges."""
     all_diags = []
     cand_diag_map = {}
     if not isinstance(export_data, dict):
@@ -4828,6 +4930,22 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
             ally_total_dealt += float(a.get("dealt") or 0.0)
         else:
             enemy_names.add(nm)
+
+    shield_by_name = {}
+    st_blk = export_data.get("shieldTrace")
+    if isinstance(st_blk, dict):
+        for su_t in (st_blk.get("units") or []):
+            nm = str(su_t.get("name") or "")
+            if not nm:
+                continue
+            prev = shield_by_name.get(nm) or {"absorbed": 0.0, "peak": 0.0, "lastLife": 0.0, "breaks": 0}
+            prev["absorbed"] = max(prev["absorbed"], float(su_t.get("absorbed") or 0.0))
+            prev["peak"] = max(prev["peak"], float(su_t.get("peak") or 0.0))
+            prev["lastLife"] = max(prev["lastLife"], float(su_t.get("lastLife") or 0.0))
+            prev["breaks"] = max(prev["breaks"], sum(1 for x in (su_t.get("absorbs") or []) if x.get("kind") != "absorbed"))
+            shield_by_name[nm] = prev
+
+    l2_calibrated = bool(l2_cal and l2_cal.get("calibrated"))
 
     def _is_tactical_sensitive(uname, act):
         if not act:
@@ -4883,11 +5001,135 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
                 ))
         return out
 
+    def _check_evasion_shield_risk(uname, opt, cand):
+        act = actors_by_name.get(uname)
+        b_ev = opt.get("baselineEval") or {}
+        c_ev = cand.get("eval") or {}
+        b_st = b_ev.get("stats") or {}
+        c_st = c_ev.get("stats") or {}
+        if not b_st or not c_st:
+            return None
+        pos = int(((act.get("profile") or {}).get("position") if act else 0) or 1)
+        if pos != 1:
+            return None
+        cur_eva = float(b_st.get("evasion") or 0.0)
+        new_eva = float(c_st.get("evasion") or 0.0)
+        if new_eva - cur_eva > -15.0:
+            return None
+        hit_mult = (1.0 - new_eva / 100.0) / max(0.05, 1.0 - cur_eva / 100.0)
+        sh = opt.get("shieldObs") or shield_by_name.get(uname) or {}
+        sh_abs = float(sh.get("absorbed") or 0.0)
+        sh_last = float(sh.get("lastLife") or 0.0)
+        sh_breaks = int(sh.get("breaks") or 0)
+        eff_new = c_st.get("eff") or {}
+        has_hp80 = bool(eff_new.get("dealt_hp80_van"))
+        proj_load = sh_abs * hit_mult
+        shield_threat = (sh_abs >= 200_000.0 or sh_breaks >= 1) and (hit_mult >= 1.35)
+        if not (shield_threat or (has_hp80 and hit_mult >= 1.40)):
+            return None
+        reasons = []
+        if sh_abs >= 200_000.0 or sh_breaks >= 1:
+            reasons.append(f"实机护盾吸收{sh_abs/1e4:.1f}万/余盾{sh_last/1e4:.1f}万/破盾{sh_breaks}次，受击×{hit_mult:.2f}倍后预计冲击{proj_load/1e4:.1f}万极易提前破盾吃控")
+        if has_hp80:
+            reasons.append("携带HP≥80%增伤词条，破盾掉血跌破80%后增伤将直接熄火")
+        return DiagnosticItem(
+            code="EVASION_SHIELD_CC_RISK",
+            severity="WARN",
+            layer="A_TACTICAL",
+            scope="recommendation",
+            target=f"{uname} / 回避({cur_eva:.0f}%->{new_eva:.0f}%)",
+            title=f"大幅降低回避({cur_eva:.0f}%→{new_eva:.0f}%)存在提前破盾吃控与增伤断档风险",
+            evidence={
+                "unit": uname,
+                "curEvasionPct": round(cur_eva, 1),
+                "newEvasionPct": round(new_eva, 1),
+                "hitFreqMult": round(hit_mult, 2),
+                "shieldAbsorbed": round(sh_abs, 1),
+                "shieldLastLife": round(sh_last, 1),
+                "shieldBreaks": sh_breaks,
+                "projShieldLoad": round(proj_load, 1),
+                "hasHp80Dmg": has_hp80,
+            },
+            suspectedCause="护盾同样受回避保护；" + "；".join(reasons) + "，L1 纸面增伤实机可能不升反降",
+            userAction=f"切勿仅凭 L1 打桩增伤拆除【{uname}】的回避装（如【霊避】），更换前请结合实机护盾承压与敌方控场验证",
+            affectedUnits=[uname],
+        )
+
+    def _annotate_roi(uname, opt, cand):
+        cost = cand.get("swapCost") or _classify_loadout_change_cost(opt.get("currentLoadout"), cand.get("loadout"))
+        cand["swapCost"] = cost
+        tier = cost.get("tier") or "ZERO_CHANGE"
+        if tier == "ZERO_CHANGE":
+            cand["roiStatus"] = "CURRENT"
+            cand["roiNote"] = ""
+            return None
+        obj = str(opt.get("objective") or "dps")
+        d_dmg = float(cand.get("dmgDeltaPct") or 0.0)
+        d_ehp = float(cand.get("ehpDeltaPct") or 0.0)
+        sv = opt.get("survivalObs") or {}
+        obs_deaths = int(sv.get("deaths") or 0)
+        has_l2 = ("l2WinDeltaPct" in cand)
+        l2_d = float(cand.get("l2WinDeltaPct") or 0.0)
+        l2_sig = bool(cand.get("l2WinSignificant"))
+        roi_status = "OK"
+        roi_note = ""
+        if tier == "ARTIFACT_ONLY":
+            if obj == "dps" and d_dmg < 2.0 and d_ehp < 5.0:
+                roi_status = "NEGLIGIBLE"
+                roi_note = f"仅增伤 {d_dmg:+.1f}%（<2% 误差级），无需专门更换神器"
+            elif obj == "ehp" and obs_deaths == 0 and d_ehp < 10.0 and d_dmg < 2.0:
+                roi_status = "NEGLIGIBLE"
+                roi_note = "本场0阵亡且增益微弱，无需更换"
+        elif tier == "ENGRAVING_REFORGE":
+            if l2_calibrated and has_l2 and (not l2_sig or l2_d < 2.0):
+                roi_status = "LOW_ROI"
+                roi_note = f"{cost['label']}，但 L2 胜率增量仅 {l2_d:+.1f}%（非显著），不建议花资源洗刻印/词条"
+            elif obj == "dps" and d_dmg < 5.0:
+                roi_status = "LOW_ROI"
+                roi_note = f"{cost['label']}，但 L1 增伤仅 {d_dmg:+.1f}%（<5%），性价比偏低，不建议花资源洗词条"
+            elif obj == "ehp" and obs_deaths == 0:
+                roi_status = "LOW_ROI"
+                roi_note = f"{cost['label']}，但该角色本场 0 阵亡（非当前战局倒坦瓶颈），不建议花高成本洗词条"
+            elif obj == "balanced" and d_dmg < 5.0 and (obs_deaths == 0 or d_ehp < 10.0):
+                roi_status = "LOW_ROI"
+                roi_note = f"{cost['label']}，综合增益偏低，不建议花资源洗词条"
+        cand["roiStatus"] = roi_status
+        cand["roiNote"] = roi_note
+        if roi_status in ("LOW_ROI", "NEGLIGIBLE"):
+            return DiagnosticItem(
+                code="LOW_ROI_REFORGE_RISK",
+                severity="INFO",
+                layer="A_TACTICAL",
+                scope="recommendation",
+                target=f"{uname} / {cost['label']}",
+                title=f"候选方案改造成本偏高或收益微弱（{roi_status}）",
+                evidence={
+                    "unit": uname,
+                    "costTier": tier,
+                    "costLabel": cost["label"],
+                    "dmgDeltaPct": round(d_dmg, 2),
+                    "ehpDeltaPct": round(d_ehp, 2),
+                    "obsDeaths": obs_deaths,
+                    "l2WinDeltaPct": round(l2_d, 2) if has_l2 else None,
+                    "l2Calibrated": l2_calibrated,
+                },
+                suspectedCause=roi_note,
+                userAction="保持当前配装即可，无需投入资源洗刻印或切低收益配件",
+                affectedUnits=[uname],
+            )
+        return None
+
     for opt in (opt_results or []):
         uname = str(opt.get("unit") or "")
         cur_l = opt.get("currentLoadout")
         for idx, cand in enumerate(opt.get("topCandidates") or []):
             diags = _check_pair(uname, cur_l, cand.get("loadout"))
+            eva_diag = _check_evasion_shield_risk(uname, opt, cand)
+            if eva_diag is not None:
+                diags.append(eva_diag)
+            roi_diag = _annotate_roi(uname, opt, cand)
+            if roi_diag is not None and idx == 0:
+                all_diags.append(roi_diag)
             if diags:
                 cand_diag_map[(uname, idx)] = diags
                 all_diags.extend(diags)
@@ -5102,7 +5344,7 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
     diag_items.extend(audit_kit_coverage(data, l2_cal, catalog=catalog))
     diag_items.extend(audit_calc_residuals(data, l2_cal=l2_cal))
     tac_diags, cand_diag_map = audit_tactical_intent_guardrail(
-        opt_results, data, catalog, whatif_overrides=whatif_tactical_pairs,
+        opt_results, data, catalog, whatif_overrides=whatif_tactical_pairs, l2_cal=l2_cal,
     )
     diag_items.extend(tac_diags)
     diag_summary = _summarize_diagnostics(diag_items)
@@ -5480,29 +5722,40 @@ def render_model_markdown(res, catalog, as_section_9=False, verbose_diag=False):
                 same_mark = " *(即当前配装)*" if c_lbl == cur_s else ""
                 l2_s = ""
                 if "l2WinRate" in cand:
-                    ci_h = cand.get("l2WinDeltaCi95HalfPct")
-                    if ci_h is not None:
-                        if ci_h == 0.0 and abs(cand["l2WinDeltaPct"]) < 1e-9:
-                            sig_tag = "与基线无差异"
-                        elif cand.get("l2WinSignificant"):
-                            sig_tag = "显著"
-                        else:
-                            sig_tag = "噪声内"
-                        l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}% ±{ci_h:.1f}%, {sig_tag})**"
+                    if l2_cal and not l2_cal.get("calibrated", True):
+                        l2_s = " | *L2胜率增量: 未校准(勿据此洗词条)*"
                     else:
-                        l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**"
+                        ci_h = cand.get("l2WinDeltaCi95HalfPct")
+                        if ci_h is not None:
+                            if ci_h == 0.0 and abs(cand["l2WinDeltaPct"]) < 1e-9:
+                                sig_tag = "与基线无差异"
+                            elif cand.get("l2WinSignificant"):
+                                sig_tag = "显著"
+                            else:
+                                sig_tag = "噪声内"
+                            l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}% ±{ci_h:.1f}%, {sig_tag})**"
+                        else:
+                            l2_s = f" | **L2胜率 {cand['l2WinRate'] * 100:.1f}% ({cand['l2WinDeltaPct']:+.1f}%)**"
                 conf = cand.get("confidence") or "HIGH"
                 conf_badge = _CONFIDENCE_BADGE.get(conf, "")
                 diag_codes = cand.get("diagnosticCodes") or []
                 code_note = f" `({','.join(diag_codes[:2])})`" if (diag_codes and conf in ("CONFIRM_REQUIRED", "BLOCKED")) else ""
+                sc_info = cand.get("swapCost") or {}
+                cost_tag = f" `[{sc_info['label']}]`" if sc_info.get("label") and sc_info.get("tier") != "ZERO_CHANGE" else ""
+                roi_st = cand.get("roiStatus") or ""
+                roi_tag = " `[不建议折腾]`" if roi_st in ("LOW_ROI", "NEGLIGIBLE") else ""
                 rank_lbl = f"参考候选 #{idx}" if conf == "BLOCKED" else f"**Top {idx}**"
                 lines.append(
-                    f"  - {rank_lbl}{conf_badge}{code_note}{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
+                    f"  - {rank_lbl}{conf_badge}{cost_tag}{roi_tag}{code_note}{same_mark}：`{c_lbl}` → 输出 **{_fmt_num(c_ev['expectedDamage'])}** ({cand['dmgDeltaPct']:+.1f}%) | "
                     f"有效生命 **{_fmt_num(c_ev['ehpIndex'])}** ({cand['ehpDeltaPct']:+.1f}%) | "
                     f"面板 HP:{_fmt_num(c_st['maxLife'])}/ATK:{_fmt_num(c_st['power'])}/会:{c_st['critRate']:.0f}%/贯:{c_st['penetration']:.0f}%/避:{c_st['evasion']:.0f}%/速:{c_st['atkSpeed']:.0f}{l2_s}"
                 )
                 if conf == "CONFIRM_REQUIRED" and cand.get("confirmationPrompt"):
                     lines.append(f"    - *待确认：{cand['confirmationPrompt']}*")
+                elif conf == "BLOCKED" and "EVASION_SHIELD_CC_RISK" in diag_codes:
+                    lines.append("    - *风险提示（EVASION_SHIELD_CC_RISK）：大幅降低回避会放大护盾受击频次，极易提前破盾吃控并导致 HP<80% 增伤断档，实机输出可能不升反降*")
+                if roi_st in ("LOW_ROI", "NEGLIGIBLE") and cand.get("roiNote"):
+                    lines.append(f"    - *成本收益评估：{cand['roiNote']}*")
         lines.append("")
 
     if res["whatifResults"]:
@@ -7314,6 +7567,121 @@ def run_selftest():
             and grp_live.get("power") == 91788
         )
 
+        # 58. Post-P2: バルザイの偃月刀 dynamic 1s +5% on-crit critDmg (not flat +2.5%): clean panel + higher uptime at 40% vs 30% crit
+        cat.artifacts_by_id[10121] = {
+            "id": 10121, "seriesId": 202, "grade": 4, "isUnique": True, "name": "バルザイの偃月刀",
+            "text": "会心率+20%\r\n会心ダメージ率+25%、会心時1秒間会心ダメージ率+5%",
+            "talents": [
+                {"talentId": 78, "timing": 1, "param": [[20]]},
+                {"talentId": 80, "timing": 1, "param": [[25]]},
+                {"talentId": 1004, "timing": 20, "param": [[1], [30]]},
+                {"talentId": 80, "timing": 1, "param": [[5]]},
+            ],
+        }
+        ef_bz = Loadout(artifacts=[10121]).combined_effect(cat, {"position": 2, "tribeId": 1, "attrId": 3, "hitType": 1})
+        bz_exp = {
+            "quest": 9999, "duration": 20.0,
+            "actors": [
+                {
+                    "key": 1, "name": "ヒメリナ", "team": 1, "kind": "P", "dealt": 200000, "taken": 0,
+                    "profile": {
+                        "unitId": 98, "position": 2, "tribeId": 1, "attrId": 3, "hitType": 1,
+                        "base": {"life": 10000, "power": 2500, "def": 200, "mdef": 200, "atkSpeed": 227, "critRate": 0, "critDmg": 150},
+                        "live": {"maxLife": 90000, "power": 12000, "def": 200, "mdef": 200, "atkSpeed": 454, "critRate": 40, "critRateNoCap": 40, "critDmg": 185, "healRate": 100, "evasion": 0},
+                    },
+                    "abilities": [
+                        {"slot": 9, "slotName": "神器", "id": 10121, "level": 1, "name": "バルザイの偃月刀"},
+                        {"slot": 9, "slotName": "神器", "id": 10010, "level": 1, "name": "帝国騎士の手甲"},
+                    ],
+                },
+                {"key": 2, "name": "敵前衛", "team": 2, "kind": "P", "dealt": 0, "taken": 200000, "profile": {"unitId": 99, "position": 1, "attrId": 5, "hitType": 1}},
+            ],
+            "events": [
+                {
+                    "t": 10.0 + i * 0.25, "type": "dmg", "atkKey": 1, "vicKey": 2, "amount": 10000, "nominal": 10000, "crit": False,
+                    "calc": {"hitType": 1, "power": 12000, "attackPower": 12000, "defense": 1000, "effectiveDefense": 1000, "base": 11000, "dealtMult": 1.0, "takenMult": 1.0},
+                }
+                for i in range(20)
+            ],
+        }
+        uc_bz = prepare_unit_l1_cache(bz_exp, bz_exp["actors"][0], cat)
+        lo_bz_hand = Loadout(artifacts=[10121, 10010])
+        lo_bz_solo = Loadout(artifacts=[10121])
+        ev_bz_id = evaluate_loadout_l1(uc_bz, cat, lo_bz_hand)
+        ev_bz_solo = evaluate_loadout_l1(uc_bz, cat, lo_bz_solo)
+        # Static-only crit ratio (20%/175% vs 40%/185%): 1.15 / 1.34 = 0.85821; with dynamic 1s +5% critDmg at 4 hits/s,
+        # 40% crit has higher proc uptime (87%) than 20% crit (59%), so solo drops MORE than static 0.85821!
+        bz_ratio_dyn = ev_bz_solo["expectedDamage"] / max(1.0, ev_bz_id["expectedDamage"])
+        barzai_oncrit_1s_ok = (
+            abs(ef_bz["crit_dmg"] - 25.0) < 1e-6
+            and abs(ef_bz["oncrit_1s_cdmg"] - 5.0) < 1e-6
+            and abs(ev_bz_id["expectedDamage"] - 200000.0) < 1.0
+            and abs(ev_bz_id["stats"]["critDmg"] - 185.0) < 1e-6
+            and bz_ratio_dyn < (1.15 / 1.34) - 0.002
+        )
+
+        # 59. Post-P2: EVASION_SHIELD_CC_RISK flags dropping vanguard evasion (65%->35%) under real shield load & HP>=80%
+        eva_exp = {
+            "quest": 9999, "duration": 88.0,
+            "actors": [
+                {"key": 5, "name": "ブラヴァ", "team": 1, "kind": "P", "dealt": 6000000, "taken": 0, "profile": {"unitId": 97, "position": 1}},
+                {"key": 14, "name": "ブラヴァ", "team": 2, "kind": "P", "dealt": 4800000, "taken": 0, "profile": {"unitId": 97, "position": 1}},
+            ],
+            "shieldTrace": {"units": [{"key": 5, "name": "ブラヴァ", "absorbed": 987533, "peak": 947736, "lastLife": 512789, "absorbs": []}]},
+        }
+        lo_ev_cur = Loadout(artifacts=[10110, 10030], engravings=[{"id": 9, "level": 5, "mutates": [6, 25]}, {"id": 6, "level": 5, "mutates": [6, 25]}])
+        lo_ev_spd = Loadout(artifacts=[10110, 10030], engravings=[{"id": 10, "level": 5, "mutates": [6, 25]}, {"id": 6, "level": 5, "mutates": [6, 25]}])
+        eva_opts = [{
+            "unit": "ブラヴァ",
+            "objective": "balanced",
+            "currentLoadout": lo_ev_cur,
+            "baselineEval": {"stats": {"evasion": 65.0, "eff": {"dealt_hp80_van": [20.0, 20.0]}}},
+            "shieldObs": {"absorbed": 987533.0, "peak": 947736.0, "lastLife": 512789.0, "breaks": 0},
+            "survivalObs": {"deaths": 0, "minHpPct": 100.0},
+            "topCandidates": [{
+                "loadout": lo_ev_spd,
+                "dmgDeltaPct": 21.7,
+                "ehpDeltaPct": -46.2,
+                "eval": {"stats": {"evasion": 35.0, "eff": {"dealt_hp80_van": [20.0, 20.0]}}},
+            }],
+        }]
+        eva_diags, eva_cmap = audit_tactical_intent_guardrail(eva_opts, eva_exp, cat)
+        eva_sum = _summarize_diagnostics(eva_diags)
+        _gate_recommendations(eva_opts, eva_sum, cand_diag_map=eva_cmap)
+        evasion_shield_cc_guard_ok = (
+            any(d.code == "EVASION_SHIELD_CC_RISK" and d.severity == "WARN" for d in eva_diags)
+            and eva_opts[0]["topCandidates"][0]["confidence"] == "CONFIRM_REQUIRED"
+            and "EVASION_SHIELD_CC_RISK" in (eva_opts[0]["topCandidates"][0].get("diagnosticCodes") or [])
+        )
+
+        # 60. Post-P2: Reforge cost tier & LOW_ROI_REFORGE_RISK flag negligible artifact swap (<2%) and 0-death tank engraving reforge
+        lo_art_cur = Loadout(artifacts=[10120, 10010], engravings=[{"id": 10, "level": 5, "mutates": [16, 2]}, {"id": 6, "level": 5, "mutates": [16, 2]}])
+        lo_art_neg = Loadout(artifacts=[10120, 10050], engravings=[{"id": 10, "level": 5, "mutates": [16, 2]}, {"id": 6, "level": 5, "mutates": [16, 2]}])
+        lo_tnk_cur = Loadout(artifacts=[10050, 10050], engravings=[{"id": 9, "level": 5, "mutates": [21, 5]}, {"id": 6, "level": 5, "mutates": [28, 5]}])
+        lo_tnk_ref = Loadout(artifacts=[10050, 10050], engravings=[{"id": 9, "level": 5, "mutates": [28, 4]}, {"id": 6, "level": 5, "mutates": [28, 3]}])
+        roi_opts = [
+            {
+                "unit": "ヒメリナ", "objective": "dps", "currentLoadout": lo_art_cur,
+                "baselineEval": {"stats": {"evasion": 0.0, "eff": {}}},
+                "survivalObs": {"deaths": 0, "minHpPct": 100.0},
+                "topCandidates": [{"loadout": lo_art_neg, "dmgDeltaPct": 0.4, "ehpDeltaPct": 0.0, "eval": {"stats": {"evasion": 0.0, "eff": {}}}}],
+            },
+            {
+                "unit": "レヴナント", "objective": "ehp", "currentLoadout": lo_tnk_cur,
+                "baselineEval": {"stats": {"evasion": 60.0, "eff": {}}},
+                "survivalObs": {"deaths": 0, "minHpPct": 2.3},
+                "topCandidates": [{"loadout": lo_tnk_ref, "dmgDeltaPct": 0.0, "ehpDeltaPct": 28.7, "eval": {"stats": {"evasion": 60.0, "eff": {}}}}],
+            },
+        ]
+        roi_diags, _ = audit_tactical_intent_guardrail(roi_opts, {"actors": []}, cat)
+        reforge_cost_roi_ok = (
+            roi_opts[0]["topCandidates"][0]["swapCost"]["tier"] == "ARTIFACT_ONLY"
+            and roi_opts[0]["topCandidates"][0]["roiStatus"] == "NEGLIGIBLE"
+            and roi_opts[1]["topCandidates"][0]["swapCost"]["tier"] == "ENGRAVING_REFORGE"
+            and roi_opts[1]["topCandidates"][0]["roiStatus"] == "LOW_ROI"
+            and sum(1 for d in roi_diags if d.code == "LOW_ROI_REFORGE_RISK") == 2
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -7372,6 +7740,9 @@ def run_selftest():
             ("P2-4: profile.liveStart preferred over polluted battle-end profile.live with fallback", p2_livestart_ok),
             ("P3-0: Minor-1/2/3 & Nit-1/4 (no double teamAllDR on usedEmpTm, Polypoid crit, 5s freezeDur, strict Monemone)", p3_0_minors_ok),
             ("v1.7.68 compat: _group_non_summon_actors inherits liveStart across duplicate actor rows", v1768_dup_ls_ok),
+            ("Post-P2: バルザイの偃月刀 dynamic 1s +5% on-crit critDmg scales with crit rate & hit rate", barzai_oncrit_1s_ok),
+            ("Post-P2: EVASION_SHIELD_CC_RISK flags vanguard evasion drop under heavy shieldTrace/HP>=80%", evasion_shield_cc_guard_ok),
+            ("Post-P2: Reforge cost classification & LOW_ROI_REFORGE_RISK gate low-value swaps", reforge_cost_roi_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
