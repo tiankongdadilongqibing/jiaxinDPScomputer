@@ -357,15 +357,23 @@ _INHERENT_VOLATILE_END_STATS = {"atkSpeed", "critRateNoCap", "healRate"}
 
 
 def _build_p25_live(obs_sub):
-    """Aggregate lower-quartile (p25) live stats across identical-loadout battles to strip battle-end temp buffs."""
-    rep_live = dict(obs_sub[0][1].get("live") or {})
+    """Aggregate lower-quartile (p25) live stats across identical-loadout battles to strip battle-end temp buffs.
+
+    When a bucket mixes v1.7.68+ `profile.liveStart` captures with legacy battle-end `profile.live` captures,
+    prefer the clean `liveStart` subset exclusively so legacy noise cannot pollute the baseline.
+    Returns ``(rep_live, intra_volatile, used_live_start)``.
+    """
+    ls_sub = [item for item in obs_sub if item[1].get("liveSource") == "liveStart"]
+    used_live_start = bool(ls_sub)
+    work_sub = ls_sub if used_live_start else obs_sub
+    rep_live = dict(work_sub[0][1].get("live") or {})
     intra_volatile = set()
-    if len(obs_sub) < 2:
-        return rep_live, intra_volatile
+    if len(work_sub) < 2:
+        return rep_live, intra_volatile, used_live_start
     for live_k, _, abs_floor in OBS_STATS:
         vals = [
             float((a.get("live") or {}).get(live_k))
-            for _, a, _, _, _ in obs_sub
+            for _, a, _, _, _ in work_sub
             if (a.get("live") or {}).get(live_k) is not None
         ]
         if len(vals) < 2:
@@ -380,11 +388,15 @@ def _build_p25_live(obs_sub):
                     intra_volatile.add(live_k)
             elif vmax >= 5.0:
                 intra_volatile.add(live_k)
-    return rep_live, intra_volatile
+    return rep_live, intra_volatile, used_live_start
+
+
+_JST_TZ = datetime.timezone(datetime.timedelta(hours=9))
+_ARENA_WEEK_RESET_OFFSET = datetime.timedelta(hours=5)
 
 
 def _arena_week_bucket(snap):
-    """Isolate PvP Arena weekly rule rotations (ISO calendar week, Monday reset) in B1/B2."""
+    """Isolate PvP Arena weekly rule rotations (ISO week normalized to JST Monday 05:00 reset) in B1/B2."""
     if snap.get("mode") != "pvp":
         return None
     s = str(snap.get("started") or "").strip()
@@ -398,12 +410,17 @@ def _arena_week_bucket(snap):
         mt = float(snap.get("mtimeSec") or 0.0)
         if mt > 0.0:
             try:
-                dt = datetime.datetime.fromtimestamp(mt)
+                dt = datetime.datetime.fromtimestamp(mt, tz=_JST_TZ)
             except Exception:
                 dt = None
     if dt is None:
         return None
-    iso = dt.isocalendar()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_JST_TZ)
+    else:
+        dt = dt.astimezone(_JST_TZ)
+    shifted = dt - _ARENA_WEEK_RESET_OFFSET
+    iso = shifted.isocalendar()
     return (int(iso[0]), int(iso[1]))
 
 
@@ -453,31 +470,32 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
             ))
 
         unit_volatile_stats = set()
-        lfp_reps = []  # list of (lfp, rep_tuple, rep_live, count)
+        lfp_reps = []  # list of (lfp, rep_tuple, rep_live, count, used_live_start)
         for lfp, sub in by_lfp.items():
             sub.sort(key=lambda x: x[0].get("mtimeSec", 0.0), reverse=True)
             by_tmg = collections.defaultdict(list)
             for item in sub:
                 by_tmg[_tm_gear_fp(item[0], item[1]["name"])].append(item)
             for tmg_sub in by_tmg.values():
-                _, tmg_vol = _build_p25_live(tmg_sub)
+                _, tmg_vol, _ = _build_p25_live(tmg_sub)
                 unit_volatile_stats |= tmg_vol
             # Pick the largest (most consistent) teammate-gear subgroup for clean p25 baseline
             main_tmg_sub = max(by_tmg.values(), key=lambda g: (len(g), g[0][0].get("mtimeSec", 0.0)))
-            rep_live, _ = _build_p25_live(main_tmg_sub)
+            rep_live, _, used_ls = _build_p25_live(main_tmg_sub)
+            rep_pool = [x for x in main_tmg_sub if x[1].get("liveSource") == "liveStart"] if used_ls else main_tmg_sub
             p25_hp = float(rep_live.get("maxLife") or 0.0)
             rep_item = min(
-                main_tmg_sub,
+                rep_pool,
                 key=lambda x: (abs(float((x[1].get("live") or {}).get("maxLife") or 0.0) - p25_hp), -x[0].get("mtimeSec", 0.0)),
             )
-            lfp_reps.append((lfp, rep_item, rep_live, len(main_tmg_sub)))
+            lfp_reps.append((lfp, rep_item, rep_live, len(rep_pool), used_ls))
         lfp_reps.sort(key=lambda x: x[1][0].get("mtimeSec", 0.0), reverse=True)
 
         seen_lo_pairs = set()
         for i in range(len(lfp_reps)):
-            lfp_x, (sx, ax, lox, tmapx, scale_x), rep_live_x, nx = lfp_reps[i]
+            lfp_x, (sx, ax, lox, tmapx, scale_x), rep_live_x, nx, used_ls_x = lfp_reps[i]
             for j in range(i + 1, len(lfp_reps)):
-                lfp_y, (sy, ay, loy, tmapy, scale_y), rep_live_y, ny = lfp_reps[j]
+                lfp_y, (sy, ay, loy, tmapy, scale_y), rep_live_y, ny, used_ls_y = lfp_reps[j]
                 if abs(sx.get("mtimeSec", 0.0) - sy.get("mtimeSec", 0.0)) > max_day_gap * 86400.0:
                     continue
                 dedup_k = (ax["name"], min(lfp_x, lfp_y), max(lfp_x, lfp_y))
@@ -496,7 +514,7 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                 live_y = rep_live_y
                 pairs_tested += 1
 
-                both_live_start = (ax.get("liveSource") == "liveStart" and ay.get("liveSource") == "liveStart")
+                both_live_start = (used_ls_x and used_ls_y)
                 if both_live_start:
                     live_start_pairs += 1
                 ax_rep = dict(ax, live=rep_live_x)
@@ -1084,12 +1102,37 @@ def run_selftest():
             and len(d_ls) == 0
         )
 
+        # 6) P3-0: Minor-4 JST Monday 05:00 reset boundary & Minor-5 mixed liveStart + legacy live bucket purity
+        bkt_sun_late_utc = _arena_week_bucket({"mode": "pvp", "started": "2026-12-06T18:30:00Z"})         # Mon 03:30 JST -> W49
+        bkt_mon_early_jst = _arena_week_bucket({"mode": "pvp", "started": "2026-12-07T04:55:00+09:00"})   # Mon 04:55 JST -> W49
+        bkt_mon_after_jst = _arena_week_bucket({"mode": "pvp", "started": "2026-12-07T05:05:00+09:00"})   # Mon 05:05 JST -> W50
+        p_leg = _mk_battle("battle_9999_20261208_105900.json", [10050, 10050], 116943, 0, 150, arch_dmg=15000)
+        with open(p_leg, "r", encoding="utf-8") as f:
+            dlg = json.load(f)
+        dlg["version"] = "1.7.67"
+        dlg["started"] = "2026-12-08T10:59:00+08:00"
+        dlg["actors"][0]["profile"]["live"]["power"] = 999999
+        dlg["actors"][0]["profile"]["live"]["atkSpeed"] = 499
+        with open(p_leg, "w", encoding="utf-8") as f:
+            json.dump(dlg, f)
+        snap_leg = _snapshot_from_battle_dict(p_leg, json.load(open(p_leg, encoding="utf-8")), cat, mtime_sec=now_t - 120)
+        d_mix, _, st_mix = run_stat_ab_audit([snap_leg, snaps_ls[0], snaps_ls[1]], cat, stat_tol=0.02)
+        b1_p3_0_ok = (
+            bkt_sun_late_utc == (2026, 49)
+            and bkt_mon_early_jst == (2026, 49)
+            and bkt_mon_after_jst == (2026, 50)
+            and st_mix["pairsTested"] == 1
+            and st_mix["liveStartPairs"] == 1
+            and len(d_mix) == 0
+        )
+
         checks = [
             ("B-Cache: lightweight snapshot cache roundtrip", cache_ok),
             ("B1: natural A/B rebuild_stats catches >2% HP scaling mismatch as BLOCK", b1_ok),
             ("B1-P1.5: intra-bucket volatile atkSpeed downgraded to INFO while stable maxLife stays BLOCK", b1_vol_ok),
             ("B1-P2: PvP ISO-week Arena bucket isolation prevents cross-week false BLOCK", b1_week_ok),
             ("B1-P2: profile.liveStart overrides polluted battle-end live snapshot cleanly", b1_livestart_ok),
+            ("B1-P3-0: JST Monday 05:00 reset bucket & mixed liveStart/legacy bucket purity", b1_p3_0_ok),
             ("B2: same-loadout cross-battle drift discovers unmodeled teammate aura artifact", b2_ok),
             ("B3: same-opponent L1 counterfactual damage ratio mismatch flagged as WARN", b3_ok),
             ("B4: corpus coverage leaderboard ranks frequent unmodeled high-impact kits", b4_ok),

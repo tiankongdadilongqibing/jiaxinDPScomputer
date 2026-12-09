@@ -895,7 +895,7 @@ def _extract_team_stat_conv_aura(team_actors):
                 elif ref == 54:
                     mdef_p = max(mdef_p, pv)
                     found_on_actor = True
-        if not abs_list and not found_on_actor and (uid == 88 or "モネモネ" in nm):
+        if not abs_list and not found_on_actor and (uid == 88 or "[闇惑]モネモネ" in nm):
             # Fallback when enemy [闇惑]モネモネ abilities were GC'd before export
             hp_p = max(hp_p, 4.0)
             def_p = max(def_p, 100.0)
@@ -2389,7 +2389,6 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         "periodicAs1Sec": 0.0,
         "aoeFrzPetDur": 0.0,
         "aoeFrzPetVuln": 0.0,
-        "aoeHitsBackline": False,
         "instantDmgMult": 0.0,
         "instantDmgHitType": 1,
         "frozenBonusMagMult": 0.0,
@@ -2489,14 +2488,15 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
     if m_ht:
         spec["targets"] = max(spec["targets"], int(m_ht.group(1)))
     if "指定した範囲内の敵" in desc:
-        spec["aoeHitsBackline"] = True
         spec["targets"] = max(spec["targets"], 4)
     if "周囲の敵全て" in desc or "範囲魔法攻撃" in desc or "範囲攻撃" in desc:
         spec["targets"] = max(spec["targets"], 2)
     if "凍結" in desc and "停止" in desc and ("確率で" in desc or "両状態" in desc):
         spec["freezeStopChance"] = 0.70 if "高確率" in desc else (0.45 if "中確率" in desc else 0.25)
-        spec["freezeDur"] = 4.5
-        spec["stopSec"] = 4.5
+        m_fd = re.search(r"(\d+(?:\.\d+)?)秒間[^。]*凍結", desc)
+        fd_v = float(m_fd.group(1)) if m_fd else 4.5
+        spec["freezeDur"] = fd_v
+        spec["stopSec"] = fd_v
     elif "停止" in desc:
         spec["stopSec"] = 5.0
     if "暗闇" in desc:
@@ -2863,6 +2863,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "hitType": ch["unit_ctx"]["hitType"] or 1,
             "baseTargets": max(1, 1 + extra_base_targets),
             "polypoidMaxHp": polypoid_max_hp,
+            "usedEmpTm": used_emp_tm,
             "hpToAtkPct": float(eff["hp_to_atk_pct"]) + float(st.get("teamHpToAtkPct") or 0.0),
             "defToAtkPct": float(eff["def_to_atk_pct"]) + float(st.get("teamDefToAtkPct") or 0.0),
             "mdefToAtkPct": float(eff["mdef_to_atk_pct"]) + float(st.get("teamMdefToAtkPct") or 0.0),
@@ -3175,7 +3176,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         if vic_su["polypoidHp"] > 0.0 and pow_v > 0.0:
             share_p = pow_v * 0.5
             pow_v -= share_p
-            poly_dmg = max(1.0, share_p * 0.5 * arena_scale)
+            poly_pvp_fac = 0.5 if is_pvp else 1.0
+            poly_dmg = max(1.0, share_p * poly_pvp_fac * arena_scale)
             dealt_poly = poly_dmg if poly_dmg < vic_su["polypoidHp"] else vic_su["polypoidHp"]
             vic_su["polypoidHp"] -= dealt_poly
             atk_su["dealt"] += dealt_poly
@@ -3226,7 +3228,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             tf *= vu["tHp20"]
         # PvP Citadel alive-vanguard damage reduction staircase: -30% per alive vanguard (max 3 -> -90%),
         # stacks multiplicatively with substitution (e.g., T.O.W.E.R. 0.70/0.40 -> 0.07/0.04/0.28/0.49).
-        if hit_type != 3 and vu["kind"] != "C":
+        if hit_type != 3 and vu["kind"] != "C" and not vu.get("usedEmpTm"):
             tdr = team_dr_by_team[vu["team"]]
             if tdr != 1.0:
                 tf *= tdr
@@ -4351,11 +4353,12 @@ def audit_calc_residuals(export_data, l2_cal=None):
             attr_m_v = float(calc.get("attrMult") or 1.0)
             dm_v = float(calc.get("dealtMult") or 1.0)
             tm_v = float(calc.get("takenMult") or 1.0)
+            crit_m_v = max(1.0, float(calc.get("critDamageRate") or 150.0) / 100.0) if ev.get("crit") else 1.0
             if ap_v > 0.0:
                 half_base = (ap_v * 0.5) if ht_v == 3 else max(ap_v * 0.025, ap_v * 0.5 - eff_d_v)
-                half_th = half_base * attr_m_v * dm_v * tm_v
+                half_th = half_base * attr_m_v * dm_v * tm_v * crit_m_v
             else:
-                half_th = theory * 0.5
+                half_th = theory * 0.5 * crit_m_v
             return half_th > 0.0 and abs(obs - half_th) / max(1.0, obs) <= 0.12
 
         res_v = calc.get("residual")
@@ -7172,6 +7175,83 @@ def run_selftest():
             and abs(ch_ls_fb["live0"]["power"] - 500000.0) < 0.01
         )
 
+        # 56. P3-0: Minor-1/2/3 & Nit-1/4 guards (usedEmpTm no double teamAllDR, Polypoid crit exemption, dynamic freezeDur, strict Monemone GC fallback)
+        brava_crit_exp = {
+            "quest": 9999, "duration": 20.0,
+            "actors": [
+                {"key": 1, "name": "ヒメリナ", "team": 1, "kind": "P", "profile": {"unitId": 98, "attrId": 3, "hitType": 1}},
+                {"key": 2, "name": "ブラヴァ", "team": 2, "kind": "P", "profile": {"unitId": 97, "attrId": 5, "hitType": 1}},
+                {"key": 3, "name": "ポリポイド", "team": 2, "kind": "P", "summon": True, "profile": {"unitId": 30097, "attrId": 5}},
+            ],
+            "events": [
+                {
+                    "t": float(i), "type": "dmg", "atkKey": 1, "vicKey": 2,
+                    "amount": 16650, "nominal": 16650, "crit": True,
+                    "calc": {"hitType": 1, "attackPower": 20000, "defense": 1000, "effectiveDefense": 1000, "base": 19000, "dealtMult": 1.0, "takenMult": 1.0, "critDamageRate": 185.0},
+                }
+                for i in range(1, 15)
+            ],
+        }
+        other_mone = {"key": 99, "name": "モネモネ", "team": 1, "kind": "P", "profile": {"unitId": 999}, "abilities": []}
+        other_mone_aura = _extract_team_stat_conv_aura([other_mone])
+        # Build tiny synthetic export with GC'd enemy (abilities=[]) + ally シャーコット (unitId=30, teamAllDR=0.85)
+        emp_exp = {
+            "quest": 1001, "duration": 10.0,
+            "actors": [
+                {
+                    "key": 1, "name": "Attacker", "team": 1, "kind": "P", "dealt": 50000, "taken": 0, "heal": 0,
+                    "profile": {
+                        "unitId": 1001, "position": 2, "attrId": 1, "hitType": 1,
+                        "base": {"life": 100000, "power": 11000, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150},
+                        "live": {"maxLife": 100000, "power": 11000, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "healRate": 100, "evasion": 0},
+                        "skills": [],
+                    },
+                    "abilities": [],
+                },
+                {
+                    "key": 2, "name": "EmpEnemy", "team": 2, "kind": "P", "dealt": 0, "taken": 50000, "heal": 0,
+                    "profile": {
+                        "unitId": 1002, "position": 1, "attrId": 1, "hitType": 1,
+                        "base": {"life": 500000, "power": 100, "def": 1000, "mdef": 1000, "atkSpeed": 100, "critRate": 0, "critDmg": 150},
+                        "live": {"maxLife": 500000, "power": 100, "def": 1000, "mdef": 1000, "atkSpeed": 100, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "healRate": 100, "evasion": 0},
+                        "skills": [],
+                    },
+                    "abilities": [],
+                },
+                {
+                    "key": 3, "name": "シャーコット", "team": 2, "kind": "P", "dealt": 0, "taken": 0, "heal": 0,
+                    "profile": {
+                        "unitId": 30, "position": 2, "attrId": 3, "hitType": 2,
+                        "base": {"life": 500000, "power": 100, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critDmg": 150},
+                        "live": {"maxLife": 500000, "power": 100, "def": 0, "mdef": 0, "atkSpeed": 100, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "healRate": 100, "evasion": 0},
+                        "skills": [],
+                    },
+                    "abilities": [],
+                },
+            ],
+            "events": [
+                {"t": float(i), "type": "dmg", "atkKey": 1, "vicKey": 2, "amount": 8500, "nominal": 8500, "crit": False,
+                 "calc": {"hitType": 1, "attackPower": 11000, "defense": 1000, "effectiveDefense": 1000, "base": 10000, "dealtMult": 1.0, "takenMult": 0.85}}
+                for i in range(1, 6)
+            ],
+        }
+        tpl_emp_true = build_l2_template(emp_exp, cat, detect_battle_environment(emp_exp))
+        tpl_emp_true["maxSec"] = 6.0
+        tpl_emp_false = copy.deepcopy(tpl_emp_true)
+        u_emp_t = next(u for u in tpl_emp_true["units"] if u["name"] == "EmpEnemy")
+        next(u for u in tpl_emp_false["units"] if u["name"] == "EmpEnemy")["usedEmpTm"] = False
+        d_emp_true = next(u["dealt"] for u in _run_one_mc_trial(tpl_emp_true, seed=42, trial_idx=0)["units"] if u["name"] == "Attacker")
+        d_emp_false = next(u["dealt"] for u in _run_one_mc_trial(tpl_emp_false, seed=42, trial_idx=0)["units"] if u["name"] == "Attacker")
+        p3_0_minors_ok = (
+            "aoeHitsBackline" not in sp_firos_os
+            and abs(sp_firos_os.get("freezeDur", 0.0) - 5.0) < 1e-6
+            and not any(d.code == "CALC_FORMULA_BIAS" for d in audit_calc_residuals(brava_crit_exp))
+            and other_mone_aura["hp_to_atk_pct"] == 0.0
+            and u_emp_t.get("usedEmpTm") is True
+            and d_emp_true > 0.0 and d_emp_false > 0.0
+            and abs((d_emp_false / d_emp_true) - 0.85) < 0.01
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -7228,6 +7308,7 @@ def run_selftest():
             ("P2-2: ブラヴァ AB 97 Polypoid 50% power-split calc audit exemption & L2 2.0x attr advantage", p2_brava_polypoid_ok),
             ("P2-3: T.O.W.E.R.typeR OS《電脳掌都》 & [護霜]フィロス OS《聖夜の氷華》 parsing/coverage", p2_tower_firos_ok),
             ("P2-4: profile.liveStart preferred over polluted battle-end profile.live with fallback", p2_livestart_ok),
+            ("P3-0: Minor-1/2/3 & Nit-1/4 (no double teamAllDR on usedEmpTm, Polypoid crit, 5s freezeDur, strict Monemone)", p3_0_minors_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
