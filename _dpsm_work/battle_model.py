@@ -70,6 +70,31 @@ from dpsm_core import (
 # 1. Effect Specification & Masterdata Catalog
 # ---------------------------------------------------------------------------
 
+STATIC_PANEL_KEYS = frozenset({
+    "hp_pct", "atk_pct", "def_pct", "mdef_pct", "crit_rate", "crit_dmg",
+    "pen", "heal_rate", "evasion", "aspd_pct", "move_pct",
+    "main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct",
+    "main_eng_mdef_pct", "main_eng_aspd",
+})
+
+STATIC_PANEL_TIDS = frozenset({1, 6, 11, 16, 21, 26, 78, 80, 86, 88, 89, 90})
+
+# Supported runtime atomic cond predicates on 神器 / 刻印 (audited by model_audit B5)
+SUPPORTED_GEAR_CONDS = frozenset({
+    "HpRate", "IsVanguard", "IsRearguard", "Faction", "GiveTalent",
+    "ExistenceTime", "IsAutoSkill1Activated", "IsOverSkillActivated",
+    "PrivateGeneralCounter", "Frozen",
+})
+
+# Explicit registry of masterdata talents tracked as tag/skipped rather than direct DPS math
+KNOWN_UNMODELED_TALENTS = {
+    (54, 1012): "incarnation_summon_tracked_as_tag_only",
+    (90, 1012): "incarnation_summon_tracked_as_tag_only",
+    (10060, 1012): "incarnation_summon_tracked_as_tag_only",
+    (81, 6, 18): "on_kill_stacking_skipped_in_baseline",
+}
+
+
 def _empty_effect():
     return {
         "hp_pct": 0.0,            # In-battle %HP (artifacts/passives)
@@ -78,6 +103,8 @@ def _empty_effect():
         "main_eng_atk_pct": 0.0,  # Out-of-battle main engraving %ATK (【破壊】/【強獣】/【蝶舞】: multiplies in-battle Rate+%)
         "aura_water_hp_pct": 0.0, # Team-wide Water ally %HP aura (e.g. 水神クタアト, applies regardless of carrier element)
         "aura_water_atk_pct": 0.0,# Team-wide Water ally %ATK aura (e.g. 水神クタアト, applies regardless of carrier element)
+        "aura_all_atk_pct": 0.0,  # Team-wide ALL ally %ATK aura (e.g. クトゥルフの邪神像 id=10060 +10%)
+        "aura_van_periodic_heals": [], # Team-wide vanguard periodic heals [(interval_s, maxhp_pct)] (e.g. 色あせた光輪 10s 2%)
         "def_pct": 0.0,
         "main_eng_def_pct": 0.0,
         "mdef_pct": 0.0,
@@ -103,6 +130,7 @@ def _empty_effect():
         "os_crit_3s": 0.0,
         "os_aspd_5s": 0.0,
         "os_team_aspd_10s": 0.0,
+        "os_team_move_10s": 0.0,
         "dealt_all": [],          # list of multiplicative percentages e.g. [20, 5] -> *1.20*1.05
         "dealt_phys": [],
         "dealt_mag": [],
@@ -111,6 +139,8 @@ def _empty_effect():
         "block_enemy_vuln": [],
         "onhit_pdef_shred": 0.0,
         "onhit_mdef_shred": 0.0,
+        "onhit_pdef_shred_events": [], # list of (shred_pct, duration_s)
+        "onhit_mdef_shred_events": [], # list of (shred_pct, duration_s)
         "bonus_pen_atk_pct": 0.0, # #16: +10% per copy
         "as1_bonus_phys_pct": 0.0,
         "as1_bonus_mag_pct": 0.0,
@@ -128,6 +158,8 @@ def _empty_effect():
         "start_barrier_nostack": {},
         "resist_all_9": 0.0,
         "resist_burn": 0.0,
+        "incarnation_ids": [],    # list of tid=1012 incarnation summon IDs (e.g. 34001/34002/34003)
+        "unique_series": set(),   # set of seriesIds with isUnique / チーム内に一つまで
     }
 
 
@@ -151,10 +183,10 @@ def _merge_effects(eff_list):
         # In-battle ASPD buffs, 【撃速】, team-unique auras, and out-of-battle main-engraving % stats take max (never stack)
         for mk in (
             "main_eng_hp_pct", "main_eng_atk_pct", "main_eng_def_pct", "main_eng_mdef_pct",
-            "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s",
-            "aura_water_hp_pct", "aura_water_atk_pct", "oncrit_1s_cdmg",
+            "main_eng_aspd", "inbattle_aspd_max", "os_aspd_5s", "os_team_aspd_10s", "os_team_move_10s",
+            "aura_water_hp_pct", "aura_water_atk_pct", "aura_all_atk_pct", "oncrit_1s_cdmg",
         ):
-            if e[mk] > out[mk]:
+            if e.get(mk, 0.0) > out[mk]:
                 out[mk] = e[mk]
         for nk, nv in e["aspd_nostack"].items():
             out["aspd_nostack"][nk] = max(out["aspd_nostack"].get(nk, 0.0), nv)
@@ -165,9 +197,13 @@ def _merge_effects(eff_list):
             "dealt_status", "block_enemy_vuln",
             "taken_all_red", "taken_phys_red", "taken_mag_red",
             "taken_hp50_van_red", "taken_hp20_van_red",
-            "revives", "periodic_heals",
+            "revives", "periodic_heals", "aura_van_periodic_heals",
+            "onhit_pdef_shred_events", "onhit_mdef_shred_events",
+            "incarnation_ids",
         ):
-            out[lk].extend(e[lk])
+            out[lk].extend(e.get(lk) or ())
+        if e.get("unique_series"):
+            out["unique_series"].update(e["unique_series"])
         if e["os_invuln_3s"]:
             out["os_invuln_3s"] = True
     return out
@@ -357,7 +393,8 @@ class ModelCatalog:
         r = self.mutates.get(mut_id)
         if not r:
             return eff
-        is_van = (unit_ctx or {}).get("position", 1) == 1
+        pos = int((unit_ctx or {}).get("position") or 0)
+        is_van = (pos == 1)
         if r.get("conditionCategory") == 1 and not is_van:
             return eff
         if mut_id == 1:
@@ -377,7 +414,7 @@ class ModelCatalog:
         elif mut_id == 8:
             eff["os_team_aspd_10s"] += 5.0
         elif mut_id == 9:
-            eff["move_pct"] += 10.0
+            eff["os_team_move_10s"] = max(eff["os_team_move_10s"], 30.0)
         elif mut_id == 10:
             eff["as1_bonus_phys_pct"] += 20.0
         elif mut_id == 11:
@@ -395,13 +432,16 @@ class ModelCatalog:
         elif mut_id == 17:
             eff["os_first_cd_pct"] += 10.0
         elif mut_id == 18:
-            eff["onhit_pdef_shred"] += 5.0
+            eff["onhit_pdef_shred_events"].append((5.0, 5.0))
         elif mut_id == 19:
-            eff["onhit_mdef_shred"] += 5.0
+            eff["onhit_mdef_shred_events"].append((5.0, 5.0))
         elif mut_id == 20:
             eff["os_regen_3s_pct"] += 2.0
         elif mut_id == 21:
             eff["comeback_short_pct"] += 50.0
+        elif mut_id in (22, 27):
+            # Known on-kill mutates (move speed on kill / +10 flat ATK on kill): skipped in PvP baseline
+            pass
         elif mut_id == 23:
             eff["def_to_atk_pct"] += 50.0
         elif mut_id == 24:
@@ -409,15 +449,24 @@ class ModelCatalog:
         elif mut_id == 25:
             eff["hp_to_atk_pct"] += 2.0
         elif mut_id == 26:
-            eff["block_enemy_vuln"].append(10.0)
+            if is_van:
+                eff["block_enemy_vuln"].append(10.0)
         elif mut_id == 28:
-            eff["revives"].append(30.0)
+            if is_van:
+                eff["revives"].append(30.0)
         else:
-            # Generic fallback for synthetic/future mutates
+            # Generic fallback for synthetic/future mutates (guard timing & vanguard clause)
             txt = str(r.get("text") or "")
+            if ("前衛のみ" in txt or "前衛が装備時" in txt) and not is_van:
+                return eff
             for t in r.get("talents") or []:
                 tid = t.get("talentId")
+                timing = t.get("timing")
+                if timing not in (1, 2, 3, None):
+                    continue
                 val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+                if abs(val) >= 9000.0:
+                    continue
                 if tid == 1005:
                     eff["dealt_all"].append(val)
                 elif tid == 1006:
@@ -427,39 +476,58 @@ class ModelCatalog:
     def artifact_effect(self, art_id, unit_ctx=None, runtime_ab=None):
         eff = _empty_effect()
         r = self.artifacts_by_id.get(art_id)
-        pos = (unit_ctx or {}).get("position", 1)
+        # Fail-closed on missing position: only explicit pos==1 is vanguard, pos==2 is rearguard
+        pos = int((unit_ctx or {}).get("position") or 0)
         is_van = (pos == 1)
-        tribe_id = (unit_ctx or {}).get("tribeId", 0)
+        is_rear = (pos == 2)
         faction_id = int((unit_ctx or {}).get("factionId") or 0)
-        attr_id = (unit_ctx or {}).get("attrId", 0)
 
         if not r:
-            # Fallback to runtime ability talents (e.g. synthetic selftest fixtures)
+            # Fallback to runtime ability talents (e.g. uncataloged new artifacts / synthetic selftest fixtures)
             if runtime_ab:
                 for t in runtime_ab.get("talents") or []:
                     tid = t.get("type")
-                    pv = (t.get("p") or [0])[0]
+                    raw_p = t.get("p") or [0]
+                    try:
+                        pv = float(raw_p[0])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    if abs(pv) >= 9000.0:
+                        continue  # Guard sentinel params such as p=[99999]
                     cond = str(t.get("cond") or "")
+                    timing = str(t.get("timing") or "Passive")
                     if "Faction(1)" in cond and faction_id != 1:
+                        continue
+                    if "IsVanguard(1)" in cond and not is_van:
+                        continue
+                    if "IsRearguard(1)" in cond and not is_rear:
+                        continue
+                    if any(tok in cond for tok in (
+                        "HpRate(", "GiveTalent(", "IsOverSkillActivated(", "IsAutoSkill1Activated("
+                    )):
+                        continue
+                    if tid in STATIC_PANEL_TIDS and timing not in ("Passive", "Status", "1", "26"):
                         continue
                     if tid == 1005:
                         if "Frozen" in cond:
-                            eff["dealt_status"].append(("凍結", float(pv)))
+                            eff["dealt_status"].append(("凍結", pv))
                         else:
-                            eff["dealt_all"].append(float(pv))
+                            eff["dealt_all"].append(pv)
                     elif tid == 1006:
-                        eff["taken_all_red"].append(float(pv))
+                        eff["taken_all_red"].append(pv)
                     elif tid == 6:
-                        eff["atk_pct"] += float(pv)
+                        eff["atk_pct"] += pv
                     elif tid == 1:
-                        eff["hp_pct"] += float(pv)
+                        eff["hp_pct"] += pv
                     elif tid == 86:
-                        eff["pen"] += float(pv)
+                        eff["pen"] += pv
             return eff
 
         txt = " ".join(str(r.get("text") or "").split())
         series = r.get("seriesId", art_id)
         nostack = "重複しない" in txt
+        if r.get("isUnique") or "チーム内に一つまで" in txt:
+            eff["unique_series"].add(series)
 
         # Series-exact handling for multi-clause conditional artifacts, backed by talent params
         tals = r.get("talents") or []
@@ -467,6 +535,18 @@ class ModelCatalog:
         for t in tals:
             val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
             p_by_tid[t.get("talentId")].append((val, t))
+
+        # Track incarnation summons (tid=1012: クトゥルフ/ハスター/ダゴン) gated by vanguard/rearguard clause
+        if p_by_tid.get(1012):
+            inc_ok = True
+            if "前衛が装備時" in txt:
+                inc_ok = is_van
+            elif "後衛が装備時" in txt:
+                inc_ok = is_rear
+            if inc_ok:
+                for v, _ in p_by_tid.get(1012, []):
+                    if v > 0:
+                        eff["incarnation_ids"].append(int(round(v)))
 
         # Status conditions in text (poison / burn / freeze)
         if "凍結状態の敵" in txt:
@@ -544,9 +624,12 @@ class ModelCatalog:
             return eff
 
         if "クトゥルフの邪神像" in (r.get("name") or ""):
-            # Self +20% + team all +10% = +30% on carrier
-            for v, _ in p_by_tid.get(6, []):
-                eff["atk_pct"] += v
+            # Grades 1-3: self +5/10/15% ATK; Grade 4 (id=10060): self +20% ATK + team-wide ALL allies +10% ATK aura
+            vals = [v for v, _ in p_by_tid.get(6, [])]
+            if vals:
+                eff["atk_pct"] += vals[0]
+                if len(vals) >= 2:
+                    eff["aura_all_atk_pct"] = max(eff["aura_all_atk_pct"], vals[1])
             return eff
 
         if "ダゴンの邪神像" in (r.get("name") or ""):
@@ -567,6 +650,14 @@ class ModelCatalog:
                     eff["low50_def_pct"] += dvals[1]
             return eff
 
+        if "魔法の笛" in (r.get("name") or ""):
+            for v, _ in p_by_tid.get(16, []):
+                eff["mdef_pct"] += v
+            if is_van:
+                for v, _ in p_by_tid.get(1006, []):
+                    eff["taken_mag_red"].append(v)
+            return eff
+
         if "時蝕者の塵" in (r.get("name") or ""):
             for v, _ in p_by_tid.get(1021, []):
                 eff["periodic_heals"].append((5.0, v))
@@ -581,8 +672,9 @@ class ModelCatalog:
             hvals = [v for v, _ in p_by_tid.get(1021, [])]
             if hvals:
                 eff["periodic_heals"].append((5.0, hvals[0]))
-                if len(hvals) > 1 and is_van:
-                    eff["periodic_heals"].append((10.0, hvals[1]))
+                if len(hvals) > 1:
+                    # 2nd 1021 has cond=GiveTalent(1)+ExistenceTime(300) (no IsVanguard gate): heals ALL allied vanguards
+                    eff["aura_van_periodic_heals"].append((10.0, hvals[1]))
             return eff
 
         if "水晶玉" in (r.get("name") or ""):
@@ -591,7 +683,8 @@ class ModelCatalog:
             return eff
 
         # General talent loop for standard passive/combat artifacts
-        van_only_1006 = ("前衛のみ" in txt)
+        van_only = ("前衛のみ" in txt)
+        rear_only = ("後衛のみ" in txt)
         mag_1005 = ("魔法攻撃の与ダメージ" in txt)
         mag_1006 = ("魔法被ダメージ" in txt or "魔法攻撃の被ダメージ" in txt)
         for t in tals:
@@ -600,6 +693,10 @@ class ModelCatalog:
             val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
             if timing == 18:
                 continue  # on-kill stacking skipped in 1v1/PvP baseline unless triggered
+            if tid in STATIC_PANEL_TIDS and timing not in (1, 26, None):
+                continue  # Hard invariant: non-Passive talents never write into STATIC_PANEL_KEYS
+            if (van_only and not is_van) or (rear_only and not is_rear):
+                continue
             if tid == 1:
                 eff["hp_pct"] += val
             elif tid == 6:
@@ -609,7 +706,8 @@ class ModelCatalog:
             elif tid == 16:
                 eff["mdef_pct"] += val
             elif tid == 17:
-                eff["onhit_mdef_shred"] += val * 0.35
+                dur_f = float(t["param"][1][0]) if (len(t.get("param") or []) >= 2 and t["param"][1]) else 30.0
+                eff["onhit_mdef_shred_events"].append((val, max(0.1, dur_f / 30.0)))
             elif tid == 21:
                 eff["move_pct"] += val
             elif tid == 26:
@@ -636,13 +734,137 @@ class ModelCatalog:
                 else:
                     eff["dealt_all"].append(val)
             elif tid == 1006:
-                if van_only_1006 and not is_van:
-                    continue
                 if mag_1006:
                     eff["taken_mag_red"].append(val)
                 else:
                     eff["taken_all_red"].append(val)
         return eff
+
+
+def run_masterdata_contract_audit(catalog):
+    """C1.1 + C3: Differential sensitivity & static/dynamic isolation contract probe over masterdata."""
+    violations = []
+    if catalog is None:
+        return ["catalog is None"]
+
+    ctx_van_rlyeh = {"position": 1, "factionId": 1, "attrId": 3, "hitType": 1}
+    ctx_rear_rlyeh = {"position": 2, "factionId": 1, "attrId": 3, "hitType": 1}
+    ctx_pos0_rlyeh = {"position": 0, "factionId": 1, "attrId": 3, "hitType": 1}
+    ctx_van_arkham = {"position": 1, "factionId": 3, "attrId": 3, "hitType": 1}
+    ctx_van_f0 = {"position": 1, "factionId": 0, "attrId": 3, "hitType": 1}
+
+    tid_to_static_key = {
+        1: "hp_pct",
+        6: "atk_pct",
+        11: "def_pct",
+        16: "mdef_pct",
+        21: "move_pct",
+        78: "crit_rate",
+        80: "crit_dmg",
+        86: "pen",
+        88: "heal_rate",
+        90: "evasion",
+    }
+
+    rows_to_check = list(catalog.top_artifacts or catalog.artifacts_by_id.values())
+    for r in rows_to_check:
+        aid = r.get("id")
+        nm = str(r.get("name") or f"art#{aid}")
+        txt = " ".join(str(r.get("text") or "").split())
+        tals = r.get("talents") or []
+
+        eff_van = catalog.artifact_effect(aid, ctx_van_rlyeh)
+        eff_rear = catalog.artifact_effect(aid, ctx_rear_rlyeh)
+        eff_pos0 = catalog.artifact_effect(aid, ctx_pos0_rlyeh)
+
+        has_van_kw = ("前衛のみ" in txt or "前衛が装備時" in txt)
+        has_rear_kw = ("後衛のみ" in txt or "後衛が装備時" in txt)
+        if has_van_kw:
+            if eff_van == eff_rear:
+                violations.append(f"[C1.1] art#{aid}({nm}): vanguard clause produced identical effect for pos=1 vs pos=2")
+            if not has_rear_kw and eff_pos0 != eff_rear:
+                violations.append(f"[C1.1] art#{aid}({nm}): missing position=0 failed OPEN (must equal pos=2)")
+        if has_rear_kw:
+            if eff_rear == eff_van:
+                violations.append(f"[C1.1] art#{aid}({nm}): rearguard clause produced identical effect for pos=2 vs pos=1")
+            if not has_van_kw and eff_pos0 != eff_van:
+                violations.append(f"[C1.1] art#{aid}({nm}): missing position=0 failed OPEN for rearguard clause")
+
+        if "勢力" in txt:
+            eff_f1 = catalog.artifact_effect(aid, ctx_van_rlyeh)
+            eff_f2 = catalog.artifact_effect(aid, ctx_van_arkham)
+            eff_f0 = catalog.artifact_effect(aid, ctx_van_f0)
+            if eff_f1 == eff_f2:
+                violations.append(f"[C1.1] art#{aid}({nm}): faction clause produced identical effect for factionId=1 vs 3")
+            if eff_f0 != eff_f2:
+                violations.append(f"[C1.1] art#{aid}({nm}): factionId=0 failed OPEN (must equal non-matching faction)")
+
+        if any(k in txt for k in ("味方全て", "味方前衛", "味方後衛")):
+            has_aura = (
+                eff_van["aura_water_hp_pct"] > 0.0
+                or eff_van["aura_water_atk_pct"] > 0.0
+                or eff_van["aura_all_atk_pct"] > 0.0
+                or bool(eff_van["aura_van_periodic_heals"])
+            )
+            if not has_aura:
+                violations.append(f"[C1.1] art#{aid}({nm}): team aura text wrote no aura_* field")
+
+        if r.get("isUnique") or "チーム内に一つまで" in txt:
+            if not eff_van["unique_series"]:
+                violations.append(f"[C1.1] art#{aid}({nm}): unique artifact did not populate unique_series")
+
+        # C3: Static/dynamic separation invariants
+        tids_present = collections.defaultdict(list)
+        for t in tals:
+            tid = t.get("talentId")
+            timing = t.get("timing")
+            val = float(t["param"][0][0]) if (t.get("param") and t["param"][0]) else 0.0
+            tids_present[tid].append((timing, val))
+
+        for tid, skey in tid_to_static_key.items():
+            entries = tids_present.get(tid) or []
+            if entries and all(tm not in (1, 26, None) for tm, _ in entries):
+                if abs(eff_van.get(skey, 0.0)) > 1e-6:
+                    violations.append(f"[C3] art#{aid}({nm}): non-Passive tid={tid} leaked into static {skey}={eff_van[skey]}")
+
+        if "会心時1秒間" in txt and tids_present.get(80):
+            tot_80 = sum(v for _, v in tids_present[80])
+            if eff_van["oncrit_1s_cdmg"] <= 0.0 or eff_van["crit_dmg"] >= tot_80 - 1e-6:
+                violations.append(f"[C3] art#{aid}({nm}): dynamic 1s on-crit critDmg leaked into static crit_dmg={eff_van['crit_dmg']}")
+        if "オーバースキル発動中" in txt and tids_present.get(6):
+            tot_6 = sum(v for _, v in tids_present[6])
+            if eff_van["os_atk_pct"] <= 0.0 or eff_van["atk_pct"] >= tot_6 - 1e-6:
+                violations.append(f"[C3] art#{aid}({nm}): OS-only ATK% leaked into static atk_pct={eff_van['atk_pct']}")
+        if "味方全ての攻撃力" in txt and tids_present.get(6):
+            tot_6 = sum(v for _, v in tids_present[6])
+            if eff_van["aura_all_atk_pct"] <= 0.0 or eff_van["atk_pct"] >= tot_6 - 1e-6:
+                violations.append(f"[C3] art#{aid}({nm}): team aura ATK% leaked into self static atk_pct={eff_van['atk_pct']}")
+        if "現在耐久が50%以下" in txt and tids_present.get(11):
+            tot_11 = sum(v for _, v in tids_present[11])
+            if eff_van["low50_def_pct"] <= 0.0 or eff_van["def_pct"] >= tot_11 - 1e-6:
+                violations.append(f"[C3] art#{aid}({nm}): low-HP DEF% leaked into static def_pct={eff_van['def_pct']}")
+        if tids_present.get(17) and any(tm == 2 for tm, _ in tids_present[17]):
+            if eff_van["onhit_mdef_shred"] != 0.0 or not eff_van["onhit_mdef_shred_events"]:
+                violations.append(f"[C3] art#{aid}({nm}): on-hit shred must use dynamic onhit_mdef_shred_events, not flat onhit_mdef_shred={eff_van['onhit_mdef_shred']}")
+
+    # Also verify engraving_mutate contract (vanguard fail-closed & static/dynamic isolation)
+    empty_eff = _empty_effect()
+    for mid, mr in sorted((catalog.mutates or {}).items()):
+        mtxt = str(mr.get("text") or "")
+        is_van_mut = (mr.get("conditionCategory") == 1) or ("前衛のみ" in mtxt)
+        if is_van_mut:
+            if catalog.mutate_effect(mid, ctx_rear_rlyeh) != empty_eff:
+                violations.append(f"[C1.1] mut#{mid}: vanguard-only mutate leaked onto pos=2")
+            if catalog.mutate_effect(mid, ctx_pos0_rlyeh) != empty_eff:
+                violations.append(f"[C1.1] mut#{mid}: vanguard-only mutate failed OPEN on pos=0")
+        m_eff = catalog.mutate_effect(mid, ctx_van_rlyeh)
+        for sk in STATIC_PANEL_KEYS:
+            if abs(m_eff.get(sk, 0.0)) > 1e-6:
+                violations.append(f"[C3] mut#{mid}: dynamic mutate wrote non-zero static key {sk}={m_eff[sk]}")
+        if m_eff["onhit_pdef_shred"] != 0.0 or m_eff["onhit_mdef_shred"] != 0.0:
+            violations.append(f"[C3] mut#{mid}: on-hit shred wrote flat scalar instead of dynamic *_shred_events")
+
+    return violations
 
 
 # ---------------------------------------------------------------------------
@@ -884,13 +1106,28 @@ def _infer_mode_hp_scale(data):
 def _loadout_water_aura(loadout, catalog):
     hp_p = 0.0
     atk_p = 0.0
+    all_atk_p = 0.0
+    van_heals_by_iv = {}
     if loadout is None:
-        return {"water_hp_pct": 0.0, "water_atk_pct": 0.0}
+        return {
+            "water_hp_pct": 0.0,
+            "water_atk_pct": 0.0,
+            "all_atk_pct": 0.0,
+            "van_periodic_heals": [],
+        }
     for aid in (loadout.artifacts or ()):
         ef = catalog.artifact_effect(aid, None)
         hp_p = max(hp_p, float(ef.get("aura_water_hp_pct") or 0.0))
         atk_p = max(atk_p, float(ef.get("aura_water_atk_pct") or 0.0))
-    return {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+        all_atk_p = max(all_atk_p, float(ef.get("aura_all_atk_pct") or 0.0))
+        for iv, pct in (ef.get("aura_van_periodic_heals") or ()):
+            van_heals_by_iv[iv] = max(van_heals_by_iv.get(iv, 0.0), float(pct))
+    return {
+        "water_hp_pct": hp_p,
+        "water_atk_pct": atk_p,
+        "all_atk_pct": all_atk_p,
+        "van_periodic_heals": sorted(van_heals_by_iv.items()),
+    }
 
 
 def _extract_team_stat_conv_aura(team_actors):
@@ -943,19 +1180,43 @@ def _extract_team_stat_conv_aura(team_actors):
 
 
 def _other_team_water_aura(team_loadouts, exclude_name, catalog, team_actors=None):
-    """Compute highest 水神クタアト Water aura from OTHER teammates + team-wide stat->ATK conversion auras."""
+    """Compute highest team artifact auras (水神クタアト Water, クトゥルフ +10% ALL ATK, 色あせた光輪 vanguard heal)
+    from OTHER teammates + team-wide stat->ATK conversion auras."""
     hp_p = 0.0
     atk_p = 0.0
+    all_atk_p = 0.0
+    van_heals_by_iv = {}
     for uname, lo in (team_loadouts or {}).items():
         if uname == exclude_name:
             continue
         au = _loadout_water_aura(lo, catalog)
         hp_p = max(hp_p, au["water_hp_pct"])
         atk_p = max(atk_p, au["water_atk_pct"])
-    out = {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+        all_atk_p = max(all_atk_p, au["all_atk_pct"])
+        for iv, pct in (au.get("van_periodic_heals") or ()):
+            van_heals_by_iv[iv] = max(van_heals_by_iv.get(iv, 0.0), float(pct))
+    out = {
+        "water_hp_pct": hp_p,
+        "water_atk_pct": atk_p,
+        "all_atk_pct": all_atk_p,
+        "van_periodic_heals": sorted(van_heals_by_iv.items()),
+    }
     if team_actors is not None:
         out.update(_extract_team_stat_conv_aura(team_actors))
     return out
+
+
+def _effective_periodic_heals(eff, other_aura, is_van):
+    """Combine unit's own periodic heals with team-wide vanguard periodic heal auras (e.g. 色あせた光輪)."""
+    heals = list((eff or {}).get("periodic_heals") or ())
+    if is_van:
+        by_iv = {}
+        for iv, pct in ((eff or {}).get("aura_van_periodic_heals") or ()):
+            by_iv[iv] = max(by_iv.get(iv, 0.0), float(pct))
+        for iv, pct in ((other_aura or {}).get("van_periodic_heals") or ()):
+            by_iv[iv] = max(by_iv.get(iv, 0.0), float(pct))
+        heals.extend(sorted(by_iv.items()))
+    return heals
 
 
 def _pick_clean_live(prof):
@@ -1000,6 +1261,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     is_water = (unit_ctx.get("attrId") == 3)
     aura_water_hp0 = max(eff0["aura_water_hp_pct"], float(other_aura0.get("water_hp_pct", 0.0))) if is_water else 0.0
     aura_water_atk0 = max(eff0["aura_water_atk_pct"], float(other_aura0.get("water_atk_pct", 0.0))) if is_water else 0.0
+    aura_all_atk0 = max(eff0["aura_all_atk_pct"], float(other_aura0.get("all_atk_pct", 0.0)))
 
     live_hp = float(live.get("maxLife") or base.get("life") or 100000)
     live_atk = float(live.get("power") or base.get("power") or 10000)
@@ -1145,16 +1407,16 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
                         l2_skill_hp_atk_in_live = min(non_gear_atk_add0, exp_sk_add)
 
     panel_atk_mult0 = max(0.1, 1.0 + eff0["main_eng_atk_pct"] / 100.0)
-    inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + aura_water_atk0 + eff0["atk_pct"]) / 100.0)
+    inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + aura_water_atk0 + aura_all_atk0 + eff0["atk_pct"]) / 100.0)
     implicit_inb_atk_pct = 0.0
     if rate_base_samples:
         panel_atk0 = statistics.median(rate_base_samples)
         if 1.0 <= panel_atk0 <= atk_pre_conv0 + 5.0:
             implicit_inb_atk_pct = max(
                 0.0,
-                (atk_pre_conv0 / max(1.0, panel_atk0) - 1.0) * 100.0 - passives["atk"] - aura_water_atk0 - eff0["atk_pct"],
+                (atk_pre_conv0 / max(1.0, panel_atk0) - 1.0) * 100.0 - passives["atk"] - aura_water_atk0 - aura_all_atk0 - eff0["atk_pct"],
             )
-            inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + implicit_inb_atk_pct + aura_water_atk0 + eff0["atk_pct"]) / 100.0)
+            inb_atk_mult0 = max(0.1, 1.0 + (passives["atk"] + implicit_inb_atk_pct + aura_water_atk0 + aura_all_atk0 + eff0["atk_pct"]) / 100.0)
             atk_chassis = panel_atk0 / panel_atk_mult0
         else:
             atk_chassis = atk_pre_conv0 / (panel_atk_mult0 * inb_atk_mult0)
@@ -1164,6 +1426,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     return {
         "unit_ctx": unit_ctx,
         "liveSource": live_src,
+        "critNoCapApprox": ("critRateNoCap" not in live),
         "passives": passives,
         "eff0": eff0,
         "other_team_aura0": other_aura0,
@@ -1210,6 +1473,7 @@ def rebuild_stats(chassis, catalog, new_loadout, other_team_aura=None):
     is_water = (chassis["unit_ctx"].get("attrId") == 3)
     aura_water_hp = max(eff["aura_water_hp_pct"], float((other_aura or {}).get("water_hp_pct", 0.0))) if is_water else 0.0
     aura_water_atk = max(eff["aura_water_atk_pct"], float((other_aura or {}).get("water_atk_pct", 0.0))) if is_water else 0.0
+    aura_all_atk = max(eff["aura_all_atk_pct"], float((other_aura or {}).get("all_atk_pct", 0.0)))
     imp_hp = float(chassis.get("implicit_inb_hp_pct", 0.0))
     hp = (
         chassis["hp_chassis"]
@@ -1224,7 +1488,7 @@ def rebuild_stats(chassis, catalog, new_loadout, other_team_aura=None):
     aspd = chassis["aspd_chassis"] * (1.0 + pot_aspd / 100.0) * (1.0 + eff["main_eng_aspd"] / 100.0) * (1.0 + inb_aspd / 100.0)
     panel_atk_mult = max(0.1, 1.0 + eff["main_eng_atk_pct"] / 100.0)
     imp_atk = float(chassis.get("implicit_inb_atk_pct", 0.0))
-    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + aura_water_atk + eff["atk_pct"]) / 100.0)
+    inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + aura_water_atk + aura_all_atk + eff["atk_pct"]) / 100.0)
     panel_atk = chassis["atk_chassis"] * panel_atk_mult
     atk_base = panel_atk * inb_atk_mult
     team_hp_conv = float((other_aura or {}).get("hp_to_atk_pct", 0.0))
@@ -1873,6 +2137,20 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
     oncrit_cd0 = float(eff0.get("oncrit_1s_cdmg") or 0.0)
     oncrit_cd1 = float(eff1.get("oncrit_1s_cdmg") or 0.0)
     mean_prev1s = float(ucache.get("meanPrev1sHits") or 0.0)
+    total_obs_hits = sum(float(h.get("count", 1.0)) for h in ucache["outHits"])
+    obs_hit_rate = total_obs_hits / max(1.0, float(ucache["duration"]))
+
+    def _eff_shred_pct(eff_obj, is_phys, spd_scale=1.0):
+        ev_key = "onhit_pdef_shred_events" if is_phys else "onhit_mdef_shred_events"
+        leg_key = "onhit_pdef_shred" if is_phys else "onhit_mdef_shred"
+        total = float(eff_obj.get(leg_key) or 0.0)
+        for spct, dur_s in (eff_obj.get(ev_key) or ()):
+            if spct <= 0.0 or dur_s <= 0.0:
+                continue
+            rate = max(0.05, obs_hit_rate * max(0.2, spd_scale))
+            uptime = 1.0 - math.exp(-rate * dur_s)
+            total += spct * uptime
+        return total
 
     def _eff_crit_mult(cr_pct, base_cd_pct, oncrit_bonus, prev_1s, spd_scale=1.0):
         cr = max(0.0, min(1.0, cr_pct / 100.0))
@@ -1911,8 +2189,10 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
             d_os_atk = ch["atk_chassis"] * (1.0 + eff1["main_eng_atk_pct"] / 100.0) * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
             atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h) + d_os_atk)
             pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
-            shred_pct = eff1["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff1["onhit_mdef_shred"]
-            shred0_pct = eff0["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff0["onhit_mdef_shred"]
+            aspd_s = _aspd_ratio_for_hit(h)
+            is_phys_h = h["hitType"] in (1, 5)
+            shred_pct = _eff_shred_pct(eff1, is_phys_h, aspd_s)
+            shred0_pct = _eff_shred_pct(eff0, is_phys_h, 1.0)
             raw_d = h["rawDef"] * max(0.5, 1.0 - (shred_pct - shred0_pct) / 100.0)
             eff_d1 = math.floor(raw_d * (100.0 - st1["penetration"]) / 100.0)
             base1 = max(math.floor(pow1 * 0.05), pow1 - eff_d1)
@@ -1920,7 +2200,6 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
             df0_a = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             df1_a = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
             dealt_r_a = df1_a / max(1e-6, df0_a)
-            aspd_s = _aspd_ratio_for_hit(h)
             c0_a = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
             c1_a = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
             ec0_a = _eff_crit_mult(c0_a, st0["critDmg"], oncrit_cd0, h_prev1s, 1.0)
@@ -1934,12 +2213,14 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
         d_os_atk = ch["atk_chassis"] * (1.0 + eff1["main_eng_atk_pct"] / 100.0) * ((eff1["os_atk_pct"] - eff0["os_atk_pct"]) / 100.0) if h["inOs"] else 0.0
         atk1 = max(1.0, h["atk0"] + _delta_atk_for_hit(h) + d_os_atk)
         pow1 = h["pow0"] * (atk1 / max(1.0, h["atk0"]))
+        aspd_ratio = _aspd_ratio_for_hit(h) if (h["isNormalCadence"] or h.get("isDebufferTraitProc")) else 1.0
 
         if h["hitType"] == 3:
             base1 = pow1
         else:
-            shred_pct = eff1["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff1["onhit_mdef_shred"]
-            shred0_pct = eff0["onhit_pdef_shred"] if h["hitType"] in (1, 5) else eff0["onhit_mdef_shred"]
+            is_phys_h = h["hitType"] in (1, 5)
+            shred_pct = _eff_shred_pct(eff1, is_phys_h, aspd_ratio)
+            shred0_pct = _eff_shred_pct(eff0, is_phys_h, 1.0)
             raw_d = h["rawDef"] * max(0.5, 1.0 - (shred_pct - shred0_pct) / 100.0)
             eff_d1 = math.floor(raw_d * (100.0 - st1["penetration"]) / 100.0)
             base1 = max(math.floor(pow1 * 0.05), pow1 - eff_d1)
@@ -1948,8 +2229,6 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
         df0 = _dealt_factor(eff0, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
         df1 = _dealt_factor(eff1, h["hitType"], h["hpPct"], h["vicStatuses"], h["vicBlocking"])
         dealt_ratio = df1 / max(1e-6, df0)
-
-        aspd_ratio = _aspd_ratio_for_hit(h) if (h["isNormalCadence"] or h.get("isDebufferTraitProc")) else 1.0
         c0 = min(climit, max(0.0, st0["critRateNoCap"] + (eff0["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff0["os_crit_3s"] if h["inOs3s"] else 0.0)))
         c1 = min(climit, max(0.0, st1["critRateNoCap"] + (eff1["as1_crit_3s"] if h["inAs13s"] else 0.0) + (eff1["os_crit_3s"] if h["inOs3s"] else 0.0)))
         ec0 = _eff_crit_mult(c0, st0["critDmg"], oncrit_cd0, h_prev1s, 1.0)
@@ -2019,15 +2298,18 @@ def evaluate_loadout_l1(ucache, catalog, cand_loadout, other_team_aura=None):
     hr_ratio = (st1["healRate"] / max(1.0, st0["healRate"])) if st0["healRate"] > 0 else (st1["healRate"] / 100.0)
     eva_factor = (1.0 - st1["evasion"] / 100.0) / max(0.01, 1.0 - st0["evasion"] / 100.0)
 
-    # Periodic heal delta schedule from artifacts/mutates
+    # Periodic heal delta schedule from artifacts/mutates (including team-wide vanguard periodic heal auras)
     extra_heals = []
     dur = ucache["duration"]
-    for iv, pct in eff1["periodic_heals"]:
+    is_van_u = (ch["unit_ctx"].get("position") == 1)
+    other_aura_cur = ch.get("other_team_aura0")
+    other_aura_new = other_aura_cur if other_team_aura is None else other_team_aura
+    for iv, pct in _effective_periodic_heals(eff1, other_aura_new, is_van_u):
         t_cur = iv
         while t_cur <= dur:
             extra_heals.append((t_cur, max_hp * (pct / 100.0) * (st1["healRate"] / 100.0)))
             t_cur += iv
-    for iv, pct in eff0["periodic_heals"]:
+    for iv, pct in _effective_periodic_heals(eff0, other_aura_cur, is_van_u):
         t_cur = iv
         while t_cur <= dur:
             extra_heals.append((t_cur, -st0["maxLife"] * (pct / 100.0) * (st0["healRate"] / 100.0)))
@@ -3013,6 +3295,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "healRateMult": st["healRate"] / 100.0,
             "evaProb": st["evasion"] / 100.0,
             "eff": eff,
+            "periodicHeals": _effective_periodic_heals(eff, other_aura1, pos == 1),
             "engageT": engage_t,
             "atkInterval": atk_interval,
             "atkAnimSec": atk_anim_sec,
@@ -3448,7 +3731,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 continue
             if check_hp_step:
                 refresh_max_hp(su, t)
-            for iv, pct in su["u"]["eff"]["periodic_heals"]:
+            for iv, pct in su["u"].get("periodicHeals", su["u"]["eff"]["periodic_heals"]):
                 if abs((t % iv) - dt) < 1e-5 and t >= iv - 0.01:
                     apply_heal(su, su["maxHp"] * (pct * 0.01), t, rev_by_team[su["u"]["team"]])
 
@@ -4886,27 +5169,37 @@ def _evaluate_l2_calibration(env, base_mc, bt, export_data=None):
     return None
 
 
-def _extract_item_tactical_tags(loadout, catalog):
+def _extract_item_tactical_tags(loadout, catalog, unit_ctx=None):
     """Extract non-DPS tactical utility tags from a Loadout's artifacts & mutates."""
     tags = {}
     if loadout is None or catalog is None:
         return tags
+    ctx_probe = unit_ctx if unit_ctx is not None else {"position": 1}
     for aid in (loadout.artifacts or ()):
         r = catalog.artifacts_by_id.get(aid) or {}
         nm = str(r.get("name") or f"art#{aid}")
         txt = str(r.get("text") or "")
-        ef = catalog.artifact_effect(aid, None)
+        ef = catalog.artifact_effect(aid, ctx_probe)
         if ef.get("inbattle_aspd_max", 0.0) > 0.0 or "時の砂時計" in nm or "攻撃速度" in txt:
             tags.setdefault("ASPD_TIMING", []).append(nm)
         if ef.get("os_first_cd_pct", 0.0) > 0.0 or "クールタイム" in txt:
             tags.setdefault("CD_CYCLE", []).append(nm)
-        if ef.get("aura_water_hp_pct", 0.0) > 0.0 or ef.get("aura_water_atk_pct", 0.0) > 0.0 or "水神クタアト" in nm or "味方全" in txt or "属性の味方" in txt:
+        if (
+            ef.get("aura_water_hp_pct", 0.0) > 0.0
+            or ef.get("aura_water_atk_pct", 0.0) > 0.0
+            or ef.get("aura_all_atk_pct", 0.0) > 0.0
+            or bool(ef.get("aura_van_periodic_heals"))
+            or "水神クタアト" in nm
+            or "味方全" in txt
+            or "味方前衛" in txt
+            or "属性の味方" in txt
+        ):
             tags.setdefault("TEAM_AURA", []).append(nm)
         if ef.get("revives") or ef.get("start_barrier_nostack") or any(k in txt for k in ("復活", "無敵", "バリア", "解除", "反転")):
             tags.setdefault("UTILITY_PROC", []).append(nm)
     for eng in (loadout.engravings or ()):
         for mid in (eng.get("mutates") or ()):
-            ef = catalog.mutate_effect(mid, None)
+            ef = catalog.mutate_effect(mid, ctx_probe)
             mtxt = str((catalog.mutates.get(mid) or {}).get("text") or f"mut#{mid}")
             if ef.get("os_team_aspd_10s", 0.0) > 0.0 or ef.get("os_aspd_5s", 0.0) > 0.0:
                 tags.setdefault("ASPD_TIMING", []).append(mtxt[:20])
@@ -4918,7 +5211,7 @@ def _extract_item_tactical_tags(loadout, catalog):
 
 
 def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_overrides=None, l2_cal=None):
-    """Layer A5 (P0 + Post-P2): Flag timing/CD/aura removals, evasion-shield-CC collapse risks, and low-ROI reforges."""
+    """Layer A5 (P0 + Post-P2 + C4): Flag timing/CD/aura removals, unique conflicts, shield/heal-cut risks, and low-ROI reforges."""
     all_diags = []
     cand_diag_map = {}
     if not isinstance(export_data, dict):
@@ -4927,6 +5220,7 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
     actors_by_name = {}
     enemy_names = set()
     ally_total_dealt = 0.0
+    ally_unique_owners = {}  # seriesId -> set of ally unit names wearing it
     for a, _ in _group_non_summon_actors(export_data):
         if a.get("kind") == "C":
             continue
@@ -4934,8 +5228,29 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
         if a.get("team") == 1:
             actors_by_name[nm] = a
             ally_total_dealt += float(a.get("dealt") or 0.0)
+            lo_a = extract_actor_loadout(a, catalog)
+            for aid in (lo_a.artifacts or ()):
+                ef_u = catalog.artifact_effect(aid, None)
+                for sid in (ef_u.get("unique_series") or ()):
+                    ally_unique_owners.setdefault(sid, set()).add(nm)
         else:
             enemy_names.add(nm)
+
+    # Observed received/self healing per ally unit (for C4 Heal-Cut guard on 腐食の毒薬)
+    heal_received_by_name = {}
+    key_to_ally_name = {}
+    for a, akeys in _group_non_summon_actors(export_data):
+        if a.get("team") == 1 and a.get("kind") != "C":
+            nm = a.get("name") or ""
+            for ak in akeys:
+                key_to_ally_name[ak] = nm
+            heal_received_by_name[nm] = max(heal_received_by_name.get(nm, 0.0), float(a.get("heal") or 0.0))
+    for ev in (export_data.get("events") or ()):
+        if ev.get("type") == "heal" and ev.get("friendly") is not False:
+            vk = ev.get("vicKey")
+            nm = key_to_ally_name.get(vk)
+            if nm:
+                heal_received_by_name[nm] = heal_received_by_name.get(nm, 0.0) + max(0.0, float(ev.get("amount") or 0.0))
 
     shield_by_name = {}
     st_blk = export_data.get("shieldTrace")
@@ -4978,8 +5293,6 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
     def _check_pair(uname, cur_l, new_l, target_tag=None, team_keeps_water_aura=False):
         act = actors_by_name.get(uname)
         sens, reasons = _is_tactical_sensitive(uname, act)
-        if not sens:
-            return []
         old_tags = _extract_item_tactical_tags(cur_l, catalog)
         new_tags = _extract_item_tactical_tags(new_l, catalog)
         out = []
@@ -4988,6 +5301,8 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
             ("CD_CYCLE", "TACTICAL_TIMING_RISK", "奥义初动/循环轴（可能打断团队技能链衔接）"),
             ("TEAM_AURA", "TEAM_AURA_REMOVAL_RISK", "全队光环收益（若未由其他队友接棒将损失全队属性）"),
         ):
+            if tag_key != "TEAM_AURA" and not sens:
+                continue
             if tag_key == "TEAM_AURA" and team_keeps_water_aura:
                 continue
             old_items = old_tags.get(tag_key) or []
@@ -5006,6 +5321,106 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
                     affectedUnits=[uname],
                 ))
         return out
+
+    def _check_c4_cross_dimension_risks(uname, opt, cand):
+        """C4: Check unique conflict, HP->shield break cascade, and heal-cut sustain drop."""
+        extra = []
+        act = actors_by_name.get(uname)
+        b_ev = opt.get("baselineEval") or {}
+        c_ev = cand.get("eval") or {}
+        b_st = b_ev.get("stats") or {}
+        c_st = c_ev.get("stats") or {}
+        cand_l = cand.get("loadout")
+
+        # 1) Unique artifact conflict with another teammate (e.g. under --no-exclude-teammate-unique)
+        if cand_l is not None:
+            for aid in (cand_l.artifacts or ()):
+                ef_u = catalog.artifact_effect(aid, None)
+                for sid in (ef_u.get("unique_series") or ()):
+                    others = sorted(o for o in ally_unique_owners.get(sid, set()) if o != uname)
+                    if others:
+                        nm_art = str((catalog.artifacts_by_id.get(aid) or {}).get("name") or f"art#{aid}")
+                        extra.append(DiagnosticItem(
+                            code="UNIQUE_ARTIFACT_CONFLICT",
+                            severity="WARN",
+                            layer="A_TACTICAL",
+                            scope="recommendation",
+                            target=f"{uname} / {nm_art}",
+                            title=f"队内唯一神器【{nm_art}】与队友冲突（需换人）",
+                            evidence={"unit": uname, "artifact": nm_art, "seriesId": sid, "teammateOwners": others},
+                            suspectedCause=f"【{nm_art}】限队内装备 1 件，当前已由队友 {', '.join(others)} 佩戴，不能免费白嫖",
+                            userAction=f"若要给【{uname}】换装【{nm_art}】，必须同时为 {', '.join(others)} 规划替代神器并用团队 What-If 评估净收益",
+                            affectedUnits=[uname] + others,
+                        ))
+
+        if not b_st or not c_st:
+            return extra
+        pos = int(((act.get("profile") or {}).get("position") if act else 0) or (opt.get("unitCtx") or {}).get("position") or 0)
+        if pos == 0:
+            pos = 1 if (opt.get("shieldObs") or shield_by_name.get(uname)) else 2
+        if pos != 1:
+            return extra
+
+        # 2) HP -> Shield -> HP80 Cascade
+        b_hp = float(b_st.get("maxLife") or 0.0)
+        c_hp = float(c_st.get("maxLife") or 0.0)
+        sh = opt.get("shieldObs") or shield_by_name.get(uname) or {}
+        sh_abs = float(sh.get("absorbed") or 0.0)
+        sh_last = float(sh.get("lastLife") or 0.0)
+        sh_breaks = int(sh.get("breaks") or 0)
+        eff_new = c_st.get("eff") or {}
+        has_hp80 = bool(eff_new.get("dealt_hp80_van"))
+        if b_hp > 0.0 and (c_hp - b_hp) / b_hp <= -0.10:
+            hp_drop_pct = (c_hp - b_hp) / b_hp * 100.0
+            sh_ratio = sh_abs / b_hp
+            proj_last = sh_last - (b_hp - c_hp) * 0.5
+            if (sh_ratio >= 0.25 or sh_breaks >= 1 or has_hp80) and (proj_last <= 0.0 or sh_breaks >= 1):
+                extra.append(DiagnosticItem(
+                    code="HP_SHIELD_BREAK_RISK",
+                    severity="WARN",
+                    layer="A_TACTICAL",
+                    scope="recommendation",
+                    target=f"{uname} / 最大耐久({hp_drop_pct:+.1f}%)",
+                    title=f"大幅降低最大耐久({hp_drop_pct:+.1f}%)存在护盾/续航缩水破盾风险",
+                    evidence={
+                        "unit": uname,
+                        "curMaxHp": round(b_hp, 1),
+                        "newMaxHp": round(c_hp, 1),
+                        "hpDeltaPct": round(hp_drop_pct, 1),
+                        "shieldAbsorbRatio": round(sh_ratio, 2),
+                        "projShieldMargin": round(proj_last, 1),
+                        "hasHp80Dmg": has_hp80,
+                    },
+                    suspectedCause="拆除血量装会同步缩水按最大耐久结算的护盾基数与周期回血，容易提前破盾并打断 HP≥80% 增伤",
+                    userAction=f"更换前请确认【{uname}】降低最大耐久后不会提前破盾或跌破 80% 血线",
+                    affectedUnits=[uname],
+                ))
+
+        # 3) Heal-Cut Sustain Guard (e.g. equipping 腐食の毒薬 -75% healRate on a heal-reliant vanguard)
+        b_hr = float(b_st.get("healRate") if b_st.get("healRate") is not None else 100.0)
+        c_hr = float(c_st.get("healRate") if c_st.get("healRate") is not None else 100.0)
+        if c_hr - b_hr <= -50.0 and b_hp > 0.0:
+            obs_heal = float(opt.get("healObs") if opt.get("healObs") is not None else heal_received_by_name.get(uname, 0.0))
+            heal_ratio = obs_heal / b_hp
+            if heal_ratio >= 0.50:
+                extra.append(DiagnosticItem(
+                    code="HEAL_CUT_SUSTAIN_RISK",
+                    severity="WARN",
+                    layer="A_TACTICAL",
+                    scope="recommendation",
+                    target=f"{uname} / 回復率({b_hr:.0f}%->{c_hr:.0f}%)",
+                    title=f"大幅削减回复率({b_hr:.0f}%→{c_hr:.0f}%)存在前卫断续航风险",
+                    evidence={
+                        "unit": uname,
+                        "curHealRate": round(b_hr, 1),
+                        "newHealRate": round(c_hr, 1),
+                        "obsHealToMaxHp": round(heal_ratio, 2),
+                    },
+                    suspectedCause=f"该前卫实机受疗/自疗达最大耐久的 {heal_ratio:.2f} 倍；装备减疗神器（如腐食の毒薬 -75%）将大幅削弱续航与 HP≥80% 维持能力",
+                    userAction=f"给【{uname}】换装减疗神器前，请确认队友护盾/治疗足以兜住生存与血线",
+                    affectedUnits=[uname],
+                ))
+        return extra
 
     def _check_evasion_shield_risk(uname, opt, cand):
         act = actors_by_name.get(uname)
@@ -5133,6 +5548,7 @@ def audit_tactical_intent_guardrail(opt_results, export_data, catalog, whatif_ov
             eva_diag = _check_evasion_shield_risk(uname, opt, cand)
             if eva_diag is not None:
                 diags.append(eva_diag)
+            diags.extend(_check_c4_cross_dimension_risks(uname, opt, cand))
             roi_diag = _annotate_roi(uname, opt, cand)
             if roi_diag is not None and idx == 0:
                 all_diags.append(roi_diag)
@@ -7707,6 +8123,154 @@ def run_selftest():
             and ef_dag_arkham["crit_rate"] == 10.0
         )
 
+        # 62. C1.1 + C3: Masterdata differential sensitivity & static/dynamic isolation contract probe on real masterdata
+        real_cat = ModelCatalog(MASTERDATA_DIR) if os.path.isdir(MASTERDATA_DIR) else cat
+        md_contract_violations = run_masterdata_contract_audit(real_cat)
+        c1_c3_masterdata_ok = (len(md_contract_violations) == 0 and len(real_cat.top_artifacts) >= 1)
+        if not c1_c3_masterdata_ok:
+            print("  [DEBUG C1.1/C3]", md_contract_violations[:5])
+
+        # 63. H-01: クトゥルフの邪神像 (id=10060) splits self +20% ATK vs team-wide ALL allies +10% ATK aura (non-stacking)
+        cat.artifacts_by_id[10060] = {
+            "id": 10060, "seriesId": 49, "grade": 4, "isUnique": True, "name": "クトゥルフの邪神像",
+            "text": "攻撃力+20％、味方全ての攻撃力+10%\r\n前衛が装備時クトゥルフの化身を付与\r\nチーム内に一つまで",
+            "talents": [
+                {"talentId": 1012, "timing": 1, "param": [[34001]]},
+                {"talentId": 6, "timing": 1, "param": [[20]]},
+                {"talentId": 6, "timing": 1, "param": [[10]]},
+            ],
+        }
+        ef_cth_v = cat.artifact_effect(10060, {"position": 1, "factionId": 1, "attrId": 5})
+        ef_cth_r = cat.artifact_effect(10060, {"position": 2, "factionId": 1, "attrId": 5})
+        cth_team = {"A": Loadout(artifacts=[10060]), "B": Loadout()}
+        cth_aura_for_b = _other_team_water_aura(cth_team, "B", cat)
+        cth_mate_act = {
+            "key": 2, "name": "B", "team": 1, "kind": "P", "dealt": 1000, "taken": 0,
+            "profile": {
+                "unitId": 2, "position": 2, "factionId": 3, "attrId": 1, "hitType": 1,
+                "base": {"life": 10000, "power": 10000, "def": 200, "mdef": 200, "atkSpeed": 100, "critRate": 0, "critDmg": 150},
+                "live": {"maxLife": 10000, "power": 11000, "def": 200, "mdef": 200, "atkSpeed": 100, "critRate": 0, "critDmg": 150, "healRate": 100, "evasion": 0},
+            },
+            "abilities": [],
+        }
+        ch_cth_b = extract_unit_chassis(cth_mate_act, cat, Loadout(), other_team_aura=cth_aura_for_b)
+        st_cth_b_drop = rebuild_stats(ch_cth_b, cat, Loadout(), other_team_aura={"water_hp_pct": 0.0, "water_atk_pct": 0.0, "all_atk_pct": 0.0})
+        st_cth_b_equip = rebuild_stats(ch_cth_b, cat, Loadout(artifacts=[10060]), other_team_aura=cth_aura_for_b)
+        h01_cthulhu_aura_ok = (
+            abs(ef_cth_v["atk_pct"] - 20.0) < 1e-6
+            and abs(ef_cth_v["aura_all_atk_pct"] - 10.0) < 1e-6
+            and ef_cth_v["incarnation_ids"] == [34001]
+            and ef_cth_r["incarnation_ids"] == []
+            and abs(cth_aura_for_b["all_atk_pct"] - 10.0) < 1e-6
+            and abs(st_cth_b_drop["power"] - 10000.0) < 1.0
+            and abs(st_cth_b_equip["power"] - 13000.0) < 1.0
+        )
+
+        # 64. H-02: 太古の魔力水晶 (id=10160) & mut_id=19 use unified dynamic shred events (no hardcoded *0.35)
+        cat.artifacts_by_id[10160] = {
+            "id": 10160, "seriesId": 43, "grade": 4, "isUnique": False, "name": "太古の魔力水晶",
+            "text": "魔法攻撃の与ダメージ+10%\r\n攻撃時、1秒間対象の魔法防御-15%",
+            "talents": [
+                {"talentId": 1005, "timing": 1, "param": [[10]]},
+                {"talentId": 17, "timing": 2, "param": [[15], [30]]},
+            ],
+        }
+        cat.mutates[19] = {
+            "id": 19, "text": "攻撃した敵の魔法防御が5秒間5%低下", "conditionCategory": 0,
+            "talents": [{"talentId": 17, "timing": 2, "param": [[5], [150]]}],
+        }
+        ef_crys = cat.artifact_effect(10160, {"position": 2, "factionId": 1, "attrId": 3})
+        ef_m19 = cat.mutate_effect(19, {"position": 2})
+        h02_dynamic_shred_ok = (
+            ef_crys["onhit_mdef_shred"] == 0.0
+            and ef_crys["onhit_mdef_shred_events"] == [(15.0, 1.0)]
+            and ef_crys["dealt_mag"] == [10.0]
+            and ef_m19["onhit_mdef_shred"] == 0.0
+            and ef_m19["onhit_mdef_shred_events"] == [(5.0, 5.0)]
+        )
+
+        # 65. H-03: 色あせた光輪 (id=10170) on rearguard distributes 10s 2% periodic heal aura to vanguard teammates
+        cat.artifacts_by_id[10170] = {
+            "id": 10170, "seriesId": 64, "grade": 4, "isUnique": True, "name": "色あせた光輪",
+            "text": "最大耐久+20％、5秒ごとに最大耐久の6%分の耐久を回復\r\nさらに10秒ごとに味方前衛の耐久を最大耐久の2%分回復\r\nチーム内に一つまで",
+            "talents": [
+                {"talentId": 1, "timing": 1, "param": [[20]]},
+                {"talentId": 1021, "timing": 1, "param": [[6], [101], [0]]},
+                {"talentId": 1004, "timing": 1, "param": [[1]]},
+                {"talentId": 1021, "timing": 1, "param": [[2], [101], [0]]},
+            ],
+        }
+        ef_halo_rear = cat.artifact_effect(10170, {"position": 2})
+        halo_team = {"RearSupp": Loadout(artifacts=[10170]), "VanTank": Loadout()}
+        halo_aura_for_van = _other_team_water_aura(halo_team, "VanTank", cat)
+        van_heals_eff = _effective_periodic_heals(_empty_effect(), halo_aura_for_van, True)
+        rear_heals_eff = _effective_periodic_heals(_empty_effect(), halo_aura_for_van, False)
+        h03_halo_aura_ok = (
+            ef_halo_rear["periodic_heals"] == [(5.0, 6.0)]
+            and ef_halo_rear["aura_van_periodic_heals"] == [(10.0, 2.0)]
+            and halo_aura_for_van["van_periodic_heals"] == [(10.0, 2.0)]
+            and van_heals_eff == [(10.0, 2.0)]
+            and rear_heals_eff == []
+        )
+
+        # 66. H-04 + H-06: Fail-closed position=0 & hardened runtime_ab fallback (IsVanguard/HpRate/timing!=Passive/p=99999)
+        ef_pois_pos0 = cat.artifact_effect(10110, {})
+        ef_pois_pos1 = cat.artifact_effect(10110, {"position": 1})
+        rt_ab_bad = {
+            "id": 99991, "name": "未知神器",
+            "talents": [
+                {"type": 6, "timing": "Passive", "cond": "IsVanguard(1)", "p": [25, 0, 0]},
+                {"type": 6, "timing": "Passive", "cond": "IsOverSkillActivated(1)", "p": [15, 0, 0]},
+                {"type": 78, "timing": "Passive", "cond": "GiveTalent(1)", "p": [99999, 0, 0]},
+                {"type": 6, "timing": "Attack", "cond": "", "p": [40, 0, 0]},
+                {"type": 1, "timing": "Passive", "cond": "", "p": [12, 0, 0]},
+            ],
+        }
+        ef_rt_rear = cat.artifact_effect(99991, {"position": 2}, runtime_ab=rt_ab_bad)
+        ef_rt_van = cat.artifact_effect(99991, {"position": 1}, runtime_ab=rt_ab_bad)
+        h04_h06_failclosed_ok = (
+            ef_pois_pos0["dealt_all"] == []
+            and len(ef_pois_pos1["dealt_all"]) >= 1
+            and abs(ef_rt_rear["hp_pct"] - 12.0) < 1e-6
+            and ef_rt_rear["atk_pct"] == 0.0
+            and ef_rt_rear["crit_rate"] == 0.0
+            and abs(ef_rt_van["atk_pct"] - 25.0) < 1e-6
+        )
+
+        # 67. C4: L1 cross-dimension guardrails (UNIQUE_ARTIFACT_CONFLICT, HP_SHIELD_BREAK_RISK, HEAL_CUT_SUSTAIN_RISK, TEAM_AURA)
+        c4_exp = {
+            "quest": 9999, "duration": 60.0,
+            "actors": [
+                {"key": 1, "name": "前卫主C", "team": 1, "kind": "P", "dealt": 5000000, "taken": 500000, "heal": 800000,
+                 "profile": {"unitId": 1, "position": 1},
+                 "abilities": [{"slot": 9, "slotName": "神器", "id": 10060, "name": "クトゥルフの邪神像"}]},
+                {"key": 2, "name": "队友A", "team": 1, "kind": "P", "dealt": 3000000, "taken": 0,
+                 "profile": {"unitId": 2, "position": 2},
+                 "abilities": [{"slot": 9, "slotName": "神器", "id": 10121, "name": "バルザイの偃月刀"}]},
+            ],
+            "shieldTrace": {"units": [{"key": 1, "name": "前卫主C", "absorbed": 450000, "peak": 450000, "lastLife": 50000, "absorbs": []}]},
+        }
+        c4_opts = [{
+            "unit": "前卫主C", "objective": "dps",
+            "currentLoadout": Loadout(artifacts=[10060]),
+            "baselineEval": {"stats": {"maxLife": 1000000.0, "evasion": 0.0, "healRate": 100.0, "eff": {"dealt_hp80_van": [20.0]}}},
+            "shieldObs": {"absorbed": 450000.0, "peak": 450000.0, "lastLife": 50000.0, "breaks": 0},
+            "survivalObs": {"deaths": 0, "minHpPct": 85.0},
+            "topCandidates": [{
+                "loadout": Loadout(artifacts=[10121, 10110]),
+                "dmgDeltaPct": 12.0, "ehpDeltaPct": -20.0,
+                "eval": {"stats": {"maxLife": 800000.0, "evasion": 0.0, "healRate": 25.0, "eff": {"dealt_hp80_van": [20.0]}}},
+            }],
+        }]
+        c4_diags, _ = audit_tactical_intent_guardrail(c4_opts, c4_exp, cat)
+        c4_codes = {d.code for d in c4_diags}
+        c4_guardrails_ok = {
+            "TEAM_AURA_REMOVAL_RISK",
+            "UNIQUE_ARTIFACT_CONFLICT",
+            "HP_SHIELD_BREAK_RISK",
+            "HEAL_CUT_SUSTAIN_RISK",
+        }.issubset(c4_codes)
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -7769,6 +8333,12 @@ def run_selftest():
             ("Post-P2: EVASION_SHIELD_CC_RISK flags vanguard evasion drop under heavy shieldTrace/HP>=80%", evasion_shield_cc_guard_ok),
             ("Post-P2: Reforge cost classification & LOW_ROI_REFORGE_RISK gate low-value swaps", reforge_cost_roi_ok),
             ("Post-P2: Faction(1) checks factionId==1 (Rlyeh) instead of tribeId==1 (prevents non-Rlyeh Dagon leak)", faction_dagon_ok),
+            ("C1.1+C3: Masterdata differential sensitivity & static/dynamic isolation contract probe", c1_c3_masterdata_ok),
+            ("H-01: クトゥルフの邪神像 splits self +20% ATK vs team-wide +10% ATK aura (non-stacking)", h01_cthulhu_aura_ok),
+            ("H-02: 太古の魔力水晶 & mut#19 use unified dynamic shred events (no hardcoded *0.35)", h02_dynamic_shred_ok),
+            ("H-03: 色あせた光輪 on rearguard grants 10s 2% periodic heal aura to vanguard teammates", h03_halo_aura_ok),
+            ("H-04+H-06: Fail-closed position=0 & hardened runtime_ab fallback (IsVanguard/timing/p>=9000)", h04_h06_failclosed_ok),
+            ("C4: L1 cross-dimension guardrails (unique conflict, HP->shield break, heal-cut, team aura)", c4_guardrails_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

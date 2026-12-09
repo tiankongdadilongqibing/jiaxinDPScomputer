@@ -41,7 +41,7 @@ from dpsm_core import (
     summarize_diagnostics,
 )
 
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 
 OBS_STATS = (
     ("maxLife", "maxLife", 10.0),
@@ -183,12 +183,16 @@ def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
             "team": 1 if a.get("team") == 1 else 2,
             "kind": a.get("kind") or ("P" if a.get("team") == 1 else "E"),
             "position": prof.get("position") or (1 if (a.get("taken") or 0) > 0 else 2),
+            "rawPosition": prof.get("position"),
             "attrId": prof.get("attrId", 0),
             "attrName": prof.get("attrName", ""),
             "tribeId": prof.get("tribeId", 0),
             "factionId": int(prof.get("factionId") or 0),
             "factionName": prof.get("factionName", ""),
             "hitType": prof.get("hitType", 1),
+            "classId": prof.get("classId"),
+            "readErrors": int(prof.get("readErrors") or 0),
+            "hasLiveStart": isinstance(prof.get("liveStart"), dict) and float((prof.get("liveStart") or {}).get("maxLife") or 0.0) > 0.0,
             "dealt": float(a.get("dealt") or 0.0),
             "taken": float(a.get("taken") or 0.0),
             "base": dict(base),
@@ -454,6 +458,7 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
     mid_buff_power_skipped = 0
     volatile_downgraded = 0
     live_start_pairs = 0
+    gear_stat_errs = collections.defaultdict(list)  # (art_id, stat_name) -> list of signed rel_err_pct
 
     for bkey, obs_list in buckets.items():
         if len(obs_list) < 2:
@@ -546,14 +551,22 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                         obs_v = float(live_y.get(live_k) or 0.0)
                         pred_v = float(pred_y.get(pred_k) or 0.0)
                     diff = pred_v - obs_v
+                    denom = max(1.0, abs(obs_v))
+                    is_vol = (live_k in unit_volatile_stats) or (
+                        (not both_live_start) and live_k in _INHERENT_VOLATILE_END_STATS and (nx < 2 or ny < 2)
+                    )
+                    if not is_vol and live_k in ("maxLife", "power", "def", "mdef", "critRateNoCap", "critDmg", "healRate"):
+                        signed_err_pct = (diff / denom) * 100.0
+                        arts_x = set(lox.artifacts or ())
+                        arts_y = set(loy.artifacts or ())
+                        for aid in (arts_y - arts_x):
+                            gear_stat_errs[(aid, live_k)].append(signed_err_pct)
+                        for aid in (arts_x - arts_y):
+                            gear_stat_errs[(aid, live_k)].append(-signed_err_pct)
                     if abs(diff) < abs_floor:
                         continue
-                    denom = max(1.0, abs(obs_v))
                     rel = abs(diff) / denom
                     if rel > stat_tol:
-                        is_vol = (live_k in unit_volatile_stats) or (
-                            (not both_live_start) and live_k in _INHERENT_VOLATILE_END_STATS and (nx < 2 or ny < 2)
-                        )
                         mismatches.append({
                             "stat": live_k,
                             "observed": round(obs_v, 2),
@@ -630,11 +643,44 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                             affectedUnits=[ax["name"]],
                         ))
 
+    # C3: Per-gear systematic residual bias attribution (n >= 5, |median| >= 2.0%, IQR < 1.0%)
+    gear_bias_flagged = 0
+    for (aid, stat_k), vals in sorted(gear_stat_errs.items()):
+        if len(vals) < 5:
+            continue
+        sv = sorted(vals)
+        med = statistics.median(sv)
+        q25 = sv[max(0, (len(sv) - 1) // 4)]
+        q75 = sv[min(len(sv) - 1, (3 * (len(sv) - 1)) // 4)]
+        iqr = q75 - q25
+        if abs(med) >= 2.0 and iqr < 1.0:
+            gear_bias_flagged += 1
+            anm = _art_name(catalog, aid)
+            diags.append(DiagnosticItem(
+                code="GEAR_RESIDUAL_BIAS",
+                severity="WARN",
+                layer="B_STAT_AB",
+                scope="corpus",
+                target=f"{anm}(id={aid}) / {stat_k}",
+                title=f"神器【{anm}】在 {stat_k} 上存在系统性残差偏移 {med:+.2f}% (n={len(vals)})",
+                evidence={
+                    "artifactId": aid,
+                    "artifactName": anm,
+                    "stat": stat_k,
+                    "samples": len(vals),
+                    "medianErrPct": round(med, 2),
+                    "iqrPct": round(iqr, 2),
+                },
+                suspectedCause="该装备在多次跨战报换装中呈现稳定同向偏差（低 IQR），疑似动态词条混入静态面板或光环口径有误",
+                userAction=f"核查 battle_model.py 中【{anm}】(id={aid}) 对 {stat_k} 的解析逻辑",
+            ))
+
     return diags, ab_pairs_meta, {
         "pairsTested": pairs_tested,
         "liveStartPairs": live_start_pairs,
         "midBuffPowerSkipped": mid_buff_power_skipped,
         "volatileDowngraded": volatile_downgraded,
+        "gearBiasFlagged": gear_bias_flagged,
     }
 
 
@@ -913,16 +959,339 @@ def run_corpus_coverage_audit(snapshots, catalog, top_n=10):
     return diags, leaderboard
 
 
+def run_gear_contract_audit(snapshots, catalog):
+    """Module B5 (C1.2): Audit runtime 神器/刻印 cond predicates, non-Passive static tids, and sentinel params (>=9000)."""
+    diags = []
+    unsupported_conds = collections.defaultdict(lambda: {"count": 0, "items": set(), "samples": [], "tids": set(), "timings": set()})
+    unhandled_dyn_static = collections.defaultdict(lambda: {"count": 0, "items": set(), "samples": []})
+    sentinel_leaks = collections.defaultdict(lambda: {"count": 0, "items": set(), "samples": []})
+    gear_talents_scanned = 0
+    sentinel_checked = 0
+
+    for snap in (snapshots or ()):
+        fname = snap.get("file") or ""
+        for a in (snap.get("allyActors") or []) + (snap.get("enemyActors") or []):
+            for ab in (a.get("abilities") or []):
+                slot_nm = str(ab.get("slotName") or "")
+                slot_id = ab.get("slot")
+                if slot_nm not in ("神器", "刻印") and slot_id not in (9, 10):
+                    continue
+                is_art = (slot_nm == "神器" or slot_id == 9)
+                slot_label = "神器" if is_art else "刻印"
+                item_nm = str(ab.get("name") or f"{slot_label}#{ab.get('id')}")
+                ab_id = ab.get("id")
+                for t in (ab.get("talents") or []):
+                    gear_talents_scanned += 1
+                    tid = t.get("type")
+                    timing = str(t.get("timing") or "")
+                    cond = str(t.get("cond") or "")
+
+                    # 1) Atomic cond predicate coverage against bm.SUPPORTED_GEAR_CONDS
+                    if cond:
+                        for part in cond.split("+"):
+                            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", part.strip())
+                            if not m:
+                                continue
+                            pred = m.group(1)
+                            if pred not in bm.SUPPORTED_GEAR_CONDS:
+                                rec = unsupported_conds[(slot_label, pred)]
+                                rec["count"] += 1
+                                rec["items"].add(item_nm)
+                                if tid is not None:
+                                    rec["tids"].add(tid)
+                                if timing:
+                                    rec["timings"].add(timing)
+                                if fname and fname not in rec["samples"] and len(rec["samples"]) < 3:
+                                    rec["samples"].append(fname)
+
+                    # 2) Non-Passive static-panel tid isolation check
+                    if tid in bm.STATIC_PANEL_TIDS and timing not in ("Passive", "Status", "1", "26", ""):
+                        is_isolated = False
+                        if is_art:
+                            ef_chk = catalog.artifact_effect(ab_id, {"position": 1, "factionId": 1}, runtime_ab=ab)
+                            is_isolated = (ab_id in catalog.artifacts_by_id) or all(abs(ef_chk.get(k, 0.0)) < 1e-6 for k in bm.STATIC_PANEL_KEYS)
+                        else:
+                            norm_nm = " ".join(item_nm.split())
+                            mid = catalog.mutates_by_text.get(norm_nm)
+                            if mid is not None:
+                                ef_m = catalog.mutate_effect(mid, {"position": 1})
+                                is_isolated = all(abs(ef_m.get(k, 0.0)) < 1e-6 for k in bm.STATIC_PANEL_KEYS)
+                        if not is_isolated:
+                            rec = unhandled_dyn_static[(slot_label, tid, timing)]
+                            rec["count"] += 1
+                            rec["items"].add(item_nm)
+                            if fname and fname not in rec["samples"] and len(rec["samples"]) < 3:
+                                rec["samples"].append(fname)
+
+                    # 3) Sentinel parameter guard (e.g. p=[99999] on OS +50% crit 3s), excluding tid=1012 incarnation IDs
+                    raw_p = t.get("p") or []
+                    if raw_p and tid != 1012:
+                        try:
+                            p0 = float(raw_p[0])
+                        except (TypeError, ValueError):
+                            p0 = 0.0
+                        if abs(p0) >= 9000.0:
+                            sentinel_checked += 1
+                            leaked = False
+                            if is_art:
+                                ef_chk = catalog.artifact_effect(ab_id, {"position": 1, "factionId": 1}, runtime_ab=ab)
+                                leaked = any(abs(ef_chk.get(k, 0.0)) >= 1000.0 for k in bm.STATIC_PANEL_KEYS)
+                            else:
+                                norm_nm = " ".join(item_nm.split())
+                                mid = catalog.mutates_by_text.get(norm_nm)
+                                if mid is not None:
+                                    ef_m = catalog.mutate_effect(mid, {"position": 1})
+                                    leaked = any(abs(ef_m.get(k, 0.0)) >= 1000.0 for k in bm.STATIC_PANEL_KEYS)
+                            if leaked:
+                                rec = sentinel_leaks[(slot_label, tid, int(p0))]
+                                rec["count"] += 1
+                                rec["items"].add(item_nm)
+                                if fname and fname not in rec["samples"] and len(rec["samples"]) < 3:
+                                    rec["samples"].append(fname)
+
+    for (slot_label, pred), rec in sorted(unsupported_conds.items()):
+        diags.append(DiagnosticItem(
+            code="UNSUPPORTED_GEAR_COND",
+            severity="BLOCK",
+            layer="B_CONTRACT",
+            scope="corpus",
+            target=f"{slot_label} / cond={pred}",
+            title=f"实机装备出现未受支持条件谓词 {pred} ({rec['count']} 次)",
+            evidence={
+                "slot": slot_label,
+                "condPredicate": pred,
+                "occurrences": rec["count"],
+                "items": sorted(rec["items"])[:4],
+                "tids": sorted(rec["tids"])[:4],
+                "timings": sorted(rec["timings"])[:4],
+                "samples": rec["samples"],
+            },
+            suspectedCause=f"实机战报中出现解析器未接入的装备条件谓词 `{pred}`，可能被静默当成无条件常驻生效",
+            userAction=f"在 battle_model.py 中核实并接入 `{pred}` 条件语义后，再将其加入 SUPPORTED_GEAR_CONDS",
+        ))
+
+    for (slot_label, tid, timing), rec in sorted(unhandled_dyn_static.items()):
+        diags.append(DiagnosticItem(
+            code="UNHANDLED_DYNAMIC_STATIC_TID",
+            severity="BLOCK",
+            layer="B_CONTRACT",
+            scope="corpus",
+            target=f"{slot_label} / tid={tid}@{timing}",
+            title=f"非 Passive 装备词条 tid={tid}({timing}) 未做动态分流",
+            evidence={
+                "slot": slot_label,
+                "tid": tid,
+                "timing": timing,
+                "occurrences": rec["count"],
+                "items": sorted(rec["items"])[:4],
+                "samples": rec["samples"],
+            },
+            suspectedCause="触发型静态属性词条若直接写入静态面板，会污染 extract_unit_chassis 面板反推",
+            userAction=f"在 battle_model.py 中为 tid={tid}@{timing} 添加动态分流字段并确保不写入 STATIC_PANEL_KEYS",
+        ))
+
+    for (slot_label, tid, p0), rec in sorted(sentinel_leaks.items()):
+        diags.append(DiagnosticItem(
+            code="SENTINEL_PARAM_LEAK",
+            severity="BLOCK",
+            layer="B_CONTRACT",
+            scope="corpus",
+            target=f"{slot_label} / tid={tid} p0={p0}",
+            title=f"装备占位参数 p0={p0} 泄漏进入静态面板数值",
+            evidence={"slot": slot_label, "tid": tid, "p0": p0, "items": sorted(rec["items"])[:4], "samples": rec["samples"]},
+            suspectedCause="异常大占位参数（如 99999）被当成普通百分比直接累加到静态属性",
+            userAction="在解析路径中添加 abs(pv) >= 9000 保护或显式映射该条目语义",
+        ))
+
+    return diags, {
+        "b5GearTalentsScanned": gear_talents_scanned,
+        "b5UnsupportedConds": len(unsupported_conds),
+        "b5UnhandledDynStatic": len(unhandled_dyn_static),
+        "b5SentinelChecked": sentinel_checked,
+        "b5SentinelLeaks": len(sentinel_leaks),
+    }
+
+
+def run_profile_integrity_audit(snapshots, masterdata_dir=DEFAULT_MASTERDATA_DIR):
+    """Module B6 (C2): Player profile field zero-entropy, masterdata FK domain, liveStart & readErrors audit."""
+    diags = []
+    unit_fields = {}        # unitId -> dict of latest non-None profile fields
+    unit_faction_v70 = {}   # unitId -> factionId (only from v1.7.70+ exports)
+    live_start_total = 0
+    live_start_missing = 0
+    read_error_actors = 0
+    read_error_samples = []
+
+    for snap in (snapshots or ()):
+        ver_t = _parse_version_tuple(snap.get("version"))
+        dur = float(snap.get("duration") or 0.0)
+        fname = snap.get("file") or ""
+        for a in (snap.get("allyActors") or []) + (snap.get("enemyActors") or []):
+            if a.get("kind") != "P":
+                continue
+            if int(a.get("readErrors") or 0) > 0:
+                read_error_actors += 1
+                if fname and fname not in read_error_samples and len(read_error_samples) < 3:
+                    read_error_samples.append(f"{fname}:{a.get('name')}")
+            uid = a.get("unitId")
+            if uid is None:
+                continue
+            if a.get("team") == 1 and ver_t >= (1, 7, 69) and dur > 5.0:
+                live_start_total += 1
+                if not a.get("hasLiveStart") and a.get("liveSource") != "liveStart":
+                    live_start_missing += 1
+
+            rec = unit_fields.setdefault(uid, {})
+            for fk in ("tribeId", "attrId", "hitType", "classId"):
+                v = a.get(fk)
+                if v is not None and fk not in rec:
+                    rec[fk] = v
+            raw_pos = a.get("rawPosition") if a.get("rawPosition") is not None else a.get("position")
+            if raw_pos is not None and "position" not in rec:
+                rec["position"] = raw_pos
+            if ver_t >= (1, 7, 70):
+                unit_faction_v70[uid] = int(a.get("factionId") or 0)
+
+    tribe_valid_ids = set()
+    if masterdata_dir:
+        tribe_rows = bm._core_read_master_rows(masterdata_dir, "tribe")
+        for tr in tribe_rows:
+            if isinstance(tr.get("id"), int):
+                tribe_valid_ids.add(tr["id"])
+
+    n_units = len(unit_fields)
+    zero_entropy_errors = 0
+    fk_errors = 0
+
+    def _check_field(field_name, vals_map, valid_domain=None, deprecated=False):
+        nonlocal zero_entropy_errors, fk_errors
+        vals = [v for v in vals_map.values() if v is not None]
+        if len(vals) < 5:
+            return
+        uniq = set(vals)
+        if len(uniq) <= 1:
+            if deprecated:
+                diags.append(DiagnosticItem(
+                    code="PROFILE_DEPRECATED_FIELD_ZERO_ENTROPY",
+                    severity="INFO",
+                    layer="B_PROFILE",
+                    scope="corpus",
+                    target=f"profile.{field_name}",
+                    title=f"已知废弃字段 profile.{field_name} 全员恒定为 {next(iter(uniq))}",
+                    evidence={"field": field_name, "distinctUnits": len(vals), "uniqueValues": sorted(uniq), "deprecated": True},
+                    suspectedCause="该字段在游戏底层恒为常量（如 CharacterDataBase.Tribe 恒为 1），已标为废弃禁止用于势力判定",
+                    userAction="保持使用 profile.factionId 替代，切勿在解析器中重新引用该字段",
+                ))
+            else:
+                zero_entropy_errors += 1
+                diags.append(DiagnosticItem(
+                    code="PROFILE_FIELD_ZERO_ENTROPY",
+                    severity="BLOCK",
+                    layer="B_PROFILE",
+                    scope="corpus",
+                    target=f"profile.{field_name}",
+                    title=f"profile.{field_name} 在 {len(vals)} 名角色上零熵恒定为 {next(iter(uniq))}",
+                    evidence={"field": field_name, "distinctUnits": len(vals), "uniqueValues": sorted(uniq)},
+                    suspectedCause="C# 侧 IL2CPP 字段读取疑似错读了静态枚举/常量属性或字段偏移失效",
+                    userAction=f"立即核查 ActorProfileProbe.cs 对 {field_name} 的读取链与主数据值域",
+                ))
+
+        if valid_domain:
+            hits = sum(1 for v in vals if v in valid_domain)
+            hit_rate = hits / len(vals)
+            if hit_rate < 0.95:
+                bad_samples = sorted({v for v in vals if v not in valid_domain})[:5]
+                if deprecated:
+                    diags.append(DiagnosticItem(
+                        code="PROFILE_DEPRECATED_FIELD_FK_MISS",
+                        severity="INFO",
+                        layer="B_PROFILE",
+                        scope="corpus",
+                        target=f"profile.{field_name}",
+                        title=f"已知废弃字段 profile.{field_name} 与主数据外键命中率 {hit_rate*100:.1f}%",
+                        evidence={"field": field_name, "distinctUnits": len(vals), "fkHitRate": round(hit_rate, 3), "invalidValues": bad_samples},
+                        suspectedCause="该字段值域与 masterdata 字典完全脱节（例如 tribeId=1 不在 tribe.json 60000..60016 中）",
+                        userAction="仅作历史观测留档，切勿作为外键关联使用",
+                    ))
+                else:
+                    fk_errors += 1
+                    diags.append(DiagnosticItem(
+                        code="PROFILE_FK_MISMATCH",
+                        severity="BLOCK",
+                        layer="B_PROFILE",
+                        scope="corpus",
+                        target=f"profile.{field_name}",
+                        title=f"profile.{field_name} 外键字典命中率仅 {hit_rate*100:.1f}% (<95%)",
+                        evidence={"field": field_name, "distinctUnits": len(vals), "fkHitRate": round(hit_rate, 3), "invalidValues": bad_samples},
+                        suspectedCause="导出枚举值与游戏主数据/领域枚举定义不一致，可能导致条件判断全面失效",
+                        userAction=f"核查 ActorProfileProbe.cs 导出的 {field_name} 枚举映射与 masterdata 字典",
+                    ))
+
+    _check_field("tribeId", {u: r.get("tribeId") for u, r in unit_fields.items()}, valid_domain=tribe_valid_ids or None, deprecated=True)
+    _check_field("attrId", {u: r.get("attrId") for u, r in unit_fields.items()}, valid_domain={1, 2, 3, 4, 5})
+    _check_field("position", {u: r.get("position") for u, r in unit_fields.items()}, valid_domain={1, 2})
+    _check_field("hitType", {u: r.get("hitType") for u, r in unit_fields.items()})
+    _check_field("classId", {u: r.get("classId") for u, r in unit_fields.items()})
+    _check_field("factionId", unit_faction_v70, valid_domain={1, 2, 3, 4, 5})
+
+    if live_start_total >= 5 and (live_start_missing / live_start_total) > 0.05:
+        miss_rate = live_start_missing / live_start_total
+        diags.append(DiagnosticItem(
+            code="PROFILE_LIVESTART_MISSING_RATE",
+            severity="WARN",
+            layer="B_PROFILE",
+            scope="corpus",
+            target="profile.liveStart",
+            title=f"v1.7.69+ 我方角色 liveStart 缺失率 {miss_rate*100:.1f}% ({live_start_missing}/{live_start_total})",
+            evidence={"missing": live_start_missing, "total": live_start_total, "missingRate": round(miss_rate, 3)},
+            suspectedCause="部分对局因开场卡顿或晚进场导致未抓到开局基线快照，将回退到战终 live 面板",
+            userAction="检查 ActorProfileProbe.cs 的 LiveStart 抓取时机与缓存回填逻辑",
+        ))
+
+    if read_error_actors > 0:
+        diags.append(DiagnosticItem(
+            code="PROFILE_READ_ERRORS",
+            severity="WARN",
+            layer="B_PROFILE",
+            scope="corpus",
+            target="profile.readErrors",
+            title=f"检测到 {read_error_actors} 条角色 profile 存在 IL2CPP 读取异常",
+            evidence={"errorActorCount": read_error_actors, "samples": read_error_samples},
+            suspectedCause="游戏更新或对象 GC 导致部分 IL2CPP 属性反射读取抛出异常",
+            userAction="查看对应战报 JSON 的 profile.readErrors 并检查插件兼容性",
+        ))
+
+    return diags, {
+        "b6DistinctPlayers": n_units,
+        "b6DistinctPlayersV70": len(unit_faction_v70),
+        "b6ZeroEntropyErrors": zero_entropy_errors,
+        "b6FkErrors": fk_errors,
+        "b6LiveStartMissing": live_start_missing,
+        "b6LiveStartTotal": live_start_total,
+        "b6ReadErrorActors": read_error_actors,
+    }
+
+
 def render_audit_markdown(report, verbose=False):
     lines = [
-        "# DpsMeter 跨战报模型审计报告（Layer B: B1–B4）",
+        "# DpsMeter 跨战报模型审计报告（Layer B: B1–B6）",
         "",
         f"- **扫描战报数**：`{report['snapshotsLoaded']}` 份（模式 `{report['mode']}`，最低版本 `{report['minVersion']}`，耗时 `{report['elapsedSec']:.2f}s`）",
-        f"- **B1 自然 A/B 属性配对**：检验 `{report['stats']['pairsTested']}` 组（跳过中盘加攻快照 `{report['stats']['midBuffPowerSkipped']}` 组）",
+        f"- **B1 自然 A/B 属性配对**：检验 `{report['stats']['pairsTested']}` 组（跳过中盘加攻快照 `{report['stats']['midBuffPowerSkipped']}` 组，装备系统偏移告警 `{report['stats'].get('gearBiasFlagged', 0)}` 项）",
         f"- **B2 同装跨场漂移事件**：检出 `{report['stats']['driftEvents']}` 次",
     ]
     if report["stats"].get("l1PairsChecked") is not None:
         lines.append(f"- **B3 同对手 L1 伤害倍率配对**：检验 `{report['stats']['l1PairsChecked']}` 组")
+    if report["stats"].get("b5GearTalentsScanned") is not None:
+        lines.append(
+            f"- **B5 Runtime 装备契约审计**：扫描 `{report['stats']['b5GearTalentsScanned']}` 条装备词条"
+            f"（未支持 cond `{report['stats']['b5UnsupportedConds']}` / 未分流动态静态 tid `{report['stats']['b5UnhandledDynStatic']}` / 占位参数泄漏 `{report['stats']['b5SentinelLeaks']}`）"
+        )
+    if report["stats"].get("b6DistinctPlayers") is not None:
+        lines.append(
+            f"- **B6 Profile 零熵与外键体检**：去重 Player `{report['stats']['b6DistinctPlayers']}` 名"
+            f"（v1.7.70+ `{report['stats']['b6DistinctPlayersV70']}` 名；零熵错误 `{report['stats']['b6ZeroEntropyErrors']}` / 外键错误 `{report['stats']['b6FkErrors']}`）"
+        )
     lines.append("")
     lines.append(render_diagnostics_markdown(report["diagnostics"], max_display=10, verbose=verbose).rstrip())
     lines.append("")
@@ -1131,6 +1500,75 @@ def run_selftest():
             and len(d_mix) == 0
         )
 
+        # 7) B5 (C1.2): Detect unsupported gear cond predicate while clean supported conds & sentinel p=[99999] pass
+        b5_clean_snaps = [{
+            "file": "b5_clean.json", "version": "1.7.70", "duration": 30.0,
+            "allyActors": [{
+                "name": "测试者", "team": 1, "kind": "P", "unitId": 1,
+                "abilities": [
+                    {"slot": 9, "slotName": "神器", "id": 10120, "name": "バルザイの偃月刀",
+                     "talents": [{"type": 80, "timing": "Passive", "cond": "GiveTalent(1)", "p": [5, 0, 0]}]},
+                    {"slot": 10, "slotName": "刻印", "id": 99, "name": "オーバースキル発動時から3秒間、会心率+50%",
+                     "talents": [{"type": 78, "timing": "Passive", "cond": "GiveTalent(1)", "p": [99999, 0, 0]}]},
+                ],
+            }],
+            "enemyActors": [],
+        }]
+        b5_dirty_snaps = [{
+            "file": "b5_dirty.json", "version": "1.7.70", "duration": 30.0,
+            "allyActors": [{
+                "name": "测试者", "team": 1, "kind": "P", "unitId": 1,
+                "abilities": [
+                    {"slot": 9, "slotName": "神器", "id": 88888, "name": "未来新神器",
+                     "talents": [{"type": 1005, "timing": "Attack", "cond": "WeatherRain(1)", "p": [30, 0, 0]}]},
+                ],
+            }],
+            "enemyActors": [],
+        }]
+        d_b5_clean, st_b5_clean = run_gear_contract_audit(b5_clean_snaps, cat)
+        d_b5_dirty, st_b5_dirty = run_gear_contract_audit(b5_dirty_snaps, cat)
+        b5_ok = (
+            len(d_b5_clean) == 0
+            and st_b5_clean["b5SentinelChecked"] == 1
+            and st_b5_clean["b5SentinelLeaks"] == 0
+            and any(d.code == "UNSUPPORTED_GEAR_COND" and d.severity == "BLOCK" and "WeatherRain" in d.target for d in d_b5_dirty)
+        )
+
+        # 8) B6 (C2): Zero-entropy & FK domain audit flags deprecated tribeId as INFO, broken factionId as BLOCK, healthy v1.7.70 as clean
+        with open(os.path.join(md_dir, "tribe.json"), "w", encoding="utf-8") as f:
+            json.dump({"rows": [{"id": 60000, "name": "神"}, {"id": 60001, "name": "人"}]}, f)
+        b6_healthy_snaps = [{
+            "file": "b6_ok.json", "version": "1.7.70", "duration": 30.0,
+            "allyActors": [
+                {"name": f"U{i}", "team": 1, "kind": "P", "unitId": 100 + i, "position": 1 if i < 2 else 2, "rawPosition": 1 if i < 2 else 2,
+                 "attrId": (i % 5) + 1, "tribeId": 1, "factionId": (i % 4) + 1, "hitType": (i % 2) + 1, "classId": 1000 + i,
+                 "readErrors": 0, "hasLiveStart": True, "liveSource": "liveStart"}
+                for i in range(6)
+            ],
+            "enemyActors": [],
+        }]
+        b6_bad_faction_snaps = [{
+            "file": "b6_bad.json", "version": "1.7.70", "duration": 30.0,
+            "allyActors": [
+                {"name": f"U{i}", "team": 1, "kind": "P", "unitId": 200 + i, "position": 1 if i < 2 else 2, "rawPosition": 1 if i < 2 else 2,
+                 "attrId": (i % 5) + 1, "tribeId": 1, "factionId": 99, "hitType": (i % 2) + 1, "classId": 1000 + i,
+                 "readErrors": 0, "hasLiveStart": True, "liveSource": "liveStart"}
+                for i in range(6)
+            ],
+            "enemyActors": [],
+        }]
+        d_b6_ok, st_b6_ok = run_profile_integrity_audit(b6_healthy_snaps, masterdata_dir=md_dir)
+        d_b6_bad, st_b6_bad = run_profile_integrity_audit(b6_bad_faction_snaps, masterdata_dir=md_dir)
+        b6_ok = (
+            st_b6_ok["b6ZeroEntropyErrors"] == 0
+            and st_b6_ok["b6FkErrors"] == 0
+            and not any(d.severity == "BLOCK" for d in d_b6_ok)
+            and any(d.code == "PROFILE_DEPRECATED_FIELD_ZERO_ENTROPY" and d.severity == "INFO" for d in d_b6_ok)
+            and any(d.code == "PROFILE_DEPRECATED_FIELD_FK_MISS" and d.severity == "INFO" for d in d_b6_ok)
+            and any(d.code == "PROFILE_FIELD_ZERO_ENTROPY" and d.severity == "BLOCK" and "factionId" in d.target for d in d_b6_bad)
+            and any(d.code == "PROFILE_FK_MISMATCH" and d.severity == "BLOCK" and "factionId" in d.target for d in d_b6_bad)
+        )
+
         checks = [
             ("B-Cache: lightweight snapshot cache roundtrip", cache_ok),
             ("B1: natural A/B rebuild_stats catches >2% HP scaling mismatch as BLOCK", b1_ok),
@@ -1141,6 +1579,8 @@ def run_selftest():
             ("B2: same-loadout cross-battle drift discovers unmodeled teammate aura artifact", b2_ok),
             ("B3: same-opponent L1 counterfactual damage ratio mismatch flagged as WARN", b3_ok),
             ("B4: corpus coverage leaderboard ranks frequent unmodeled high-impact kits", b4_ok),
+            ("B5 (C1.2): runtime gear cond coverage catches unsupported predicate & passes sentinel p=99999", b5_ok),
+            ("B6 (C2): profile zero-entropy & FK audit marks tribeId INFO and blocks broken factionId", b6_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
@@ -1184,6 +1624,10 @@ def main(argv=None):
     all_diags.extend(d_b1)
     d_b2, st_b2 = run_team_aura_audit(snapshots, catalog, aura_tol=args.aura_tol)
     all_diags.extend(d_b2)
+    d_b5, st_b5 = run_gear_contract_audit(snapshots, catalog)
+    all_diags.extend(d_b5)
+    d_b6, st_b6 = run_profile_integrity_audit(snapshots, masterdata_dir=args.masterdata_dir)
+    all_diags.extend(d_b6)
 
     st_b3 = {}
     if args.check_l1:
@@ -1198,13 +1642,13 @@ def main(argv=None):
     diag_summary = summarize_diagnostics(all_diags)
     elapsed = time.time() - t0
     report = {
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "exportsDir": os.path.abspath(args.exports_dir),
         "mode": args.mode,
         "minVersion": args.min_version,
         "snapshotsLoaded": len(snapshots),
         "elapsedSec": round(elapsed, 2),
-        "stats": {**st_b1, **st_b2, **st_b3},
+        "stats": {**st_b1, **st_b2, **st_b3, **st_b5, **st_b6},
         "diagnostics": diag_summary,
         "coverageLeaderboard": cov_lb,
     }

@@ -1045,9 +1045,12 @@ def _detect_dead_talents(actor, master):
             sv_a = actor.get("survival") or {}
             a_deaths = int(sv_a.get("deathCount") or (1 if sv_a.get("dead") else 0))
             a_min_hp = sv_a.get("minHpPct")
+            ab_tids = {t.get("type") for t in (ab.get("talents") or []) if t.get("type") is not None}
             safety_note = ""
             if cond_set and all(c == "Dead" for c in cond_set) and a_deaths == 0:
                 safety_note = "保底生存词条(本场0退场，若已有即复活先拦住归0则不会走到退场回归；非必洗废词条)"
+            elif 1041 in ab_tids and a_deaths == 0:
+                safety_note = "保底即复活词条(本场0阵亡未触发复活，属生存保险；非必洗废词条)"
             elif cond_set and all(c.startswith("HpRate(") for c in cond_set) and a_min_hp is not None:
                 m_thr = re.search(r"HpRate\((\d+)\)", cond_set[0])
                 if m_thr and float(a_min_hp) > float(m_thr.group(1)):
@@ -1064,6 +1067,104 @@ def _detect_dead_talents(actor, master):
                 "safetyNote": safety_note,
             })
     return dead
+
+
+def _parse_ver_tuple(vstr):
+    nums = [int(x) for x in re.findall(r"\d+", str(vstr or ""))]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def check_export_integrity(data):
+    """C5: Single-export IL2CPP health gate (duplicate Player rows, ghost-row spikes, readErrors, missing liveStart)."""
+    issues = []
+    if not isinstance(data, dict):
+        return issues
+    actors = data.get("actors") or []
+    dur = float(data.get("duration") or 0.0)
+    ver_t = _parse_ver_tuple(data.get("version"))
+
+    # 1) DUP_PLAYER_ACTOR: same (team, unitId) appearing >= 2 times on non-summon kind=="P"
+    player_counts = collections.defaultdict(list)
+    for a in actors:
+        if a.get("kind") != "P" or a.get("summon"):
+            continue
+        prof = a.get("profile") or {}
+        uid = prof.get("unitId")
+        if uid is None:
+            continue
+        team = a.get("team")
+        player_counts[(team, uid)].append(str(a.get("name") or f"#{a.get('key')}"))
+    dups = [(k, v) for k, v in sorted(player_counts.items()) if len(v) >= 2]
+    if dups:
+        sample_s = ", ".join(f"T{t}:uid{uid}({names[0]})×{len(names)}" for (t, uid), names in dups[:4])
+        issues.append({
+            "code": "DUP_PLAYER_ACTOR",
+            "severity": "ERROR",
+            "detail": f"同队重复 Player 记录 {len(dups)} 组（{sample_s}）",
+        })
+
+    # 2) GHOST_ROW_SPIKE: non-citadel actors with D=0 & T=0 & H=0 & Shield=0 ratio > 25% and count >= 3
+    shield_abs_by_key = {}
+    st_blk = data.get("shieldTrace")
+    if isinstance(st_blk, dict):
+        for su in (st_blk.get("units") or []):
+            k = su.get("key")
+            if k is not None:
+                shield_abs_by_key[k] = max(shield_abs_by_key.get(k, 0.0), float(su.get("absorbed") or 0.0))
+    non_cit = [a for a in actors if a.get("kind") != "C"]
+    ghost_rows = [
+        a for a in non_cit
+        if float(a.get("dealt") or 0.0) <= 0.0
+        and float(a.get("taken") or 0.0) <= 0.0
+        and float(a.get("heal") or 0.0) <= 0.0
+        and float(a.get("healingGiven") or 0.0) <= 0.0
+        and shield_abs_by_key.get(a.get("key"), 0.0) <= 0.0
+    ]
+    if non_cit and len(ghost_rows) >= 3 and (len(ghost_rows) / len(non_cit)) > 0.25:
+        issues.append({
+            "code": "GHOST_ROW_SPIKE",
+            "severity": "ERROR",
+            "detail": f"全零幽灵行异常偏高 {len(ghost_rows)}/{len(non_cit)} ({len(ghost_rows)/len(non_cit)*100:.0f}%)",
+        })
+
+    # 3) PROFILE_READ_ERRORS: any non-summon Player actor profile.readErrors > 0
+    err_actors = [
+        str(a.get("name") or f"#{a.get('key')}")
+        for a in actors
+        if a.get("kind") == "P" and not a.get("summon")
+        and int((a.get("profile") or {}).get("readErrors") or 0) > 0
+    ]
+    if err_actors:
+        issues.append({
+            "code": "PROFILE_READ_ERRORS",
+            "severity": "WARN",
+            "detail": f"存在 {len(err_actors)} 条 profile.readErrors ({', '.join(err_actors[:4])})",
+        })
+
+    # 4) LIVESTART_MISSING: version >= 1.7.69, duration > 5.0s, any ally non-summon Player missing liveStart
+    if ver_t >= (1, 7, 69) and dur > 5.0:
+        ally_ls = {}
+        ally_nm = {}
+        for a in actors:
+            if a.get("team") != 1 or a.get("kind") != "P" or a.get("summon"):
+                continue
+            prof = a.get("profile") or {}
+            uid = prof.get("unitId") or a.get("name") or a.get("key")
+            ls = prof.get("liveStart")
+            has_ls = isinstance(ls, dict) and float(ls.get("maxLife") or 0.0) > 0.0
+            ally_ls[uid] = ally_ls.get(uid, False) or has_ls
+            ally_nm[uid] = str(a.get("name") or f"#{uid}")
+        missing_ls = [ally_nm[u] for u, ok in ally_ls.items() if not ok]
+        if missing_ls:
+            issues.append({
+                "code": "LIVESTART_MISSING",
+                "severity": "WARN",
+                "detail": f"我方 {len(missing_ls)} 名主战角色缺失开局 liveStart ({', '.join(missing_ls[:4])})",
+            })
+
+    return issues
 
 
 def _peak_burst_windows(actors, duration, win_sec=5, top_n=3):
@@ -1355,6 +1456,7 @@ def analyze_single(path, data, master):
     rev_info = _compute_heal_reversal_net(events, actors)
     rev_net_by_team = rev_info["netByTeam"]
     rev_casters_by_team = rev_info["castersByTeam"]
+    export_integrity_issues = check_export_integrity(data)
 
     return {
         "path": path,
@@ -1410,6 +1512,7 @@ def analyze_single(path, data, master):
         "statusGaps": status_gaps,
         "swallowedAs1": swallowed_as1,
         "burstAlign": burst_align,
+        "exportIntegrityIssues": export_integrity_issues,
     }
 
 
@@ -1674,6 +1777,13 @@ def render_digest_markdown(primary, waves, master, baseline=None):
     lines.append("> 5. **下一场 A/B 验证实验**（给出 1-2 个最小改动对照方案及预期指标变化）。")
     lines.append("> *注意：数据中的会心率上限通常为 50%；PvE 讨伐 Boss 结算伤害按标称（含溢出）口径计分，无需压溢出；PvP/普通本按实际落地口径；回复反转（如 120%）机制为“先按实际缺血量回复（受最大HP封顶）、再按名义治疗量×反转倍率扣血”，未过量奶时净损血仅约 20%，满血过量奶时最高净损 120%。请不要臆造未出现在报告中的数值。*")
     lines.append("")
+
+    # C5: Single-export IL2CPP health gate banner (zero output on clean exports)
+    integrity_issues = primary.get("exportIntegrityIssues") or []
+    if integrity_issues:
+        summary_s = "；".join(f"`[{it['severity']}:{it['code']}]` {it['detail']}" for it in integrity_issues)
+        lines.append(f"> **[导出健康度告警]** {summary_s}（离线建模/统计可能受影响，请核查插件导出质量）")
+        lines.append("")
 
     # 1. Overview
     lines.append("## 1. 战局概览")
@@ -2579,6 +2689,42 @@ def run_selftest():
             and "0触发词条×" not in md_sn
         )
 
+        # 28. C5: Export integrity health gate catches v1.7.68 duplicate ghost rows & stays silent on clean v1.7.70 export
+        ghost_doc = {
+            "version": "1.7.68", "quest": 9999, "duration": 30.0, "result": "Win",
+            "actors": [
+                {"key": 1, "name": "ブラヴァ", "team": 1, "kind": "P", "summon": False, "dealt": 500000, "taken": 100000, "profile": {"unitId": 97}},
+                {"key": 2, "name": "ブラヴァ", "team": 1, "kind": "P", "summon": False, "dealt": 0, "taken": 0, "profile": {"unitId": 97}},
+                {"key": 3, "name": "幽灵A", "team": 1, "kind": "P", "summon": False, "dealt": 0, "taken": 0, "profile": {"unitId": 98}},
+                {"key": 4, "name": "幽灵B", "team": 2, "kind": "P", "summon": False, "dealt": 0, "taken": 0, "profile": {"unitId": 99, "readErrors": 2}},
+            ],
+            "events": [],
+        }
+        clean_v70_doc = {
+            "version": "1.7.70", "quest": 9999, "duration": 30.0, "result": "Win",
+            "actors": [
+                {"key": 1, "name": "ブラヴァ", "team": 1, "kind": "P", "summon": False, "dealt": 500000, "taken": 100000,
+                 "profile": {"unitId": 97, "liveStart": {"maxLife": 1000000, "power": 90000}}},
+                {"key": 2, "name": "ヒメリナ", "team": 1, "kind": "P", "summon": False, "dealt": 800000, "taken": 0,
+                 "profile": {"unitId": 98, "liveStart": {"maxLife": 120000, "power": 25000}}},
+                {"key": 3, "name": "敵前衛", "team": 2, "kind": "P", "summon": False, "dealt": 300000, "taken": 1300000, "profile": {"unitId": 50}},
+            ],
+            "events": [],
+        }
+        g_issues = check_export_integrity(ghost_doc)
+        g_codes = {it["code"] for it in g_issues}
+        c_issues = check_export_integrity(clean_v70_doc)
+        a_ghost = analyze_single(p_cur, ghost_doc, master)
+        md_ghost = render_digest_markdown(a_ghost, [a_ghost], master)
+        a_clean70 = analyze_single(p_cur, clean_v70_doc, master)
+        md_clean70 = render_digest_markdown(a_clean70, [a_clean70], master)
+        c5_integrity_ok = (
+            {"DUP_PLAYER_ACTOR", "GHOST_ROW_SPIKE", "PROFILE_READ_ERRORS"}.issubset(g_codes)
+            and "[导出健康度告警]" in md_ghost
+            and len(c_issues) == 0
+            and "[导出健康度告警]" not in md_clean70
+        )
+
         checks = [
             ("quest resolved from master", "ショゴス討伐" in md_base and "推荐属性:水" in md_base),
             ("dead talent flagged on base", "[0触发告警]" in md_base and "凍結の聖杯" in md_base),
@@ -2607,6 +2753,7 @@ def run_selftest():
             ("net heal-reversal contribution subtracts forced/in-reversal landed heals (150k not 300k)", net_rev_digest_ok),
             ("enemy ク＝ルヴィ -40% freeze DR counter zeroes fake freeze gap-loss & renders enemyShieldTrace", enemy_frz_counter_ok),
             ("safety-net Dead/HpRate(20) on 0-death high-HP ally labeled [本场未触发·保底词条]", safety_net_ok),
+            ("C5: export integrity gate catches duplicate/ghost/readErrors and stays silent on clean v1.7.70", c5_integrity_ok),
         ]
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:
