@@ -41,7 +41,7 @@ from dpsm_core import (
     summarize_diagnostics,
 )
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 OBS_STATS = (
     ("maxLife", "maxLife", 10.0),

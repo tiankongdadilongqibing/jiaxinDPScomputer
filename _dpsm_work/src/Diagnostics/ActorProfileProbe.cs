@@ -20,13 +20,51 @@ internal static class ActorProfileProbe
 	private const int MaxSkills = 8;
 	private const int MaxSkillDescChars = 400;
 	private const double LiveStartMinSeconds = 0.45;
-	private const double LiveStartMaxSeconds = 2.50;
+	private const double LiveStartMaxSeconds = 4.00;
 
 	private static bool _liveStartDone;
+	private static readonly Dictionary<long, ActorLiveSnapshot> _liveStartByPtr = new Dictionary<long, ActorLiveSnapshot>();
+	private static readonly Dictionary<long, ActorLiveSnapshot> _liveStartByUnit = new Dictionary<long, ActorLiveSnapshot>();
 
 	internal static void ResetSession()
 	{
 		_liveStartDone = false;
+		_liveStartByPtr.Clear();
+		_liveStartByUnit.Clear();
+	}
+
+	private static long SafePtr(BattleObject bo)
+	{
+		if (GameRef.IsNull(bo)) return 0L;
+		try { return bo.Pointer.ToInt64(); } catch { return 0L; }
+	}
+
+	private static long UnitFallbackKey(int team, int unitId)
+	{
+		if ((team != 1 && team != 2) || unitId <= 0) return 0L;
+		return ((long)team << 32) | (uint)unitId;
+	}
+
+	private static void CacheLiveStart(BattleObject bo, int team, int unitId, ActorLiveSnapshot ls)
+	{
+		if (ls == null) return;
+		long ptr = SafePtr(bo);
+		if (ptr != 0L && !_liveStartByPtr.ContainsKey(ptr))
+			_liveStartByPtr[ptr] = ls;
+		long uk = UnitFallbackKey(team, unitId);
+		if (uk != 0L && !_liveStartByUnit.ContainsKey(uk))
+			_liveStartByUnit[uk] = ls;
+	}
+
+	private static ActorLiveSnapshot LookupLiveStart(BattleObject bo, int team, int unitId)
+	{
+		long ptr = SafePtr(bo);
+		if (ptr != 0L && _liveStartByPtr.TryGetValue(ptr, out var byPtr))
+			return byPtr;
+		long uk = UnitFallbackKey(team, unitId);
+		if (uk != 0L && _liveStartByUnit.TryGetValue(uk, out var byUnit))
+			return byUnit;
+		return null;
 	}
 
 	private static ActorLiveSnapshot ReadLiveSnapshot(BattleObject bo, ActorProfile errSink, double activeSeconds)
@@ -52,8 +90,10 @@ internal static class ActorProfileProbe
 	}
 
 	/// <summary>
-	/// 1.7.68: One-shot battle-start live snapshotter (runs once at t≈0.45..2.5s after ClockOriginDecided,
+	/// 1.7.69: One-shot battle-start live snapshotter (runs once at t≈0.45..4.0s after ClockOriginDecided,
 	/// after entrance passives/auras settle and before AutoSkill1/OverSkill temporary buffs fire).
+	/// Caches scanned snapshots strictly by native IL2CPP pointer + (team, unitId) WITHOUT creating
+	/// BattleSession actors, eliminating duplicate ghost rows caused by Il2CppInterop wrapper identity.
 	/// </summary>
 	internal static void TryCaptureLiveStartAll(BattleSession s)
 	{
@@ -65,7 +105,7 @@ internal static class ActorProfileProbe
 
 		try
 		{
-			// 1. Capture liveStart for already-tracked actors
+			// 1. Capture liveStart for already-tracked actors and seed pointer/unit cache
 			var tracked = s.OrderedActors;
 			if (tracked != null)
 			{
@@ -76,42 +116,60 @@ internal static class ActorProfileProbe
 					if (a.Profile == null) TryCapture(a);
 					if (a.Profile != null && a.Profile.LiveStart == null)
 						a.Profile.LiveStart = ReadLiveSnapshot(a.Source, a.Profile, t);
+					if (a.Profile != null && a.Profile.LiveStart != null)
+						CacheLiveStart(a.Source, (int)a.Team, a.Profile.UnitId, a.Profile.LiveStart);
 				}
 			}
 
-			// 2. One-shot scan for deployed Player units that have not yet dealt/taken damage by t=0.45s
-			//    (e.g. backline supports & tanks whose first event arrives after AS1/OS buffs have already fired).
+			// 2. Read-only one-shot scan for deployed Player units that have not yet fired a combat hook.
+			//    NEVER call s.GetActor(bo, create: true) here: FindObjectsOfTypeAll returns fresh BattleObject
+			//    wrappers that do not match Harmony hook Player wrappers in BattleSession.Actors.
 			Il2CppReferenceArray<UnityEngine.Object> found =
 				UnityEngine.Resources.FindObjectsOfTypeAll(Il2CppType.Of<BattleObject>());
-			if (found == null) return;
-			for (int i = 0; i < found.Length; i++)
+			if (found != null)
 			{
-				try
+				for (int i = 0; i < found.Length; i++)
 				{
-					BattleObject bo = found[i] == null ? null : found[i].TryCast<BattleObject>();
-					if (bo == null || GameRef.IsNull(bo)) continue;
-					var go = bo.gameObject;
-					if (go == null || !go.activeInHierarchy) continue;
-					Player pl = bo.TryCast<Player>();
-					if (pl == null) continue;
-					int team = 0;
-					try { team = (int)bo.TeamType; } catch { continue; }
-					if (team != 1 && team != 2) continue;
-					bool dead = false;
-					try { dead = bo.IsDead || bo.IsLost; } catch { }
-					if (dead) continue;
-					int mhp = 0;
-					try { mhp = bo.MaxLife; } catch { }
-					if (mhp <= 0) continue;
+					try
+					{
+						BattleObject bo = found[i] == null ? null : found[i].TryCast<BattleObject>();
+						if (bo == null || GameRef.IsNull(bo)) continue;
+						var go = bo.gameObject;
+						if (go == null || !go.activeInHierarchy) continue;
+						Player pl = bo.TryCast<Player>();
+						if (pl == null) continue;
+						int team = 0;
+						try { team = (int)bo.TeamType; } catch { continue; }
+						if (team != 1 && team != 2) continue;
+						bool dead = false;
+						try { dead = bo.IsDead || bo.IsLost; } catch { }
+						if (dead) continue;
+						int mhp = 0;
+						try { mhp = bo.MaxLife; } catch { }
+						if (mhp <= 0) continue;
 
-					ActorStats a = s.GetActor(bo, create: true);
-					if (a == null) continue;
-					if (a.Profile == null) TryCapture(a);
-					if (a.Roster == null) AbilityRoster.TryEagerSnapshot(a, bo);
-					if (a.Profile != null && a.Profile.LiveStart == null)
-						a.Profile.LiveStart = ReadLiveSnapshot(bo, a.Profile, t);
+						int unitId = 0;
+						try { var d = bo.Data; if (d != null) unitId = d.Id; } catch { }
+						long ptr = SafePtr(bo);
+						if (ptr != 0L && _liveStartByPtr.ContainsKey(ptr)) continue;
+
+						ActorLiveSnapshot ls = ReadLiveSnapshot(bo, null, t);
+						if (ls != null) CacheLiveStart(bo, team, unitId, ls);
+					}
+					catch { }
 				}
-				catch { }
+			}
+
+			// 3. Backfill any tracked actor whose liveStart was just populated in the pointer/unit cache
+			if (tracked != null)
+			{
+				for (int i = 0; i < tracked.Count; i++)
+				{
+					ActorStats a = tracked[i];
+					if (a == null || a.Profile == null || a.Profile.LiveStart != null) continue;
+					var cached = LookupLiveStart(a.Source, (int)a.Team, a.Profile.UnitId);
+					if (cached != null) a.Profile.LiveStart = cached;
+				}
 			}
 		}
 		catch { }
@@ -295,28 +353,38 @@ internal static class ActorProfileProbe
 		p.Captured = anyOk;
 		try
 		{
-			BattleSession sess = Aggregator.Session;
-			if (sess != null && sess.InBattle && sess.ClockOriginDecided
-				&& sess.ActiveSeconds >= LiveStartMinSeconds && sess.ActiveSeconds <= LiveStartMaxSeconds)
+			var cached = LookupLiveStart(bo, (int)a.Team, p.UnitId);
+			if (cached != null)
 			{
-				p.LiveStart = new ActorLiveSnapshot
+				p.LiveStart = cached;
+			}
+			else
+			{
+				BattleSession sess = Aggregator.Session;
+				if (sess != null && sess.InBattle && sess.ClockOriginDecided
+					&& sess.ActiveSeconds >= LiveStartMinSeconds && sess.ActiveSeconds <= LiveStartMaxSeconds
+					&& (p.LiveMaxLife > 0 || p.LivePower > 0))
 				{
-					CapturedAt = sess.ActiveSeconds,
-					MaxLife = p.LiveMaxLife,
-					Power = p.LivePower,
-					Defense = p.LiveDefense,
-					MagicDefense = p.LiveMagicDefense,
-					CritRate = p.LiveCritRate,
-					CritRateNoCap = p.LiveCritRateNoCap,
-					CritRateLimit = p.LiveCritRateLimit,
-					CritDmg = p.LiveCritDmg,
-					Penetration = p.LivePenetration,
-					AttackSpeed = p.LiveAttackSpeed,
-					HealingRate = p.LiveHealingRate,
-					EvasionRate = p.LiveEvasionRate,
-					SkillChargeSpeed = p.LiveSkillChargeSpeed,
-					OverSkillChargeSpeed = p.LiveOverSkillChargeSpeed,
-				};
+					p.LiveStart = new ActorLiveSnapshot
+					{
+						CapturedAt = sess.ActiveSeconds,
+						MaxLife = p.LiveMaxLife,
+						Power = p.LivePower,
+						Defense = p.LiveDefense,
+						MagicDefense = p.LiveMagicDefense,
+						CritRate = p.LiveCritRate,
+						CritRateNoCap = p.LiveCritRateNoCap,
+						CritRateLimit = p.LiveCritRateLimit,
+						CritDmg = p.LiveCritDmg,
+						Penetration = p.LivePenetration,
+						AttackSpeed = p.LiveAttackSpeed,
+						HealingRate = p.LiveHealingRate,
+						EvasionRate = p.LiveEvasionRate,
+						SkillChargeSpeed = p.LiveSkillChargeSpeed,
+						OverSkillChargeSpeed = p.LiveOverSkillChargeSpeed,
+					};
+					CacheLiveStart(bo, (int)a.Team, p.UnitId, p.LiveStart);
+				}
 			}
 		}
 		catch { }

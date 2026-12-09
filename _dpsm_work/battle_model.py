@@ -816,6 +816,34 @@ def _group_non_summon_actors(data):
             ),
         )
         all_keys = {x.get("key") for x in lst if x.get("key") is not None}
+        # Preserve earliest valid battle-start `profile.liveStart` across duplicate rows (e.g. v1.7.68)
+        p_prof = primary.get("profile") if isinstance(primary.get("profile"), dict) else {}
+        p_ls = p_prof.get("liveStart")
+        has_valid_p_ls = (
+            isinstance(p_ls, dict)
+            and float(p_ls.get("maxLife") or 0.0) > 0.0
+            and float(p_ls.get("power") or 0.0) > 0.0
+        )
+        if not has_valid_p_ls and len(lst) > 1:
+            best_ls = None
+            best_t = float("inf")
+            for x in lst:
+                xp = x.get("profile")
+                xls = xp.get("liveStart") if isinstance(xp, dict) else None
+                if (
+                    isinstance(xls, dict)
+                    and float(xls.get("maxLife") or 0.0) > 0.0
+                    and float(xls.get("power") or 0.0) > 0.0
+                ):
+                    xt = float(xls.get("t") if xls.get("t") is not None else 9999.0)
+                    if xt < best_t:
+                        best_t = xt
+                        best_ls = xls
+            if best_ls is not None:
+                merged_prof = dict(p_prof)
+                merged_prof["liveStart"] = dict(best_ls)
+                primary = dict(primary)
+                primary["profile"] = merged_prof
         out.append((primary, all_keys))
     return out
 
@@ -7252,6 +7280,40 @@ def run_selftest():
             and abs((d_emp_false / d_emp_true) - 0.85) < 0.01
         )
 
+        # 57. v1.7.68 compat: _group_non_summon_actors inherits valid liveStart from duplicate row onto primary combat row
+        dup_ls_exp = {
+            "actors": [
+                {
+                    "key": 3, "name": "ブラヴァ", "team": 2, "kind": "P", "summon": False, "dealt": 0, "taken": 0,
+                    "profile": {
+                        "unitId": 97,
+                        "live": {"maxLife": 1094724, "power": 91788},
+                        "liveStart": {"t": 1.73, "maxLife": 1094724, "power": 91788},
+                    },
+                    "abilities": [{"slot": 2, "id": 97}],
+                },
+                {
+                    "key": 32, "name": "ブラヴァ", "team": 2, "kind": "P", "summon": False, "dealt": 5242660, "taken": 0,
+                    "profile": {
+                        "unitId": 97,
+                        "live": {"maxLife": 2079975, "power": 194492},
+                    },
+                    "abilities": [{"slot": 2, "id": 97}],
+                },
+            ]
+        }
+        grp_dup = _group_non_summon_actors(dup_ls_exp)
+        grp_brava, grp_keys = grp_dup[0]
+        grp_live, grp_src = _pick_clean_live(grp_brava.get("profile"))
+        v1768_dup_ls_ok = (
+            len(grp_dup) == 1
+            and grp_keys == {3, 32}
+            and grp_brava.get("dealt") == 5242660
+            and grp_src == "liveStart"
+            and grp_live.get("maxLife") == 1094724
+            and grp_live.get("power") == 91788
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -7309,6 +7371,7 @@ def run_selftest():
             ("P2-3: T.O.W.E.R.typeR OS《電脳掌都》 & [護霜]フィロス OS《聖夜の氷華》 parsing/coverage", p2_tower_firos_ok),
             ("P2-4: profile.liveStart preferred over polluted battle-end profile.live with fallback", p2_livestart_ok),
             ("P3-0: Minor-1/2/3 & Nit-1/4 (no double teamAllDR on usedEmpTm, Polypoid crit, 5s freezeDur, strict Monemone)", p3_0_minors_ok),
+            ("v1.7.68 compat: _group_non_summon_actors inherits liveStart across duplicate actor rows", v1768_dup_ls_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:
