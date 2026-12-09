@@ -62,6 +62,8 @@ public sealed class ActorProfile
 	public int ClassId;
 	public string JobName = "";
 	public int TribeId;
+	public int FactionId;        // Rog.Domain.FactionType: 1=Rlyeh, 2=Carcosa, 3=Arkham, 4=Chaos, 5=Independent
+	public string FactionName = "";
 	public int AttrId;
 	public string AttrName = "";
 	public int HitType;
@@ -242,6 +244,12 @@ public static class ActorProfileWriter
 		if (p.ClassId != 0) sb.Append(",\"classId\":").Append(p.ClassId);
 		if (!string.IsNullOrEmpty(p.JobName)) sb.Append(",\"job\":\"").Append(JsonText.Str(p.JobName)).Append('"');
 		if (p.TribeId != 0) sb.Append(",\"tribeId\":").Append(p.TribeId);
+		if (p.FactionId != 0 || !string.IsNullOrEmpty(p.FactionName))
+		{
+			sb.Append(",\"factionId\":").Append(p.FactionId);
+			if (!string.IsNullOrEmpty(p.FactionName))
+				sb.Append(",\"factionName\":\"").Append(JsonText.Str(p.FactionName)).Append('"');
+		}
 		if (p.AttrId != 0 || !string.IsNullOrEmpty(p.AttrName))
 		{
 			sb.Append(",\"attrId\":").Append(p.AttrId);

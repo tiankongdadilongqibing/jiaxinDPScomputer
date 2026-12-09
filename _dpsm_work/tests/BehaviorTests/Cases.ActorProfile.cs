@@ -315,5 +315,34 @@ internal static partial class Cases
 			r.True("profile-omits-liveStart-when-null", omitOk);
 			r.True("profile-emits-liveStart-with-t-and-stats-when-captured", emitOk);
 		}
+
+		// 15. 1.7.70: factionId/factionName omitted when 0/empty, emitted when captured from PlayerData.Faction
+		{
+			var pNone = new ActorProfile { Captured = true, UnitId = 98, TribeId = 1 };
+			var sb0 = new StringBuilder("{\"k\":1");
+			ActorProfileWriter.AppendProfile(sb0, pNone);
+			sb0.Append('}');
+
+			var pWith = new ActorProfile { Captured = true, UnitId = 98, TribeId = 1, FactionId = 3, FactionName = "アーカム" };
+			var sb1 = new StringBuilder("{\"k\":1");
+			ActorProfileWriter.AppendProfile(sb1, pWith);
+			sb1.Append('}');
+
+			bool omitOk = false, emitOk = false;
+			try
+			{
+				using var d0 = JsonDocument.Parse(sb0.ToString());
+				var pr0 = d0.RootElement.GetProperty("profile");
+				omitOk = !pr0.TryGetProperty("factionId", out _) && !pr0.TryGetProperty("factionName", out _);
+
+				using var d1 = JsonDocument.Parse(sb1.ToString());
+				var pr1 = d1.RootElement.GetProperty("profile");
+				emitOk = pr1.GetProperty("factionId").GetInt32() == 3
+					&& pr1.GetProperty("factionName").GetString() == "アーカム";
+			}
+			catch { omitOk = false; emitOk = false; }
+			r.True("profile-omits-faction-when-unset", omitOk);
+			r.True("profile-emits-factionId-and-factionName-when-captured", emitOk);
+		}
 	}
 }

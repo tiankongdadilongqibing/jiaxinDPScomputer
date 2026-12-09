@@ -430,6 +430,7 @@ class ModelCatalog:
         pos = (unit_ctx or {}).get("position", 1)
         is_van = (pos == 1)
         tribe_id = (unit_ctx or {}).get("tribeId", 0)
+        faction_id = int((unit_ctx or {}).get("factionId") or 0)
         attr_id = (unit_ctx or {}).get("attrId", 0)
 
         if not r:
@@ -439,6 +440,8 @@ class ModelCatalog:
                     tid = t.get("type")
                     pv = (t.get("p") or [0])[0]
                     cond = str(t.get("cond") or "")
+                    if "Faction(1)" in cond and faction_id != 1:
+                        continue
                     if tid == 1005:
                         if "Frozen" in cond:
                             eff["dealt_status"].append(("凍結", float(pv)))
@@ -549,7 +552,9 @@ class ModelCatalog:
         if "ダゴンの邪神像" in (r.get("name") or ""):
             for v, _ in p_by_tid.get(78, []):
                 eff["crit_rate"] += v
-            if tribe_id == 1:
+            # Runtime cond is Faction(1) (Rog.Domain.FactionType.Rlyeh == 1 from PlayerData.Faction),
+            # NOT CharacterDataBase.Tribe (tribeId == 1 for all player units). Fail-closed when factionId==0.
+            if faction_id == 1:
                 for v, _ in p_by_tid.get(1005, []):
                     eff["dealt_all"].append(v)
             return eff
@@ -985,6 +990,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     unit_ctx = {
         "position": pos,
         "tribeId": prof.get("tribeId", 0),
+        "factionId": int(prof.get("factionId") or 0),
         "attrId": prof.get("attrId", 0),
         "hitType": prof.get("hitType", 1),
     }
@@ -7682,6 +7688,25 @@ def run_selftest():
             and sum(1 for d in roi_diags if d.code == "LOW_ROI_REFORGE_RISK") == 2
         )
 
+        # 61. Post-P2: Faction(1) (ルルイエ勢力) checks PlayerData.Faction (factionId==1), NOT CharacterDataBase.Tribe (tribeId==1)
+        cat.artifacts_by_id[90] = {
+            "id": 90, "seriesId": 90, "grade": 3, "isUnique": True, "name": "ダゴンの邪神像",
+            "text": "会心率+10%\r\nルルイエ勢力が装備時に与ダメージ+10%",
+            "talents": [
+                {"talentId": 78, "timing": 1, "param": [[10]]},
+                {"talentId": 1005, "timing": 2, "param": [[10]]},
+            ],
+        }
+        ef_dag_rlyeh = Loadout(artifacts=[90]).combined_effect(cat, {"position": 2, "tribeId": 1, "factionId": 1, "attrId": 3, "hitType": 1})
+        ef_dag_arkham = Loadout(artifacts=[90]).combined_effect(cat, {"position": 2, "tribeId": 1, "factionId": 3, "attrId": 3, "hitType": 1})
+        ef_dag_legacy = Loadout(artifacts=[90]).combined_effect(cat, {"position": 2, "tribeId": 1, "factionId": 0, "attrId": 3, "hitType": 1})
+        faction_dagon_ok = (
+            ef_dag_rlyeh["dealt_all"] == [10.0]
+            and ef_dag_arkham["dealt_all"] == []
+            and ef_dag_legacy["dealt_all"] == []
+            and ef_dag_arkham["crit_rate"] == 10.0
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -7743,6 +7768,7 @@ def run_selftest():
             ("Post-P2: バルザイの偃月刀 dynamic 1s +5% on-crit critDmg scales with crit rate & hit rate", barzai_oncrit_1s_ok),
             ("Post-P2: EVASION_SHIELD_CC_RISK flags vanguard evasion drop under heavy shieldTrace/HP>=80%", evasion_shield_cc_guard_ok),
             ("Post-P2: Reforge cost classification & LOW_ROI_REFORGE_RISK gate low-value swaps", reforge_cost_roi_ok),
+            ("Post-P2: Faction(1) checks factionId==1 (Rlyeh) instead of tribeId==1 (prevents non-Rlyeh Dagon leak)", faction_dagon_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

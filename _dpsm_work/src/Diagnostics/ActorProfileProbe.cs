@@ -263,6 +263,16 @@ internal static class ActorProfileProbe
 			{
 				try { p.Rank = pd.Rank; } catch { p.ReadErrors++; }
 				try { p.Awaking = pd.IsAwakingCompleted; } catch { p.ReadErrors++; }
+				try
+				{
+					var fm = pd.Faction;
+					if (fm != null)
+					{
+						p.FactionId = (int)fm.Type;
+						p.FactionName = fm.Name ?? "";
+					}
+				}
+				catch { p.ReadErrors++; }
 				try { p.SkillLevel = pd.SkillLevel; } catch { p.ReadErrors++; }
 				try { p.SpecialSkillLevel = pd.SpecialSkillLevel; } catch { p.ReadErrors++; }
 				try

@@ -180,8 +180,10 @@ internal static class Program
 	/// keeping hybrid/unreadable dedup).
 	/// P2-4 (1.7.68): 1943 -> 1945 (+2 in export/actor-profile for profile.liveStart omission when null
 	/// and full JSON emission when captured at battle start).
+	/// Post-P2 (1.7.70): 1945 -> 1947 (+2 in export/actor-profile for profile.factionId/factionName
+	/// omission when 0/empty and emission when captured from PlayerData.Faction).
 	/// </summary>
-	public const int ExpectedCases = 1945;
+	public const int ExpectedCases = 1947;
 
 	private static int Main(string[] args)
 	{

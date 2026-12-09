@@ -41,7 +41,7 @@ from dpsm_core import (
     summarize_diagnostics,
 )
 
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 OBS_STATS = (
     ("maxLife", "maxLife", 10.0),
@@ -95,6 +95,7 @@ def _base_fp(actor_snap, lo, catalog):
     ef = lo.combined_effect(catalog, {
         "position": actor_snap.get("position", 2),
         "tribeId": actor_snap.get("tribeId", 0),
+        "factionId": actor_snap.get("factionId", 0),
         "attrId": actor_snap.get("attrId", 0),
         "hitType": actor_snap.get("hitType", 1),
     })
@@ -185,6 +186,8 @@ def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
             "attrId": prof.get("attrId", 0),
             "attrName": prof.get("attrName", ""),
             "tribeId": prof.get("tribeId", 0),
+            "factionId": int(prof.get("factionId") or 0),
+            "factionName": prof.get("factionName", ""),
             "hitType": prof.get("hitType", 1),
             "dealt": float(a.get("dealt") or 0.0),
             "taken": float(a.get("taken") or 0.0),
@@ -234,6 +237,8 @@ def _reconstruct_actor_dict(snap_actor):
             "attrId": snap_actor.get("attrId", 0),
             "attrName": snap_actor.get("attrName", ""),
             "tribeId": snap_actor.get("tribeId", 0),
+            "factionId": snap_actor.get("factionId", 0),
+            "factionName": snap_actor.get("factionName", ""),
             "hitType": snap_actor.get("hitType", 1),
             "base": snap_actor.get("base") or {},
             "live": snap_actor.get("live") or {},
