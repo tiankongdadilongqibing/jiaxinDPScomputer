@@ -16,6 +16,7 @@ USAGE:
 
 import argparse
 import collections
+import datetime
 import glob
 import json
 import os
@@ -40,7 +41,7 @@ from dpsm_core import (
     summarize_diagnostics,
 )
 
-CACHE_VERSION = 1
+CACHE_VERSION = 3
 
 OBS_STATS = (
     ("maxLife", "maxLife", 10.0),
@@ -148,7 +149,7 @@ def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
             continue
         prof = a.get("profile") or {}
         base = prof.get("base") or {}
-        live = prof.get("live") or {}
+        live, live_src = bm._pick_clean_live(prof)
         lo = bm.extract_actor_loadout(a, catalog)
         compact_lo = _loadout_to_compact_dict(lo)
         slim_abs = []
@@ -189,6 +190,7 @@ def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
             "taken": float(a.get("taken") or 0.0),
             "base": dict(base),
             "live": dict(live),
+            "liveSource": live_src,
             "loadout": compact_lo,
             "abilities": slim_abs,
             "skills": slim_skills,
@@ -206,6 +208,7 @@ def _snapshot_from_battle_dict(path, data, catalog, mtime_sec=0.0):
         "file": os.path.basename(path),
         "path": os.path.abspath(path),
         "version": str(data.get("version") or ""),
+        "started": str(data.get("started") or ""),
         "quest": quest,
         "mode": mode,
         "duration": float(data.get("duration") or 0.0),
@@ -380,12 +383,37 @@ def _build_p25_live(obs_sub):
     return rep_live, intra_volatile
 
 
+def _arena_week_bucket(snap):
+    """Isolate PvP Arena weekly rule rotations (ISO calendar week, Monday reset) in B1/B2."""
+    if snap.get("mode") != "pvp":
+        return None
+    s = str(snap.get("started") or "").strip()
+    dt = None
+    if s:
+        try:
+            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except Exception:
+            dt = None
+    if dt is None:
+        mt = float(snap.get("mtimeSec") or 0.0)
+        if mt > 0.0:
+            try:
+                dt = datetime.datetime.fromtimestamp(mt)
+            except Exception:
+                dt = None
+    if dt is None:
+        return None
+    iso = dt.isocalendar()
+    return (int(iso[0]), int(iso[1]))
+
+
 def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
-    """Module B1 (P0 + P1.5): Natural A/B pairs rebuild_stats check with intra-bucket volatility filtering & p25 baseline."""
+    """Module B1 (P0 + P1.5 + P2): Natural A/B pairs rebuild_stats check with weekly-rule & volatility isolation."""
     buckets = collections.defaultdict(list)
     for snap in snapshots:
         tmap = _team_loadouts_map(snap)
         mode_scale = 9.0 if snap.get("quest") == 9999 else 1.0
+        week_bkt = _arena_week_bucket(snap)
         for a in snap.get("allyActors") or []:
             if not (a.get("base") and a.get("live")):
                 continue
@@ -394,15 +422,16 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
             if bfp is None:
                 continue
             uid = a.get("unitId") or a["name"]
-            # Require identical ally teammate roster so cross-composition team buffs stay isolated in B2
+            # Require identical ally teammate roster + same PvP arena week so team buffs & weekly rule shifts stay isolated
             teammate_roster = tuple(sorted(ta["name"] for ta in (snap.get("allyActors") or []) if ta["name"] != a["name"]))
-            buckets[(uid, snap["mode"], bfp, teammate_roster)].append((snap, a, lo, tmap, mode_scale))
+            buckets[(uid, snap["mode"], week_bkt, bfp, teammate_roster)].append((snap, a, lo, tmap, mode_scale))
 
     diags = []
     ab_pairs_meta = []
     pairs_tested = 0
     mid_buff_power_skipped = 0
     volatile_downgraded = 0
+    live_start_pairs = 0
 
     for bkey, obs_list in buckets.items():
         if len(obs_list) < 2:
@@ -456,8 +485,8 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                     continue
                 seen_lo_pairs.add(dedup_k)
 
-                other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog)
-                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog)
+                other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog, team_actors=sx.get("allyActors"))
+                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog, team_actors=sy.get("allyActors"))
                 act_x = _reconstruct_actor_dict(ax)
                 act_x["profile"]["live"] = dict(rep_live_x)
                 ch_x = bm.extract_unit_chassis(
@@ -467,9 +496,14 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                 live_y = rep_live_y
                 pairs_tested += 1
 
+                both_live_start = (ax.get("liveSource") == "liveStart" and ay.get("liveSource") == "liveStart")
+                if both_live_start:
+                    live_start_pairs += 1
                 ax_rep = dict(ax, live=rep_live_x)
                 ay_rep = dict(ay, live=rep_live_y)
-                skip_power = _looks_like_mid_buff_power_snapshot(ax_rep) or _looks_like_mid_buff_power_snapshot(ay_rep)
+                skip_power = (not both_live_start) and (
+                    _looks_like_mid_buff_power_snapshot(ax_rep) or _looks_like_mid_buff_power_snapshot(ay_rep)
+                )
                 if skip_power:
                     mid_buff_power_skipped += 1
 
@@ -495,7 +529,7 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
                     rel = abs(diff) / denom
                     if rel > stat_tol:
                         is_vol = (live_k in unit_volatile_stats) or (
-                            live_k in _INHERENT_VOLATILE_END_STATS and (nx < 2 or ny < 2)
+                            (not both_live_start) and live_k in _INHERENT_VOLATILE_END_STATS and (nx < 2 or ny < 2)
                         )
                         mismatches.append({
                             "stat": live_k,
@@ -575,6 +609,7 @@ def run_stat_ab_audit(snapshots, catalog, stat_tol=0.02, max_day_gap=14.0):
 
     return diags, ab_pairs_meta, {
         "pairsTested": pairs_tested,
+        "liveStartPairs": live_start_pairs,
         "midBuffPowerSkipped": mid_buff_power_skipped,
         "volatileDowngraded": volatile_downgraded,
     }
@@ -586,6 +621,7 @@ def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
     for snap in snapshots:
         tmap = _team_loadouts_map(snap)
         mode_scale = 9.0 if snap.get("quest") == 9999 else 1.0
+        week_bkt = _arena_week_bucket(snap)
         for a in snap.get("allyActors") or []:
             if not (a.get("base") and a.get("live")):
                 continue
@@ -595,7 +631,7 @@ def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
                 continue
             lfp = _loadout_fp(a["loadout"])
             uid = a.get("unitId") or a["name"]
-            buckets[(uid, snap["mode"], bfp, lfp)].append((snap, a, lo, tmap, mode_scale))
+            buckets[(uid, snap["mode"], week_bkt, bfp, lfp)].append((snap, a, lo, tmap, mode_scale))
 
     def _teammate_features(snap, self_name):
         feats = set()
@@ -622,7 +658,7 @@ def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
         for i in range(len(capped)):
             sx, ax, lox, tmapx, scale_x = capped[i]
             fx = _teammate_features(sx, ax["name"])
-            other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog)
+            other_ax = bm._other_team_water_aura(tmapx, ax["name"], catalog, team_actors=sx.get("allyActors"))
             ch_x = bm.extract_unit_chassis(
                 _reconstruct_actor_dict(ax), catalog, lox, mode_hp_scale=scale_x, other_team_aura=other_ax,
             )
@@ -636,7 +672,7 @@ def run_team_aura_audit(snapshots, catalog, aura_tol=0.015, max_day_gap=14.0):
                 added = fy - fx
                 removed = fx - fy
                 changed = added | removed
-                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog)
+                other_ay = bm._other_team_water_aura(tmapy, ay["name"], catalog, team_actors=sy.get("allyActors"))
                 pred_y = bm.rebuild_stats(ch_x, catalog, loy, other_team_aura=other_ay)
                 live_x = ax.get("live") or {}
                 live_y = ay.get("live") or {}
@@ -774,7 +810,7 @@ def run_l1_ab_audit(ab_pairs_meta, catalog, ratio_tol=0.10, min_hits=10):
         uc_x = bm.prepare_unit_l1_cache(full_x, act_x, catalog)
         ev_x = bm.evaluate_loadout_l1(uc_x, catalog, pm["loadoutX"])
         tmapy = _team_loadouts_map(sy)
-        other_ay = bm._other_team_water_aura(tmapy, uname, catalog)
+        other_ay = bm._other_team_water_aura(tmapy, uname, catalog, team_actors=sy.get("allyActors"))
         ev_y = bm.evaluate_loadout_l1(uc_x, catalog, pm["loadoutY"], other_team_aura=other_ay)
         if ev_x["expectedDamage"] <= 100.0 or ev_y["expectedDamage"] <= 100.0:
             continue
@@ -1001,10 +1037,59 @@ def run_selftest():
             and any(d.code == "AB_STAT_FORMULA_ERROR" and d.severity == "BLOCK" for d in d_b1_v)
         )
 
+        # 4) P2-1: PvP ISO-week Arena bucket isolation prevents cross-week rule shifts from false-blocking
+        p_wk1 = _mk_battle("battle_9999_20261206_100001.json", [10120, 10010], 96153, 40, 185, arch_dmg=15000)
+        p_wk2 = _mk_battle("battle_9999_20261207_100002.json", [10050, 10050], 116943, 0, 150, arch_dmg=15000)
+        for p_w, dt_s, spd_w in ((p_wk1, "2026-12-06T10:00:01+08:00", 227), (p_wk2, "2026-12-07T10:00:02+08:00", 454)):
+            with open(p_w, "r", encoding="utf-8") as f:
+                dw = json.load(f)
+            dw["started"] = dt_s
+            dw["actors"][0]["profile"]["live"]["atkSpeed"] = spd_w
+            with open(p_w, "w", encoding="utf-8") as f:
+                json.dump(dw, f)
+        snaps_wk = [
+            _snapshot_from_battle_dict(p_wk1, json.load(open(p_wk1, encoding="utf-8")), cat, mtime_sec=now_t - 86400),
+            _snapshot_from_battle_dict(p_wk2, json.load(open(p_wk2, encoding="utf-8")), cat, mtime_sec=now_t),
+        ]
+        d_wk, _, st_wk = run_stat_ab_audit(snaps_wk, cat, stat_tol=0.02)
+        b1_week_ok = (st_wk["pairsTested"] == 0 and len(d_wk) == 0)
+
+        # 5) P2-4: profile.liveStart cleanly overrides polluted battle-end profile.live
+        p_ls1 = _mk_battle("battle_9999_20261208_110001.json", [10120, 10010], 96153, 40, 185, arch_dmg=15000)
+        p_ls2 = _mk_battle("battle_9999_20261208_110002.json", [10050, 10050], 116943, 0, 150, arch_dmg=15000)
+        for p_l, clean_hp, clean_cr, clean_cd, clean_hr in ((p_ls1, 96153, 40, 185, 100), (p_ls2, 116943, 0, 150, 80)):
+            with open(p_l, "r", encoding="utf-8") as f:
+                dl = json.load(f)
+            dl["version"] = "1.7.68"
+            dl["started"] = "2026-12-08T11:00:01+08:00"
+            dl["actors"][0]["profile"]["liveStart"] = {
+                "t": 0.55, "maxLife": clean_hp, "power": 12000, "def": 280, "mdef": 170,
+                "critRate": clean_cr, "critRateNoCap": clean_cr, "critDmg": clean_cd,
+                "atkSpeed": 227, "healRate": clean_hr, "evasion": 0,
+            }
+            # Pollute battle-end profile.live heavily; liveStart must win
+            dl["actors"][0]["profile"]["live"]["power"] = 999999
+            dl["actors"][0]["profile"]["live"]["atkSpeed"] = 499
+            with open(p_l, "w", encoding="utf-8") as f:
+                json.dump(dl, f)
+        snaps_ls = [
+            _snapshot_from_battle_dict(p_ls1, json.load(open(p_ls1, encoding="utf-8")), cat, mtime_sec=now_t - 60),
+            _snapshot_from_battle_dict(p_ls2, json.load(open(p_ls2, encoding="utf-8")), cat, mtime_sec=now_t),
+        ]
+        d_ls, _, st_ls = run_stat_ab_audit(snaps_ls, cat, stat_tol=0.02)
+        b1_livestart_ok = (
+            all(s["allyActors"][0].get("liveSource") == "liveStart" for s in snaps_ls)
+            and st_ls["pairsTested"] == 1
+            and st_ls["liveStartPairs"] == 1
+            and len(d_ls) == 0
+        )
+
         checks = [
             ("B-Cache: lightweight snapshot cache roundtrip", cache_ok),
             ("B1: natural A/B rebuild_stats catches >2% HP scaling mismatch as BLOCK", b1_ok),
             ("B1-P1.5: intra-bucket volatile atkSpeed downgraded to INFO while stable maxLife stays BLOCK", b1_vol_ok),
+            ("B1-P2: PvP ISO-week Arena bucket isolation prevents cross-week false BLOCK", b1_week_ok),
+            ("B1-P2: profile.liveStart overrides polluted battle-end live snapshot cleanly", b1_livestart_ok),
             ("B2: same-loadout cross-battle drift discovers unmodeled teammate aura artifact", b2_ok),
             ("B3: same-opponent L1 counterfactual damage ratio mismatch flagged as WARN", b3_ok),
             ("B4: corpus coverage leaderboard ranks frequent unmodeled high-impact kits", b4_ok),

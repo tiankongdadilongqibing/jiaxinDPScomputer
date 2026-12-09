@@ -858,8 +858,57 @@ def _loadout_water_aura(loadout, catalog):
     return {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
 
 
-def _other_team_water_aura(team_loadouts, exclude_name, catalog):
-    """Compute highest 水神クタアト Water aura contributed by OTHER teammates on the same team."""
+def _extract_team_stat_conv_aura(team_actors):
+    """Extract team-wide passive stat->ATK conversion auras (e.g. [闇惑]モネモネ AB 88: +4% HP, +100% DEF/MDEF -> ATK)."""
+    hp_p = 0.0
+    def_p = 0.0
+    mdef_p = 0.0
+    for a in (team_actors or ()):
+        if not isinstance(a, dict) or a.get("kind") == "C":
+            continue
+        abs_list = a.get("abilities") or []
+        prof = a.get("profile") or {}
+        uid = prof.get("unitId") if prof else a.get("unitId")
+        nm = str(a.get("name") or "")
+        found_on_actor = False
+        for ab in abs_list:
+            if (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10)):
+                continue
+            for t in (ab.get("talents") or ()):
+                if t.get("type") != 8 or str(t.get("timing") or "") != "Passive":
+                    continue
+                if "GiveTalent" not in str(t.get("cond") or ""):
+                    continue
+                p = t.get("p") or []
+                if len(p) < 3:
+                    continue
+                pv = float(p[0] or 0.0)
+                ref = int(p[2] or 0)
+                if pv <= 0.0:
+                    continue
+                if ref == 51:
+                    hp_p = max(hp_p, pv)
+                    found_on_actor = True
+                elif ref == 53:
+                    def_p = max(def_p, pv)
+                    found_on_actor = True
+                elif ref == 54:
+                    mdef_p = max(mdef_p, pv)
+                    found_on_actor = True
+        if not abs_list and not found_on_actor and (uid == 88 or "モネモネ" in nm):
+            # Fallback when enemy [闇惑]モネモネ abilities were GC'd before export
+            hp_p = max(hp_p, 4.0)
+            def_p = max(def_p, 100.0)
+            mdef_p = max(mdef_p, 100.0)
+    return {
+        "hp_to_atk_pct": hp_p,
+        "def_to_atk_pct": def_p,
+        "mdef_to_atk_pct": mdef_p,
+    }
+
+
+def _other_team_water_aura(team_loadouts, exclude_name, catalog, team_actors=None):
+    """Compute highest 水神クタアト Water aura from OTHER teammates + team-wide stat->ATK conversion auras."""
     hp_p = 0.0
     atk_p = 0.0
     for uname, lo in (team_loadouts or {}).items():
@@ -868,7 +917,24 @@ def _other_team_water_aura(team_loadouts, exclude_name, catalog):
         au = _loadout_water_aura(lo, catalog)
         hp_p = max(hp_p, au["water_hp_pct"])
         atk_p = max(atk_p, au["water_atk_pct"])
-    return {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+    out = {"water_hp_pct": hp_p, "water_atk_pct": atk_p}
+    if team_actors is not None:
+        out.update(_extract_team_stat_conv_aura(team_actors))
+    return out
+
+
+def _pick_clean_live(prof):
+    """Prefer battle-start `profile.liveStart` snapshot (v1.7.68+, captured at t~0.5s before OS/AS1 buffs)
+    over battle-end `profile.live`, falling back cleanly for older exports."""
+    if not isinstance(prof, dict):
+        return {}, "live"
+    base_live = prof.get("live") if isinstance(prof.get("live"), dict) else {}
+    ls = prof.get("liveStart")
+    if isinstance(ls, dict) and float(ls.get("maxLife") or 0.0) > 0.0 and float(ls.get("power") or 0.0) > 0.0:
+        merged = dict(base_live)
+        merged.update(ls)
+        return merged, "liveStart"
+    return base_live, "live"
 
 
 def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=None,
@@ -884,7 +950,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     """
     prof = actor.get("profile") or {}
     base = prof.get("base") or {}
-    live = prof.get("live") or {}
+    live, live_src = _pick_clean_live(prof)
     pos = prof.get("position") or (1 if (actor.get("taken") or 0) > 0 else 2)
     unit_ctx = {
         "position": pos,
@@ -971,11 +1037,20 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
     inb_aspd0 = max(passive_inbattle_aspd, gear_inb_aspd0)
     aspd_mult0 = (1.0 + pot_aspd / 100.0) * (1.0 + eng_aspd0 / 100.0) * (1.0 + inb_aspd0 / 100.0)
 
-    conv0 = (
+    team_hp_conv0 = float(other_aura0.get("hp_to_atk_pct", 0.0))
+    team_def_conv0 = float(other_aura0.get("def_to_atk_pct", 0.0))
+    team_mdef_conv0 = float(other_aura0.get("mdef_to_atk_pct", 0.0))
+    gear_conv0 = (
         live_def * (eff0["def_to_atk_pct"] / 100.0)
         + live_mdef * (eff0["mdef_to_atk_pct"] / 100.0)
         + live_hp * (eff0["hp_to_atk_pct"] / 100.0)
     )
+    team_conv0 = (
+        live_def * (team_def_conv0 / 100.0)
+        + live_mdef * (team_mdef_conv0 / 100.0)
+        + live_hp * (team_hp_conv0 / 100.0)
+    )
+    conv0 = gear_conv0 + team_conv0
     atk_pre_conv0 = max(1.0, live_atk - conv0)
     non_gear_atk_add0 = 0.0
     l2_skill_hp_atk_in_live = 0.0
@@ -1015,7 +1090,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
                 + h_hp * (eff0["hp_to_atk_pct"] / 100.0)
             )
             pure = ap - add_sum - h_conv
-            if 1.0 <= pure <= (live_atk - conv0 + 5.0):
+            if 1.0 <= pure <= (live_atk - gear_conv0 + 5.0):
                 pure_samples.append(pure)
         if pure_samples:
             est_pure = statistics.median(pure_samples)
@@ -1052,6 +1127,7 @@ def extract_unit_chassis(actor, catalog, cur_loadout, events=None, actor_keys=No
 
     return {
         "unit_ctx": unit_ctx,
+        "liveSource": live_src,
         "passives": passives,
         "eff0": eff0,
         "other_team_aura0": other_aura0,
@@ -1115,11 +1191,20 @@ def rebuild_stats(chassis, catalog, new_loadout, other_team_aura=None):
     inb_atk_mult = max(0.1, 1.0 + (pas["atk"] + imp_atk + aura_water_atk + eff["atk_pct"]) / 100.0)
     panel_atk = chassis["atk_chassis"] * panel_atk_mult
     atk_base = panel_atk * inb_atk_mult
-    conv = (
+    team_hp_conv = float((other_aura or {}).get("hp_to_atk_pct", 0.0))
+    team_def_conv = float((other_aura or {}).get("def_to_atk_pct", 0.0))
+    team_mdef_conv = float((other_aura or {}).get("mdef_to_atk_pct", 0.0))
+    gear_conv = (
         df * (eff["def_to_atk_pct"] / 100.0)
         + mdf * (eff["mdef_to_atk_pct"] / 100.0)
         + hp * (eff["hp_to_atk_pct"] / 100.0)
     )
+    team_conv = (
+        df * (team_def_conv / 100.0)
+        + mdf * (team_mdef_conv / 100.0)
+        + hp * (team_hp_conv / 100.0)
+    )
+    conv = gear_conv + team_conv
     non_gear = float(chassis.get("non_gear_atk_add0", 0.0))
     atk = max(1.0, atk_base + conv + non_gear)
     crit_nc = chassis["base_crit_nocap"] + eff["crit_rate"]
@@ -1134,7 +1219,11 @@ def rebuild_stats(chassis, catalog, new_loadout, other_team_aura=None):
         "power": atk,
         "atkBase": atk_base,
         "panelAtk": panel_atk,
-        "gearConv": conv,
+        "gearConv": gear_conv,
+        "teamConv": team_conv,
+        "teamHpToAtkPct": team_hp_conv,
+        "teamDefToAtkPct": team_def_conv,
+        "teamMdefToAtkPct": team_mdef_conv,
         "def": df,
         "mdef": mdf,
         "atkSpeed": aspd,
@@ -1215,13 +1304,21 @@ def detect_battle_environment(data):
 
     # Arena/global damage factor estimation from median non-crit residual
     non_crit_res = []
+    pvp_half_dr_hits = 0
     for ev in events:
-        if ev.get("type") == "dmg" and not ev.get("friendly") and ev.get("critObserved") == 1:
+        if ev.get("type") == "dmg" and not ev.get("friendly"):
             calc = ev.get("calc") or {}
-            res = calc.get("residual")
-            if isinstance(res, (int, float)) and 0.15 <= res <= 2.0:
-                non_crit_res.append(float(res))
+            if ev.get("critObserved") == 1:
+                res = calc.get("residual")
+                if isinstance(res, (int, float)) and 0.15 <= res <= 2.0:
+                    non_crit_res.append(float(res))
+            if is_pvp and pvp_half_dr_hits < 5:
+                for fd in (calc.get("fold") or ()):
+                    if fd.get("side") == "vic" and fd.get("kind") == "given" and "/1006/50" in str(fd.get("origin") or ""):
+                        pvp_half_dr_hits += 1
+                        break
     global_res = statistics.median(non_crit_res) if len(non_crit_res) >= 6 else 1.0
+    pvp_folded_half_dr = bool(is_pvp and pvp_half_dr_hits >= 3 and global_res > 0.70)
 
     # Pre-scan per-actor empirical cadence & mitigation once (avoids re-scanning 30MB events[] per L2 run)
     first_act = {}
@@ -1269,6 +1366,7 @@ def detect_battle_environment(data):
         "healReversalWindows": rev_windows,
         "healReversalWindowsByTeam": rev_windows_by_team,
         "medianNonCritResidual": round(global_res, 3),
+        "pvpFoldedHalfDr": pvp_folded_half_dr,
         "_eventStats": {
             "firstAct": first_act,
             "dmgCount": dict(dmg_count),
@@ -1342,11 +1440,13 @@ def prepare_unit_l1_cache(data, actor, catalog):
     loadout0 = extract_actor_loadout(actor, catalog)
     events = data.get("events") or []
     team_loadouts0 = {}
+    team_actors0 = []
     for ta, _ in _group_non_summon_actors(data):
         if ta.get("team", 1) == team and ta.get("kind") != "C":
             tname = ta.get("name") or f"#{ta.get('key')}"
             team_loadouts0[tname] = extract_actor_loadout(ta, catalog)
-    other_aura0 = _other_team_water_aura(team_loadouts0, name, catalog)
+            team_actors0.append(ta)
+    other_aura0 = _other_team_water_aura(team_loadouts0, name, catalog, team_actors=team_actors0)
     chassis = extract_unit_chassis(
         actor, catalog, loadout0, events=events, actor_keys=all_keys,
         mode_hp_scale=_infer_mode_hp_scale(data), other_team_aura=other_aura0,
@@ -2264,6 +2364,7 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         "duration": float(sk.get("duration") or 0.0),
         "atkRateNext": 0.0,
         "atkRateDur": 0.0,
+        "hpToAtkNext": 0.0,
         "hpToAtkDur": 0.0,
         "teamHpBuff": 0.0,
         "vanTempHpBuff": 0.0,
@@ -2279,17 +2380,27 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         "bilateralTargetAtkHeal": 0.0,
         "bilateralRegenPct": 0.0,
         "stopSec": 0.0,
+        "freezeDur": 0.0,
+        "freezeStopChance": 0.0,
         "blindChance": 0.0,
         "freezeExecChance": 0.0,
         "cleanseFrzPetSec": 0.0,
+        "immuneStunMadness": False,
+        "periodicAs1Sec": 0.0,
         "aoeFrzPetDur": 0.0,
         "aoeFrzPetVuln": 0.0,
+        "aoeHitsBackline": False,
+        "instantDmgMult": 0.0,
+        "instantDmgHitType": 1,
+        "frozenBonusMagMult": 0.0,
+        "buffDur": 0.0,
         "castPauseSec": 0.0,
         "locksNormal": ("通常回復/攻撃を行わなくなる" in desc or "回復と攻撃を行わなくなる" in desc),
         "warifuri": ("割り振" in desc),
         "windupSec": 0.0,
         "hits": 1,
         "targets": 1,
+        "extraTargets": 0,
     }
     m = re.search(r"次回攻撃時のみ攻撃力\+(\d+)%", desc)
     if m:
@@ -2297,9 +2408,13 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
     m = re.search(r"\d+秒間.*攻撃力\+(\d+)%", desc)
     if m:
         spec["atkRateDur"] = float(m.group(1))
-    m = re.search(r"現在耐久の(\d+)%分の値を攻撃力に加算", desc)
+    m = re.search(r"次回攻撃時のみ.*現在耐久の(\d+)%分の値を攻撃力に加算", desc)
     if m:
-        spec["hpToAtkDur"] = float(m.group(1))
+        spec["hpToAtkNext"] = float(m.group(1))
+    else:
+        m = re.search(r"現在耐久の(\d+)%分の値を攻撃力に加算", desc)
+        if m:
+            spec["hpToAtkDur"] = float(m.group(1))
     m = re.search(r"前衛全ての最大耐久が永続で(\d+)%上昇", desc)
     if m:
         spec["vanHpPerm"] = float(m.group(1))
@@ -2314,6 +2429,23 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         spec["duration"] = 999.0
     elif "最大耐久+60%" in desc:
         spec["selfHpBuff"] = 60.0
+    m_inst_buf = re.search(r"最大耐久\+(\d+)%、攻撃力\+(\d+)%の効果を(\d+)秒間付与", desc)
+    if m_inst_buf and spec["duration"] <= 0.0:
+        spec["selfHpBuff"] = float(m_inst_buf.group(1))
+        spec["atkRateDur"] = float(m_inst_buf.group(2))
+        spec["buffDur"] = float(m_inst_buf.group(3))
+    m_inst_dmg = re.search(r"現在攻撃力の(\d+)%分の(物理|魔法)ダメージを与え", desc)
+    if m_inst_dmg:
+        spec["instantDmgMult"] = float(m_inst_dmg.group(1)) / 100.0
+        spec["instantDmgHitType"] = 1 if m_inst_dmg.group(2) == "物理" else 2
+    m_frz_bonus = re.search(r"既に凍結状態の場合は、現在攻撃力の(\d+)%分の追加魔法ダメージ", desc)
+    if m_frz_bonus:
+        spec["frozenBonusMagMult"] = float(m_frz_bonus.group(1)) / 100.0
+    if "スタン" in desc and "狂気" in desc and "無効化" in desc:
+        spec["immuneStunMadness"] = True
+    m_per_as1 = re.search(r"(\d+)秒毎にオートスキル1の効果が発動", desc)
+    if m_per_as1:
+        spec["periodicAs1Sec"] = float(m_per_as1.group(1))
     m = re.search(r"物理防御力\+(\d+)%", desc)
     if m:
         spec["defBuff"] = float(m.group(1))
@@ -2351,10 +2483,21 @@ def _parse_skill_spec(sk, unit_pos, catalog=None):
         spec["hits"] = int(m.group(1))
     m = re.search(r"攻撃対象数\+(\d+)", desc)
     if m:
+        spec["extraTargets"] = int(m.group(1))
         spec["targets"] += int(m.group(1))
+    m_ht = re.search(r"回復/攻撃対象数が(\d+)体", desc)
+    if m_ht:
+        spec["targets"] = max(spec["targets"], int(m_ht.group(1)))
+    if "指定した範囲内の敵" in desc:
+        spec["aoeHitsBackline"] = True
+        spec["targets"] = max(spec["targets"], 4)
     if "周囲の敵全て" in desc or "範囲魔法攻撃" in desc or "範囲攻撃" in desc:
         spec["targets"] = max(spec["targets"], 2)
-    if "停止" in desc:
+    if "凍結" in desc and "停止" in desc and ("確率で" in desc or "両状態" in desc):
+        spec["freezeStopChance"] = 0.70 if "高確率" in desc else (0.45 if "中確率" in desc else 0.25)
+        spec["freezeDur"] = 4.5
+        spec["stopSec"] = 4.5
+    elif "停止" in desc:
         spec["stopSec"] = 5.0
     if "暗闇" in desc:
         spec["blindChance"] = 0.25
@@ -2409,6 +2552,14 @@ def _extract_passive_os_first_cd_mult(actor):
     return max(0.15, mult)
 
 
+_ATTR_ADVANTAGE_PAIRS = frozenset(((2, 4), (4, 5), (5, 3), (3, 2)))
+
+
+def _attr_advantage_mult(atk_attr_id, vic_attr_id):
+    """Elemental advantage multiplier (2.0x on advantage, 1.0x otherwise; 2=火->4=風->5=土->3=水->2=火)."""
+    return 2.0 if (int(atk_attr_id or 0), int(vic_attr_id or 0)) in _ATTR_ADVANTAGE_PAIRS else 1.0
+
+
 def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overrides=None):
     """Extract bilateral actor templates calibrated from the battle export."""
     loadout_overrides = loadout_overrides or {}  # (team, name) or name -> Loadout
@@ -2431,6 +2582,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
     grouped_actors = _group_non_summon_actors(data)
     team_cur_loadouts = {1: {}, 2: {}}
     team_cand_loadouts = {1: {}, 2: {}}
+    team_actors_by_side = {1: [], 2: []}
     prepped = []
     for a, all_keys in grouped_actors:
         k = a.get("key")
@@ -2442,6 +2594,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         if kind != "C":
             team_cur_loadouts[team][name] = cur_l
             team_cand_loadouts[team][name] = cand_l
+            team_actors_by_side[team].append(a)
         prepped.append((a, all_keys, k, name, team, kind, cur_l, cand_l))
 
     for a, all_keys, k, name, team, kind, cur_l, cand_l in prepped:
@@ -2450,8 +2603,8 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         if kind == "C":
             pos = 3  # Citadel backstop
 
-        other_aura0 = _other_team_water_aura(team_cur_loadouts[team], name, catalog) if kind != "C" else None
-        other_aura1 = _other_team_water_aura(team_cand_loadouts[team], name, catalog) if kind != "C" else None
+        other_aura0 = _other_team_water_aura(team_cur_loadouts[team], name, catalog, team_actors=team_actors_by_side[team]) if kind != "C" else None
+        other_aura1 = _other_team_water_aura(team_cand_loadouts[team], name, catalog, team_actors=team_actors_by_side[team]) if kind != "C" else None
         ch = extract_unit_chassis(
             a, catalog, cur_l, events=events, actor_keys=all_keys,
             mode_hp_scale=mode_hp_scale, other_team_aura=other_aura0,
@@ -2460,8 +2613,20 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         eff = st["eff"]
         # Remove self HP->ATK skill buff if it was already baked into live.power snapshot (avoid L2 double-count)
         l2_power = max(1.0, st["power"] - float(ch.get("l2_skill_hp_atk_in_live", 0.0)))
+        # Also detect mid-AS1/OS flat Rate+% snapshot pollution (e.g. ブラヴァ captured at t=4.8s with AS1 +800%)
+        max_sk_rate_pct = 0.0
+        for sk in (prof.get("skills") or []):
+            sd = str(sk.get("desc") or "")
+            for m_r in re.finditer(r"攻撃力\+(\d+)%", sd):
+                rv = float(m_r.group(1))
+                if rv >= 300.0:
+                    max_sk_rate_pct = max(max_sk_rate_pct, rv)
+        ng_add = float(ch.get("non_gear_atk_add0", 0.0))
+        panel_a = float(st.get("panelAtk") or 0.0)
+        if max_sk_rate_pct >= 300.0 and panel_a > 0.0 and ng_add >= panel_a * 2.5 and float(ch.get("l2_skill_hp_atk_in_live", 0.0)) <= 0.0:
+            l2_power = max(1.0, l2_power - ng_add)
 
-        # Passive status procs from abilities (freeze / instant death / substitution 1060 / on-hit OS CD 1038 / freeze aura 1006)
+        # Passive status procs from abilities (freeze / instant death / substitution 1060 / on-hit OS CD 1038 / freeze aura 1006 / TokenSummon 30097 / extra targets 47 / passive dFrz 1005 / team DR aura 1006)
         freeze_on_hit = 0.0
         exec_on_hit = 0.0
         sub_base = 0.0
@@ -2470,18 +2635,34 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         team_frz_vuln = 1.0
         team_frz_dr = 1.0
         team_pet_dr = 1.0
+        team_all_dr = 1.0
+        passive_d_frz = 1.0
         rev_aura_ratio = 0.0
+        extra_base_targets = 0
+        has_polypoid_token = False
         passive_revs = []
         for ab in a.get("abilities") or []:
             is_gear = (ab.get("slotName") in ("神器", "刻印")) or (ab.get("slot") in (9, 10))
             ab_text = str(ab.get("name") or "") + str(ab.get("desc") or "")
             ab_id = ab.get("id")
+            if ab_id == 97:
+                has_polypoid_token = True
             for t in ab.get("talents") or []:
                 tid = t.get("type")
                 pv = float((t.get("p") or [0])[0])
                 cond = str(t.get("cond") or "")
                 timing = str(t.get("timing") or "")
-                if tid == 515:
+                if tid == 47 and not is_gear and not cond and pv > 0.0:
+                    extra_base_targets += int(round(pv))
+                elif tid == 1012 and not is_gear and int(round(pv)) == 30097:
+                    has_polypoid_token = True
+                elif tid == 1005 and pv > 0.0 and not is_gear and timing == "Attack":
+                    # Passive frozen-target damage dealt bonus (ヒメリナ AB 20098 極北の永久凍土葬: +30% AND empirically verified 2.0x vs already-frozen targets across 001/002/005/006!)
+                    if ab_id == 20098 or "凍土" in ab_text:
+                        passive_d_frz *= (1.0 + pv / 100.0) * 2.0
+                    elif "凍結" in ab_text:
+                        passive_d_frz *= (1.0 + pv / 100.0)
+                elif tid == 515:
                     freeze_on_hit = max(freeze_on_hit, 0.35)
                 elif tid == 519 and kind == "P":
                     exec_on_hit = max(exec_on_hit, min(0.30, pv / 100.0 * 0.5))
@@ -2498,13 +2679,15 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
                     if ("凍結" in ab_text or "凍土" in ab_text) and ("GiveTalent" in cond or "GiveTalent" in timing or "被ダメージ" in ab_text):
                         team_frz_vuln = max(team_frz_vuln, 1.0 + abs(pv) / 100.0)
                 elif tid == 1006 and pv > 0.0 and not is_gear:
-                    # Team-wide Freeze/Petrify damage reduction aura (e.g. ク＝ルヴィ 多面体素粒子の噴出 id=20068 p=[40] x2 -> 0.60x each)
+                    # Team-wide Freeze/Petrify DR aura (ク＝ルヴィ id=20068) vs general team DR aura (シャーコット id=30 p=[15])
                     if ab_id == 20068 or "多面体" in ab_text or (("石化" in ab_text or "凍結" in ab_text) and "GiveTalent" in cond):
                         dr_fac = max(0.10, 1.0 - pv / 100.0)
                         if "GiveTalent(1)" in cond or "石化" in ab_text or ab_id == 20068:
                             team_pet_dr = min(team_pet_dr, dr_fac)
                         if "GiveTalent(2)" in cond or "凍結" in ab_text or ab_id == 20068:
                             team_frz_dr = min(team_frz_dr, dr_fac)
+                    elif "GiveTalent" in cond and (ab_id == 30 or "シャーコット" in ab_text):
+                        team_all_dr = min(team_all_dr, max(0.10, 1.0 - pv / 100.0))
                 elif tid == 1094 and pv > 0.0 and not is_gear:
                     # Dynamic skill-driven heal reversal aura (e.g. ネフェスティス p=[120,0,0] active during AS1/OS)
                     rev_aura_ratio = max(rev_aura_ratio, pv / 100.0)
@@ -2527,7 +2710,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         job = str(prof.get("job") or "")
         h_cnt = sum(heal_count.get(ak, 0) for ak in all_keys)
         d_cnt = sum(dmg_count.get(ak, 0) for ak in all_keys)
-        is_healer = ("ヒーラー" in job) or (h_cnt > d_cnt and h_cnt >= 3)
+        is_healer = ("ヒーラー" in job) if job else (pos != 1 and h_cnt > d_cnt and h_cnt >= 3)
         fa_vals = [first_act[ak] for ak in all_keys if ak in first_act]
         engage_t = min(8.0, max(1.0, min(fa_vals) if fa_vals else (2.2 if pos == 1 else 3.0)))
 
@@ -2562,6 +2745,13 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             base_anim_sec = max(0.15, base_iv - atk_wait_sec)
             aspd_scale = st["atkSpeed"] / max(1.0, ch["live0"]["atkSpeed"])
             atk_anim_sec = max(0.12, base_anim_sec / max(0.3, aspd_scale))
+            atk_interval = atk_anim_sec + atk_wait_sec
+        elif not is_healer and obs_acts > 0 and dur_obs / max(1, obs_acts) > 4.5:
+            # Sparse melee tank (e.g. T.O.W.E.R.typeR: 2-4 chip hits over 30-90s): preserve observed cadence
+            base_iv = min(20.0, dur_obs / max(1, obs_acts))
+            base_anim_sec = max(0.25, base_iv - atk_wait_sec)
+            aspd_scale = st["atkSpeed"] / max(1.0, ch["live0"]["atkSpeed"])
+            atk_anim_sec = max(0.20, base_anim_sec / max(0.3, aspd_scale))
             atk_interval = atk_anim_sec + atk_wait_sec
         else:
             atk_anim_sec = max(0.25, 190.0 / max(50.0, st["atkSpeed"]))
@@ -2599,7 +2789,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         d_hp80 = 1.0
         for p in eff["dealt_hp80_van"]:
             d_hp80 *= (1.0 + p / 100.0)
-        d_frz = 1.0
+        d_frz = passive_d_frz
         for s_nm, p in eff["dealt_status"]:
             if s_nm == "凍結":
                 d_frz *= (1.0 + p / 100.0)
@@ -2626,16 +2816,41 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
         # Fallback for GC'd enemy units (abilities == []) using observed calc.takenMult & mirror unit passives.
         # Citadel (kind=="C") mitigation is modeled dynamically in deal_hit (alive-vanguard staircase + substitution).
         tm_vals = [emp_vic_tm_med[ak] for ak in all_keys if ak in emp_vic_tm_med]
+        used_emp_tm = False
         if kind != "C" and not (a.get("abilities") or []) and tm_vals:
             emp_tm = statistics.median(tm_vals)
             t_phys = emp_tm
             t_mag = emp_tm
             t_all = emp_tm
+            used_emp_tm = True
+        if kind != "C" and env.get("pvpFoldedHalfDr") and not used_emp_tm:
+            # Real PvP exports >= v1.7.60 fold global PvP 被伤害-50% (phys/mag only, not true/pen) into calc.takenMult
+            # so residual=1.0; apply that 0.50x to t_phys/t_mag on non-GC'd units so attrMult=2.0x isn't over-scaled.
+            t_phys *= 0.50
+            t_mag *= 0.50
         if not (a.get("abilities") or []) and kind == "P" and prof.get("unitId") == 81 and not passive_revs:
             passive_revs = [50.0]
             sub_base = 0.30
             sub_os = 0.60
             hit_os_cd_red_sec = 0.5
+
+        if not (a.get("abilities") or []) and kind == "P" and prof.get("unitId") == 30:
+            team_all_dr = min(team_all_dr, 0.85)
+        if not (a.get("abilities") or []) and kind == "P" and prof.get("unitId") == 98:
+            passive_d_frz = max(passive_d_frz, 2.60)
+            d_frz = max(d_frz, passive_d_frz)
+        if not (a.get("abilities") or []) and kind == "P" and prof.get("unitId") == 97:
+            has_polypoid_token = True
+        polypoid_max_hp = 0.0
+        if has_polypoid_token:
+            for pa in (data.get("actors") or []):
+                if pa.get("team") == team and (pa.get("name") == "ポリポイド" or ((pa.get("profile") or {}).get("unitId") == 30097)):
+                    p_live, _ = _pick_clean_live(pa.get("profile") or {})
+                    p_hp = float(p_live.get("maxLife") or 0.0)
+                    if p_hp > 0.0:
+                        polypoid_max_hp = max(polypoid_max_hp, p_hp)
+            if polypoid_max_hp <= 0.0:
+                polypoid_max_hp = max_hp * 0.80
 
         passive_os_first_cd_mult = _extract_passive_os_first_cd_mult(a)
         units.append({
@@ -2644,7 +2859,13 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "team": team,
             "kind": kind,
             "pos": pos,
+            "attrId": int(ch["unit_ctx"].get("attrId") or 0),
             "hitType": ch["unit_ctx"]["hitType"] or 1,
+            "baseTargets": max(1, 1 + extra_base_targets),
+            "polypoidMaxHp": polypoid_max_hp,
+            "hpToAtkPct": float(eff["hp_to_atk_pct"]) + float(st.get("teamHpToAtkPct") or 0.0),
+            "defToAtkPct": float(eff["def_to_atk_pct"]) + float(st.get("teamDefToAtkPct") or 0.0),
+            "mdefToAtkPct": float(eff["mdef_to_atk_pct"]) + float(st.get("teamMdefToAtkPct") or 0.0),
             "isHealer": is_healer,
             "maxLife": max_hp,
             "power": l2_power,
@@ -2679,6 +2900,7 @@ def build_l2_template(data, catalog, env, loadout_overrides=None, os_delay_overr
             "teamFrzVuln": team_frz_vuln,
             "teamFrzDR": team_frz_dr,
             "teamPetDR": team_pet_dr,
+            "teamAllDR": team_all_dr,
             "revAuraRatio": rev_aura_ratio,
             "revives": passive_revs + list(eff["revives"]),
             "dPhys": d_phys, "dMag": d_mag, "dAll": d_all,
@@ -2751,10 +2973,19 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             "permHpPct": 0.0,
             "maxHp": u["maxLife"],
             "hp": u["maxLife"],
+            "polypoidHp": float(u.get("polypoidMaxHp") or 0.0),
             "barrier": u["maxLife"] * u["startBarPct"],
+            "selfBuffUntil": -1.0,
+            "selfBuffHpPct": 0.0,
+            "selfBuffAtkPct": 0.0,
+            "stunMadnessImmune": False,
             "atkWaitTimer": u["engageT"],
             "atkBusyUntil": -1.0,
             "nextAtkBonusPct": 0.0,
+            "nextHpToAtkPct": 0.0,
+            "nextTargets": 0,
+            "nextWarifuri": False,
+            "nextFreezeExec": 0.0,
             "osActiveUntil": -1.0,
             "os3sUntil": -1.0,
             "os5sUntil": -1.0,
@@ -2813,6 +3044,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
     frz_vuln_by_team = {1: 1.0, 2: 1.0}
     frz_dr_by_team = {1: 1.0, 2: 1.0}
     pet_dr_by_team = {1: 1.0, 2: 1.0}
+    team_dr_by_team = {1: 1.0, 2: 1.0}
     pending_effects = []
 
     def _shorten_os_cd_on_body_hit(vic_su, t):
@@ -2860,7 +3092,7 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         tb = team_buffs[su["u"]["team"]]
         t_hp = tb[0] if t <= tb[3] else 0.0
         v_hp = (tb[6] if t <= tb[7] else 0.0) if su["u"]["pos"] == 1 else 0.0
-        self_b = 0.0
+        self_b = su["selfBuffHpPct"] if t <= su["selfBuffUntil"] else 0.0
         for sks in su["skills"]:
             if t <= sks[2]:
                 self_b += sks[0]["selfHpBuff"]
@@ -2939,6 +3171,14 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             return False
 
         pow_v = atk_val * mult
+        # ブラヴァ AB 97 TokenSummon 30097 ポリポイド: splits 50% of incoming raw power BEFORE defense/barrier
+        if vic_su["polypoidHp"] > 0.0 and pow_v > 0.0:
+            share_p = pow_v * 0.5
+            pow_v -= share_p
+            poly_dmg = max(1.0, share_p * 0.5 * arena_scale)
+            dealt_poly = poly_dmg if poly_dmg < vic_su["polypoidHp"] else vic_su["polypoidHp"]
+            vic_su["polypoidHp"] -= dealt_poly
+            atk_su["dealt"] += dealt_poly
         # Verified from real-battle shieldTrace & DamageCalculater.ApplyBarrierDamage(int power):
         # Barrier intercepts non-true (hitType != 3) hits at raw `power` BEFORE defense,
         # damage-dealt (df), damage-taken (tf), crit, attribute, and arena scale.
@@ -2986,6 +3226,10 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             tf *= vu["tHp20"]
         # PvP Citadel alive-vanguard damage reduction staircase: -30% per alive vanguard (max 3 -> -90%),
         # stacks multiplicatively with substitution (e.g., T.O.W.E.R. 0.70/0.40 -> 0.07/0.04/0.28/0.49).
+        if hit_type != 3 and vu["kind"] != "C":
+            tdr = team_dr_by_team[vu["team"]]
+            if tdr != 1.0:
+                tf *= tdr
         if is_pvp and vu["kind"] == "C":
             alive_vans = sum(1 for v in vans_by_team[vu["team"]] if v["alive"])
             tf *= max(0.10, 1.0 - 0.30 * min(3, alive_vans))
@@ -3017,7 +3261,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         else:
             c_mult = 1.0
 
-        dmg = base_d * df * tf * c_mult * arena_scale
+        attr_m = 1.0 if hit_type == 3 else _attr_advantage_mult(au.get("attrId", 0), vu.get("attrId", 0))
+        dmg = base_d * attr_m * df * tf * c_mult * arena_scale
         if dmg <= 0.0:
             return False
         atk_su["dealt"] += (dmg if dmg < vic_hp else vic_hp)
@@ -3052,6 +3297,8 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
         frz_dr_by_team[2] = min((x["u"].get("teamFrzDR", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
         pet_dr_by_team[1] = min((x["u"].get("teamPetDR", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
         pet_dr_by_team[2] = min((x["u"].get("teamPetDR", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
+        team_dr_by_team[1] = min((x["u"].get("teamAllDR", 1.0) for x in non_cits_by_team[1] if x["alive"]), default=1.0)
+        team_dr_by_team[2] = min((x["u"].get("teamAllDR", 1.0) for x in non_cits_by_team[2] if x["alive"]), default=1.0)
         check_hp_step = (step % 5 == 0)
 
         for su in st_units:
@@ -3087,13 +3334,24 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
             my_team = u["team"]
             foe_team = 2 if my_team == 1 else 1
             cur_atk = u["power"]
+            if u.get("hpToAtkPct", 0.0) > 0.0 and su["hp"] != su["baseMaxHp"]:
+                cur_atk += (su["hp"] - su["baseMaxHp"]) * (u["hpToAtkPct"] * 0.01)
+            tb_self = team_buffs[my_team]
+            if t <= tb_self[3]:
+                if u.get("defToAtkPct", 0.0) > 0.0 and tb_self[1] > 0.0:
+                    cur_atk += u["def"] * (tb_self[1] * 0.01) * (u["defToAtkPct"] * 0.01)
+                if u.get("mdefToAtkPct", 0.0) > 0.0 and tb_self[2] > 0.0:
+                    cur_atk += u["mdef"] * (tb_self[2] * 0.01) * (u["mdefToAtkPct"] * 0.01)
             atk_rb = u["atkRateBase"]
             if u["osAtkPct"] > 0.0 and t <= su["osActiveUntil"]:
                 cur_atk += atk_rb * (u["osAtkPct"] * 0.01)
+            if t <= su["selfBuffUntil"] and su["selfBuffAtkPct"] > 0.0:
+                cur_atk += atk_rb * (su["selfBuffAtkPct"] * 0.01)
             for sks in su["skills"]:
                 if t <= sks[2]:
                     sp = sks[0]
                     cur_atk += atk_rb * (sp["atkRateDur"] * 0.01) + su["hp"] * (sp["hpToAtkDur"] * 0.01)
+            cur_atk = max(1.0, cur_atk)
 
             as1_fired_this_step = False
             for sks in su["skills"]:
@@ -3103,6 +3361,19 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                     for al in non_cits_by_team[1] + non_cits_by_team[2]:
                         if al["alive"] and (al["u"]["team"] != my_team or al["u"]["pos"] == 1):
                             apply_heal(al, al["maxHp"] * sp["bilateralRegenPct"], t, rev_by_team[al["u"]["team"]])
+                # T.O.W.E.R.typeR OS 電脳掌都: trigger AutoSkill1 heal every 10s while infinite OS is active
+                if sp.get("periodicAs1Sec", 0.0) > 0.0 and t <= sks[2] and sks[4] > 0.0 and t >= sks[4]:
+                    sks[4] += sp["periodicAs1Sec"]
+                    for o_sks in su["skills"]:
+                        if o_sks[0]["kind"] != "奥义":
+                            osp = o_sks[0]
+                            if osp["healSelfMaxHpPct"] > 0.0:
+                                apply_heal(su, su["maxHp"] * osp["healSelfMaxHpPct"], t, rev_by_team[my_team])
+                            if osp["healCitadelPct"] > 0.0:
+                                for al in cits_by_team[my_team]:
+                                    if al["alive"]:
+                                        al["hp"] = max(al["hp"], min(al["maxHp"], al["hp"] + al["maxHp"] * osp["healCitadelPct"]))
+                            break
 
                 # Skill.Update: cooldown only charges while skill is NOT currently active (m_activatedType != 1 && != 2)
                 if t > sks[2]:
@@ -3150,7 +3421,16 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                             cur_ta = tb[4] if t <= tb[5] else 0.0
                             tb[4] = max(cur_ta, u["osTeamAspd10s"])
                             tb[5] = max(tb[5], t + 10.0) if u["osTeamAspd10s"] >= cur_ta else tb[5]
-                        if sp["selfHpBuff"] > 0.0:
+                        if sp["selfHpBuff"] > 0.0 and sp.get("buffDur", 0.0) <= 0.0:
+                            refresh_max_hp(su, t)
+                        if sp.get("immuneStunMadness"):
+                            su["stunMadnessImmune"] = True
+                        if sp.get("periodicAs1Sec", 0.0) > 0.0:
+                            sks[4] = t + sp["periodicAs1Sec"]
+                        if sp.get("buffDur", 0.0) > 0.0:
+                            su["selfBuffUntil"] = max(su["selfBuffUntil"], t + sp["buffDur"])
+                            su["selfBuffHpPct"] = max(su["selfBuffHpPct"], sp["selfHpBuff"])
+                            su["selfBuffAtkPct"] = max(su["selfBuffAtkPct"], sp["atkRateDur"])
                             refresh_max_hp(su, t)
                     else:
                         su["as1CastTimes"].append(round(t, 2))
@@ -3231,24 +3511,55 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                                 apply_heal(al, al["u"]["power"] * sp["bilateralTargetAtkHeal"], t, rev_by_team[al["u"]["team"]])
                     if sp["atkRateNext"] > 0.0 and sp["atkRateNext"] > su["nextAtkBonusPct"]:
                         su["nextAtkBonusPct"] = sp["atkRateNext"]
+                    if sp.get("hpToAtkNext", 0.0) > 0.0:
+                        su["nextHpToAtkPct"] = max(su["nextHpToAtkPct"], sp["hpToAtkNext"])
+                        if sp["targets"] > su["nextTargets"]:
+                            su["nextTargets"] = sp["targets"]
+                        if sp.get("warifuri"):
+                            su["nextWarifuri"] = True
+                        if sp["freezeExecChance"] > su["nextFreezeExec"]:
+                            su["nextFreezeExec"] = sp["freezeExecChance"]
 
-                    if sp["stopSec"] > 0.0 or (sp["hits"] > 1 and dur_s <= 0.0):
+                    if sp["instantDmgMult"] > 0.0 or sp["freezeStopChance"] > 0.0 or sp["stopSec"] > 0.0 or (sp["hits"] > 1 and dur_s <= 0.0):
                         foes = [f for f in vans_by_team[foe_team] if f["alive"]]
+                        n_sk_tgt = max(sp["targets"], u.get("baseTargets", 1) + int(sp.get("extraTargets") or 0))
+                        if n_sk_tgt > len(foes):
+                            foes = foes + [c for c in cits_by_team[foe_team] if c["alive"]]
                         if not foes:
                             foes = [f for f in by_team[foe_team] if f["alive"]]
                         hit_atk = cur_atk + atk_rb * (su["nextAtkBonusPct"] * 0.01)
                         su["nextAtkBonusPct"] = 0.0
-                        ht_use = 2 if sp["stopSec"] > 0.0 else u["hitType"]
-                        for vic in foes[:sp["targets"]]:
+                        dmg_mult = sp["instantDmgMult"] if sp["instantDmgMult"] > 0.0 else 1.0
+                        if sp["instantDmgMult"] > 0.0:
+                            ht_use = sp["instantDmgHitType"]
+                        elif sp["stopSec"] > 0.0 and sp["freezeStopChance"] <= 0.0:
+                            ht_use = 2
+                        else:
+                            ht_use = u["hitType"]
+                        for vic in foes[:n_sk_tgt]:
+                            was_frz = (t <= vic["freezeUntil"])
                             any_pen = False
                             for _ in range(sp["hits"]):
-                                if deal_hit(su, vic, hit_atk, 1.0, ht_use, t):
+                                if deal_hit(su, vic, hit_atk, dmg_mult, ht_use, t):
                                     any_pen = True
                             if any_pen and vic["alive"] and vic["u"]["kind"] != "C":
-                                if sp["stopSec"] > 0.0 and su["rng"].random() < 0.75:
+                                if was_frz and sp.get("frozenBonusMagMult", 0.0) > 0.0:
+                                    deal_hit(su, vic, hit_atk, sp["frozenBonusMagMult"], 2, t, can_proc=False)
+                                rb_v = vic["u"]["resBonus"]
+                                if sp["freezeStopChance"] > 0.0:
+                                    p_cc = max(0.08, sp["freezeStopChance"] - rb_v)
+                                    if sp["freezeDur"] > 0.0 and t > vic["frzPetImmuneUntil"] and su["rng"].random() < p_cc:
+                                        vic["freezeUntil"] = max(vic["freezeUntil"], t + sp["freezeDur"])
+                                    if sp["stopSec"] > 0.0 and su["rng"].random() < p_cc:
+                                        vic["stopUntil"] = max(vic["stopUntil"], t + sp["stopSec"])
+                                elif sp["stopSec"] > 0.0 and su["rng"].random() < max(0.10, 0.75 - rb_v):
                                     vic["stopUntil"] = max(vic["stopUntil"], t + sp["stopSec"])
                                 if sp["blindChance"] > 0.0 and su["rng"].random() < sp["blindChance"]:
                                     vic["blindUntil"] = max(vic["blindUntil"], t + 4.0)
+                        if sp["atkRateNext"] > 0.0 and not is_os:
+                            # 次回攻撃時のみ AS1 consumes the normal attack swing cycle (prevents double-swing 0.2s later)
+                            su["atkBusyUntil"] = max(su["atkBusyUntil"], t + u["atkAnimSec"])
+                            su["atkWaitTimer"] = u["atkWaitSec"]
 
             if as1_fired_this_step or t < su["lockUntil"] or u["atkInterval"] > 100.0:
                 continue
@@ -3269,18 +3580,19 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                 su["atkBusyUntil"] = t + anim_dur
                 su["atkWaitTimer"] = u["atkWaitSec"]
                 if u["isHealer"]:
-                    lowest = None
-                    low_r = 2.0
-                    for al in vans_by_team[my_team]:
-                        if al["alive"] and al["hp"] < al["maxHp"]:
-                            r_hp = al["hp"] / al["maxHp"]
-                            if r_hp < low_r:
-                                low_r = r_hp
-                                lowest = al
-                    if lowest is not None:
-                        apply_heal(lowest, cur_atk, t, rev_by_team[my_team])
+                    n_heal_tgt = int(u.get("baseTargets") or 1)
+                    for sks in su["skills"]:
+                        if t <= sks[2] and sks[0]["targets"] > n_heal_tgt:
+                            n_heal_tgt = sks[0]["targets"]
+                    injured = [
+                        al for al in vans_by_team[my_team]
+                        if al["alive"] and al["hp"] < al["maxHp"]
+                    ]
+                    injured.sort(key=lambda al: al["hp"] / max(1.0, al["maxHp"]))
+                    for al in injured[:n_heal_tgt]:
+                        apply_heal(al, cur_atk, t, rev_by_team[my_team])
                 else:
-                    n_tgt = 1
+                    n_tgt = int(u.get("baseTargets") or 1)
                     n_hits = 1
                     exec_f = 0.0
                     is_warifuri = False
@@ -3294,6 +3606,12 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                                 exec_f = sks[0]["freezeExecChance"]
                             if sks[0].get("warifuri"):
                                 is_warifuri = True
+                    if su["nextTargets"] > n_tgt:
+                        n_tgt = su["nextTargets"]
+                    if su["nextWarifuri"]:
+                        is_warifuri = True
+                    if su["nextFreezeExec"] > exec_f:
+                        exec_f = su["nextFreezeExec"]
                     if is_warifuri:
                         # 割り振り: round-robin over alive vanguards + alive citadel (N=4,T=5->2,1,1,1; N=3,T=5->2,2,1)
                         pool = [f for f in vans_by_team[foe_team] if f["alive"]] + [c for c in cits_by_team[foe_team] if c["alive"]]
@@ -3308,8 +3626,16 @@ def _run_one_mc_trial(tpl, seed, trial_idx):
                                 targets = [f for f in non_cits_by_team[foe_team] if f["alive"]]
                         volley_targets = targets[:n_tgt]
                     if volley_targets:
-                        hit_atk = cur_atk + atk_rb * (su["nextAtkBonusPct"] * 0.01)
+                        hit_atk = (
+                            cur_atk
+                            + atk_rb * (su["nextAtkBonusPct"] * 0.01)
+                            + su["hp"] * (su["nextHpToAtkPct"] * 0.01)
+                        )
                         su["nextAtkBonusPct"] = 0.0
+                        su["nextHpToAtkPct"] = 0.0
+                        su["nextTargets"] = 0
+                        su["nextWarifuri"] = False
+                        su["nextFreezeExec"] = 0.0
                         pc = u["penCopies"]
                         frozen_before = {id(v): (t <= v["freezeUntil"]) for v in volley_targets}
                         exec_popped = set()
@@ -3737,14 +4063,14 @@ def _scan_manual_os_delays(data, catalog, env, os_timing, base_mc, runs, seed):
 def get_modeled_registry():
     """Dynamically expose ability IDs and talent types modeled by battle_model.py (single source of truth for A2)."""
     return {
-        "abilityIds": {20068},
+        "abilityIds": {81, 88, 97, 101, 20068},
         "ignorableAbilityIds": {403, 11010, 11020, 12001},
         "talentTypes": {
-            1, 6, 11, 16, 26, 78, 80, 86, 89, 515, 519,
+            1, 6, 8, 11, 16, 26, 44, 47, 78, 80, 86, 89, 90, 515, 519,
             1004, 1005, 1006, 1021, 1038, 1041, 1042, 1060, 1094,
         },
-        "staticPanelTalentTypes": {1, 6, 11, 16, 26, 78, 80, 86, 89, 1001, 1002},
-        "ignorableMarkerTalentTypes": {511, 911, 1029, 1063},
+        "staticPanelTalentTypes": {1, 6, 11, 16, 26, 44, 47, 78, 80, 86, 89, 90, 1001, 1002},
+        "ignorableMarkerTalentTypes": {66, 511, 911, 1029, 1045, 1063},
     }
 
 
@@ -3767,9 +4093,9 @@ def _skill_unmodeled_mechanisms(sk, unit_pos, catalog=None):
         return []
     sp = _parse_skill_spec(sk, unit_pos, catalog)
     missing = []
-    if any(k in desc for k in ("解除", "無効", "净化", "免疫")) and sp.get("cleanseFrzPetSec", 0.0) <= 0.0:
+    if any(k in desc for k in ("解除", "無効", "净化", "免疫")) and sp.get("cleanseFrzPetSec", 0.0) <= 0.0 and not sp.get("immuneStunMadness"):
         missing.append("解控/免疫")
-    if any(k in desc for k in ("凍結", "石化", "冻结")) and sp.get("aoeFrzPetDur", 0.0) <= 0.0 and sp.get("freezeExecChance", 0.0) <= 0.0:
+    if any(k in desc for k in ("凍結", "石化", "冻结")) and sp.get("aoeFrzPetDur", 0.0) <= 0.0 and sp.get("freezeDur", 0.0) <= 0.0 and sp.get("freezeExecChance", 0.0) <= 0.0:
         missing.append("冻结/石化")
     if "停止" in desc and sp.get("stopSec", 0.0) <= 0.0:
         missing.append("时间停止")
@@ -3795,7 +4121,7 @@ def audit_base_to_live_sanity(export_data):
             continue
         prof = a.get("profile") or {}
         base = prof.get("base") or {}
-        live = prof.get("live") or {}
+        live, _ = _pick_clean_live(prof)
         b_hp = float(base.get("life") or 0.0)
         l_hp = float(live.get("maxLife") or 0.0)
         b_atk = float(base.get("power") or 0.0)
@@ -3959,11 +4285,26 @@ def audit_calc_residuals(export_data, l2_cal=None):
     name_by_key = {}
     team_by_key = {}
     kind_by_key = {}
+    polypoid_teams = set()
+    polypoid_share_keys = set()
     for a in (export_data.get("actors") or []):
         k = a.get("key")
-        name_by_key[k] = a.get("name") or f"#{k}"
-        team_by_key[k] = a.get("team", 1)
+        nm = a.get("name") or f"#{k}"
+        tm = a.get("team", 1)
+        uid = (a.get("profile") or {}).get("unitId")
+        name_by_key[k] = nm
+        team_by_key[k] = tm
         kind_by_key[k] = a.get("kind") or "P"
+        if nm == "ポリポイド" or uid == 30097:
+            polypoid_teams.add(tm)
+            polypoid_share_keys.add(k)
+    for a in (export_data.get("actors") or []):
+        k = a.get("key")
+        nm = a.get("name") or f"#{k}"
+        tm = a.get("team", 1)
+        uid = (a.get("profile") or {}).get("unitId")
+        if tm in polypoid_teams and (nm == "ブラヴァ" or uid == 97):
+            polypoid_share_keys.add(k)
 
     metrics = (l2_cal or {}).get("metrics") or {}
     l2_tight = (
@@ -4001,6 +4342,22 @@ def audit_calc_residuals(export_data, l2_cal=None):
             dm = float(calc.get("dealtMult") or 1.0)
             tm = float(calc.get("takenMult") or 1.0)
             theory = base_v * dm * tm
+        def _matches_polypoid_split():
+            if vk not in polypoid_share_keys:
+                return False
+            ap_v = float(calc.get("attackPower") or 0.0)
+            eff_d_v = float(calc.get("effectiveDefense") or 0.0)
+            ht_v = int(calc.get("hitType") or 1)
+            attr_m_v = float(calc.get("attrMult") or 1.0)
+            dm_v = float(calc.get("dealtMult") or 1.0)
+            tm_v = float(calc.get("takenMult") or 1.0)
+            if ap_v > 0.0:
+                half_base = (ap_v * 0.5) if ht_v == 3 else max(ap_v * 0.025, ap_v * 0.5 - eff_d_v)
+                half_th = half_base * attr_m_v * dm_v * tm_v
+            else:
+                half_th = theory * 0.5
+            return half_th > 0.0 and abs(obs - half_th) / max(1.0, obs) <= 0.12
+
         res_v = calc.get("residual")
         if res_v is not None and float(res_v) > 0.0:
             rv = float(res_v)
@@ -4010,12 +4367,12 @@ def audit_calc_residuals(export_data, l2_cal=None):
                 abs(rv - float(k)) <= 0.04 * k or abs(rv - k * cd_r) <= 0.04 * k * cd_r
                 for k in (2, 3, 4, 5)
             ) or abs(rv - cd_r) <= 0.04 * cd_r
-            if is_known_volley:
+            if is_known_volley or _matches_polypoid_split():
                 rel_err = None
             else:
                 rel_err = (1.0 / rv) - 1.0
         elif theory > 0.0:
-            rel_err = (theory - obs) / obs
+            rel_err = None if _matches_polypoid_split() else ((theory - obs) / obs)
         else:
             rel_err = None
         if rel_err is not None:
@@ -4615,13 +4972,14 @@ def run_full_model(battle_path, data, catalog, unit_filter="", objective="auto",
                 team1_cand_loadouts[act["name"]] = new_l
                 parsed_ovs.append((ov, act, new_l))
 
-            team_keeps_wa = _other_team_water_aura(team1_cand_loadouts, "__NONE__", catalog).get("water_hp_pct", 0.0) > 0.0
+            team1_actors = [a for a, _ in _group_non_summon_actors(data) if a.get("team", 1) == 1 and a.get("kind") != "C"]
+            team_keeps_wa = _other_team_water_aura(team1_cand_loadouts, "__NONE__", catalog, team_actors=team1_actors).get("water_hp_pct", 0.0) > 0.0
             rec_tac_items = []
             for ov, act, new_l in parsed_ovs:
                 uc = prepare_unit_l1_cache(data, act, catalog)
                 rec_tac_items.append((act["name"], uc["loadout0"], new_l))
                 b_ev = evaluate_loadout_l1(uc, catalog, uc["loadout0"])
-                other_aura1 = _other_team_water_aura(team1_cand_loadouts, act["name"], catalog)
+                other_aura1 = _other_team_water_aura(team1_cand_loadouts, act["name"], catalog, team_actors=team1_actors)
                 n_ev = evaluate_loadout_l1(uc, catalog, new_l, other_team_aura=other_aura1)
 
                 os_delay_note = ""
@@ -6704,6 +7062,116 @@ def run_selftest():
             and g_opts[1]["topCandidates"][1]["confidence"] == "HIGH"
         )
 
+        # 52. P2-1: [闇惑]モネモネ (AB 88) 4% HP->ATK + 100% DEF/MDEF->ATK cross-teammate dynamic aura
+        monemone_act = {
+            "key": 91, "name": "[闇惑]モネモネ", "team": 1, "kind": "P",
+            "profile": {"unitId": 88, "position": 2, "attrId": 2, "hitType": 2},
+            "abilities": [{
+                "slot": 2, "slotName": "特性", "id": 88, "name": "闇惑の魔眼",
+                "talents": [
+                    {"type": 8, "timing": "Passive", "cond": "GiveTalent(1)", "p": [4, 0, 51]},
+                    {"type": 8, "timing": "Passive", "cond": "GiveTalent(1)", "p": [100, 0, 53]},
+                    {"type": 8, "timing": "Passive", "cond": "GiveTalent(1)", "p": [100, 0, 54]},
+                ],
+            }],
+        }
+        tower_m_act = {
+            "key": 92, "name": "T.O.W.E.R.typeR", "team": 1, "kind": "P",
+            "profile": {
+                "unitId": 81, "position": 1, "attrId": 3, "hitType": 1,
+                "base": {"life": 60000, "power": 15000, "def": 1000, "mdef": 800, "atkSpeed": 100, "critRate": 0, "critDmg": 150},
+                "live": {"maxLife": 1242641, "power": 15000 + int(1242641 * 0.04) + 1000 + 800, "def": 1000, "mdef": 800, "atkSpeed": 100, "critRate": 0, "critRateNoCap": 0, "critDmg": 150, "healRate": 100, "evasion": 0},
+            },
+            "abilities": [],
+        }
+        m_aura = _other_team_water_aura({}, "T.O.W.E.R.typeR", cat, team_actors=[monemone_act, tower_m_act])
+        lo_m_hp = Loadout(artifacts=[10050, 10050], engravings=[{"id": 6, "level": 5, "mutates": []}])
+        lo_m_nohp = Loadout(artifacts=[10120, 10010], engravings=[{"id": 6, "level": 5, "mutates": []}])
+        ch_tm = extract_unit_chassis(tower_m_act, cat, lo_m_hp, mode_hp_scale=9.0, other_team_aura=m_aura)
+        st_tm_id = rebuild_stats(ch_tm, cat, lo_m_hp, other_team_aura=m_aura)
+        st_tm_sw = rebuild_stats(ch_tm, cat, lo_m_nohp, other_team_aura=m_aura)
+        d_hp_tm = st_tm_sw["maxLife"] - st_tm_id["maxLife"]
+        d_atk_tm = st_tm_sw["power"] - st_tm_id["power"]
+        p2_monemone_ok = (
+            abs(m_aura.get("hp_to_atk_pct", 0.0) - 4.0) < 1e-6
+            and abs(st_tm_id["power"] - tower_m_act["profile"]["live"]["power"]) < 0.01
+            and d_hp_tm < -100000.0
+            and abs(d_atk_tm - d_hp_tm * 0.04) < 1.0
+        )
+
+        # 53. P2-2: ブラヴァ AB 97 (ポリポイド 50% power-split) registry + calc audit exemption + L2 elemental 2.0x
+        reg_p2 = get_modeled_registry()
+        brava_exp = {
+            "quest": 9999, "duration": 20.0,
+            "actors": [
+                {"key": 1, "name": "ヒメリナ", "team": 1, "kind": "P", "profile": {"unitId": 98, "attrId": 3, "hitType": 1}},
+                {"key": 2, "name": "ブラヴァ", "team": 2, "kind": "P", "profile": {"unitId": 97, "attrId": 5, "hitType": 1}},
+                {"key": 3, "name": "ポリポイド", "team": 2, "kind": "P", "summon": True, "profile": {"unitId": 30097, "attrId": 5}},
+            ],
+            "events": [
+                {
+                    "t": float(i), "type": "dmg", "atkKey": 1, "vicKey": 2,
+                    "amount": 9000, "nominal": 9000, "crit": False,
+                    "calc": {"hitType": 1, "attackPower": 20000, "defense": 1000, "effectiveDefense": 1000, "base": 19000, "dealtMult": 1.0, "takenMult": 1.0},
+                }
+                for i in range(1, 15)
+            ],
+        }
+        brava_calc_diags = audit_calc_residuals(brava_exp)
+        p2_brava_polypoid_ok = (
+            97 in reg_p2["abilityIds"]
+            and 88 in reg_p2["abilityIds"]
+            and 101 in reg_p2["abilityIds"]
+            and not any(d.code == "CALC_FORMULA_BIAS" for d in brava_calc_diags)
+            and abs(_attr_advantage_mult(5, 3) - 2.0) < 1e-6
+            and abs(_attr_advantage_mult(3, 5) - 1.0) < 1e-6
+            and abs(_attr_advantage_mult(2, 4) - 2.0) < 1e-6
+        )
+
+        # 54. P2-3: T.O.W.E.R.typeR OS《電脳掌都》 & [護霜]フィロス OS《聖夜の氷華》 parsing & kit coverage
+        tower_os_desc = "効果時間無限、最大耐久+150%、スタン・狂気を無効化し、10秒毎にオートスキル1の効果が発動する"
+        firos_os_desc = "範囲内の敵に現在攻撃力の700%分の物理ダメージを与え、高確率で5秒間凍結・停止状態にする。自身に最大耐久+90%、攻撃力+300%の効果を15秒間付与"
+        sp_tower_os = _parse_skill_spec({
+            "kind": "奥义", "name": "電脳掌都", "firstCool": 10.0, "cool": 30.0, "duration": 9999.0,
+            "desc": tower_os_desc,
+        }, 1)
+        sp_firos_os = _parse_skill_spec({
+            "kind": "奥义", "name": "聖夜の氷華", "firstCool": 15.0, "cool": 35.0, "duration": 0.0,
+            "desc": firos_os_desc,
+        }, 1)
+        p2_tower_firos_ok = (
+            sp_tower_os.get("immuneStunMadness") is True
+            and abs(sp_tower_os.get("periodicAs1Sec", 0.0) - 10.0) < 1e-6
+            and len(_skill_unmodeled_mechanisms({"kind": "奥义", "name": "電脳掌都", "desc": tower_os_desc}, 1)) == 0
+            and abs(sp_firos_os.get("instantDmgMult", 0.0) - 7.0) < 1e-6
+            and sp_firos_os.get("freezeStopChance", 0.0) > 0.0
+            and abs(sp_firos_os.get("buffDur", 0.0) - 15.0) < 1e-6
+            and len(_skill_unmodeled_mechanisms({"kind": "奥义", "name": "聖夜の氷華", "desc": firos_os_desc}, 1)) == 0
+        )
+
+        # 55. P2-4: profile.liveStart clean battle-start snapshot preferred over polluted battle-end profile.live
+        ls_actor = {
+            "key": 95, "name": "ヒメリナ・ラリッサ", "team": 1, "kind": "P",
+            "profile": {
+                "unitId": 98, "position": 2, "attrId": 3, "hitType": 1,
+                "base": {"life": 50000, "power": 12000, "def": 500, "mdef": 500, "atkSpeed": 120, "critRate": 10, "critDmg": 150},
+                "live": {"maxLife": 450000, "power": 500000, "def": 500, "mdef": 500, "atkSpeed": 360, "critRate": 10, "critRateNoCap": 10, "critDmg": 150, "healRate": 100, "evasion": 0},
+                "liveStart": {"t": 0.55, "maxLife": 450000, "power": 24000, "def": 500, "mdef": 500, "atkSpeed": 180, "critRate": 10, "critRateNoCap": 10, "critDmg": 150, "healRate": 100, "evasion": 0},
+            },
+            "abilities": [],
+        }
+        ch_ls = extract_unit_chassis(ls_actor, cat, Loadout(), mode_hp_scale=9.0)
+        ls_fallback_actor = copy.deepcopy(ls_actor)
+        del ls_fallback_actor["profile"]["liveStart"]
+        ch_ls_fb = extract_unit_chassis(ls_fallback_actor, cat, Loadout(), mode_hp_scale=9.0)
+        p2_livestart_ok = (
+            ch_ls.get("liveSource") == "liveStart"
+            and abs(ch_ls["live0"]["power"] - 24000.0) < 0.01
+            and abs(ch_ls["live0"]["atkSpeed"] - 180.0) < 0.01
+            and ch_ls_fb.get("liveSource") == "live"
+            and abs(ch_ls_fb["live0"]["power"] - 500000.0) < 0.01
+        )
+
         checks = [
             ("L1 identity replay exact (0.00% error)", identity_ok),
             ("non-stacking clause enforced (ASPD +30% not +60%)", nostack_ok),
@@ -6756,6 +7224,10 @@ def run_selftest():
             ("Layer A3: calc formula residual bias & unexplained takenMult step-drop detector", calc_audit_ok),
             ("P1.5 Bug 1: healReversalNetByTeam uses netHpDrop (298.1w vs 300.3w -> clean ok)", p15_rev_key_ok),
             ("P1.5 Bugs 2&3: recommendation scope no leak & other-unit BLOCK avoids Top 1/2 vs Top 3 inversion", p15_gating_ok),
+            ("P2-1: [闇惑]モネモネ AB 88 cross-teammate 4% HP->ATK dynamic aura scaling", p2_monemone_ok),
+            ("P2-2: ブラヴァ AB 97 Polypoid 50% power-split calc audit exemption & L2 2.0x attr advantage", p2_brava_polypoid_ok),
+            ("P2-3: T.O.W.E.R.typeR OS《電脳掌都》 & [護霜]フィロス OS《聖夜の氷華》 parsing/coverage", p2_tower_firos_ok),
+            ("P2-4: profile.liveStart preferred over polluted battle-end profile.live with fallback", p2_livestart_ok),
         ]
         failed = [n for n, ok in checks if not ok]
         for n, ok in checks:

@@ -266,5 +266,54 @@ internal static partial class Cases
 			r.True("skilltimeline-omits-enemy-rows-when-empty", omitOk);
 			r.True("skilltimeline-emits-and-escapes-enemy-rows-when-present", emitOk);
 		}
+
+		// 14. 1.7.68: liveStart omitted when null, emitted with t and stats when captured
+		{
+			var pNone = new ActorProfile { Captured = true, UnitId = 81, LiveMaxLife = 1242641, LivePower = 58923 };
+			var sb0 = new StringBuilder("{\"k\":1");
+			ActorProfileWriter.AppendProfile(sb0, pNone);
+			sb0.Append('}');
+
+			var pWith = new ActorProfile
+			{
+				Captured = true,
+				UnitId = 81,
+				LiveMaxLife = 1890976,
+				LivePower = 79434,
+				LiveStart = new ActorLiveSnapshot
+				{
+					CapturedAt = 0.53,
+					MaxLife = 1242641,
+					Power = 58923,
+					Defense = 2087,
+					MagicDefense = 287,
+					AttackSpeed = 200,
+					HealingRate = 110,
+					EvasionRate = 30,
+					CritRateLimit = 50,
+					CritDmg = 150,
+					SkillChargeSpeed = 1,
+					OverSkillChargeSpeed = 1,
+				}
+			};
+			var sb1 = new StringBuilder("{\"k\":1");
+			ActorProfileWriter.AppendProfile(sb1, pWith);
+			sb1.Append('}');
+			bool omitOk = false, emitOk = false;
+			try
+			{
+				using var d0 = JsonDocument.Parse(sb0.ToString());
+				omitOk = !d0.RootElement.GetProperty("profile").TryGetProperty("liveStart", out _);
+				using var d1 = JsonDocument.Parse(sb1.ToString());
+				var ls = d1.RootElement.GetProperty("profile").GetProperty("liveStart");
+				emitOk = Math.Abs(ls.GetProperty("t").GetDouble() - 0.53) < 1e-3
+					&& ls.GetProperty("maxLife").GetInt32() == 1242641
+					&& ls.GetProperty("power").GetInt32() == 58923
+					&& ls.GetProperty("atkSpeed").GetInt32() == 200;
+			}
+			catch { omitOk = false; emitOk = false; }
+			r.True("profile-omits-liveStart-when-null", omitOk);
+			r.True("profile-emits-liveStart-with-t-and-stats-when-captured", emitOk);
+		}
 	}
 }

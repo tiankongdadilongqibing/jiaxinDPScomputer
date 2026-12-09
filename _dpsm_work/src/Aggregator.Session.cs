@@ -114,6 +114,7 @@ public static partial class Aggregator
 		SkillTimelineProbe.Reset();
 		// Ability rosters and talent activation counters are per-battle state cached on ActorStats.
 		TalentRuntime.ResetSession();
+		ActorProfileProbe.ResetSession();
 		OverlayUGUI.LogSessionStart(battleSession.QuestId);
 		string text = $"[DpsMeter] Battle session started (quest={battleSession.QuestId})"
 			+ $" battleId={battleRef.Id} {battleRef.ShortTag}"

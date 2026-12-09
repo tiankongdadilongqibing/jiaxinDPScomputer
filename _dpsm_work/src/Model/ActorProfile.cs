@@ -101,12 +101,38 @@ public sealed class ActorProfile
 	public int LiveSkillChargeSpeed;
 	public int LiveOverSkillChargeSpeed;
 
+	/// <summary>1.7.68: clean battle-start live snapshot taken at t≈0.5s before AS1/OS temp buffs.</summary>
+	public ActorLiveSnapshot LiveStart;
+
 	public readonly List<ActorEquipItem> Equips = new List<ActorEquipItem>();
 
 	public readonly List<ActorSkillItem> Skills = new List<ActorSkillItem>();
 
 	/// <summary>1.7.65: 18-slot initial status resistance snapshot (in UnitStateProbe.Types order).</summary>
 	public int[] StatusResist;
+}
+
+/// <summary>
+/// 1.7.68: clean battle-start live stat snapshot (t≈0.5s, after entrance passives/auras settle and
+/// before AutoSkill1/OverSkill temporary buffs fire), preventing battle-end snapshot noise in Layer B1/B2.
+/// </summary>
+public sealed class ActorLiveSnapshot
+{
+	public double CapturedAt;
+	public int MaxLife;
+	public int Power;
+	public int Defense;
+	public int MagicDefense;
+	public int CritRate;
+	public int CritRateNoCap;
+	public int CritRateLimit;
+	public int CritDmg;
+	public int Penetration;
+	public int AttackSpeed;
+	public int HealingRate;
+	public int EvasionRate;
+	public int SkillChargeSpeed;
+	public int OverSkillChargeSpeed;
 }
 
 /// <summary>
@@ -255,6 +281,27 @@ public static class ActorProfileWriter
 		  .Append(",\"skillCharge\":").Append(p.LiveSkillChargeSpeed)
 		  .Append(",\"overCharge\":").Append(p.LiveOverSkillChargeSpeed)
 		  .Append('}');
+		if (p.LiveStart != null && (p.LiveStart.MaxLife > 0 || p.LiveStart.Power > 0))
+		{
+			ActorLiveSnapshot ls = p.LiveStart;
+			sb.Append(",\"liveStart\":{\"t\":")
+			  .Append(ls.CapturedAt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture))
+			  .Append(",\"maxLife\":").Append(ls.MaxLife)
+			  .Append(",\"power\":").Append(ls.Power)
+			  .Append(",\"def\":").Append(ls.Defense)
+			  .Append(",\"mdef\":").Append(ls.MagicDefense)
+			  .Append(",\"critRate\":").Append(ls.CritRate)
+			  .Append(",\"critRateNoCap\":").Append(ls.CritRateNoCap)
+			  .Append(",\"critRateLimit\":").Append(ls.CritRateLimit)
+			  .Append(",\"critDmg\":").Append(ls.CritDmg)
+			  .Append(",\"penetration\":").Append(ls.Penetration)
+			  .Append(",\"atkSpeed\":").Append(ls.AttackSpeed)
+			  .Append(",\"healRate\":").Append(ls.HealingRate)
+			  .Append(",\"evasion\":").Append(ls.EvasionRate)
+			  .Append(",\"skillCharge\":").Append(ls.SkillChargeSpeed)
+			  .Append(",\"overCharge\":").Append(ls.OverSkillChargeSpeed)
+			  .Append('}');
+		}
 		sb.Append(",\"equips\":[");
 		for (int i = 0; i < p.Equips.Count; i++)
 		{

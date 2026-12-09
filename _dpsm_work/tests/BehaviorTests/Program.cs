@@ -178,8 +178,10 @@ internal static class Program
 	/// R119b (1.7.67): 1937 -> 1943 (+6 in policy/given-dup-hittype for ShouldDedupeDiffGi: allow
 	/// distinct-trigger diff-gi pairs like ク＝ルヴィ 石化+凍結 to stack on single-type hits while
 	/// keeping hybrid/unreadable dedup).
+	/// P2-4 (1.7.68): 1943 -> 1945 (+2 in export/actor-profile for profile.liveStart omission when null
+	/// and full JSON emission when captured at battle start).
 	/// </summary>
-	public const int ExpectedCases = 1943;
+	public const int ExpectedCases = 1945;
 
 	private static int Main(string[] args)
 	{
